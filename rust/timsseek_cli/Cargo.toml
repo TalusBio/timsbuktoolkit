@@ -65,6 +65,9 @@ mzdata = ["timsseek/mzdata"]
 # `rescore_dash`/`ratatui`. Without this feature, `TIMSSEEK_RESCORE_DASHBOARD`
 # does nothing.
 dashboard = ["dep:rescore_dash"]
+# Dev-only Phase-1 candidate dump (TIMSSEEK_PHASE1_DUMP=<path>), the input of
+# apex_sim's `fit` example. Opt-in: `--features phase1-dump`.
+phase1-dump = ["timsseek/phase1-dump"]
 
 [dev-dependencies]
 flate2 = "1.1"

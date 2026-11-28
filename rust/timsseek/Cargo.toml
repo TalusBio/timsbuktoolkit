@@ -50,6 +50,9 @@ mzdata = ["timsquery/mzdata", "timscentroid/mzdata"]
 # `RankScore::for_tests`, for tests in other crates that need a calibrant
 # candidate without a scorer. Dev-only, so a shipped build cannot mint one.
 test-support = []
+# Debug dump of every Phase-1 candidate (TIMSSEEK_PHASE1_DUMP=<path>), for
+# fitting apex_sim's presets. Dev-only; not compiled into a default build.
+phase1-dump = []
 
 [lib]
 

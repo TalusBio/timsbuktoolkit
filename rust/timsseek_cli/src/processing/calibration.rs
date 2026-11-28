@@ -1145,8 +1145,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn phase1_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
+    /// Two candidates on one precursor: fragment 300 is flat at every cycle
+    /// (the higher apex-profile value), fragment 350 one spike (the higher
+    /// lazyscore).
+    fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
         use timsquery::models::{
             DecoyStrategy,
             FragmentFeatureState,
@@ -1154,11 +1156,6 @@ mod tests {
             Row,
             TargetCapabilities,
             TargetColumnsBuilder,
-        };
-        use timsseek::scoring::pipeline::ScoringWorker;
-        use timsseek::scoring::{
-            CalibrantHeap,
-            PrescoreTimings,
         };
 
         // Annotated fragments, three isotopes, decoys as stored.
@@ -1185,8 +1182,6 @@ mod tests {
             frag_intens: Some(vec![1.0, 1.0]),
         })
         .unwrap();
-        // Fragment 300: flat at every cycle, the higher apex-profile value.
-        // Fragment 350: one spike, the higher lazyscore.
         let pipeline = Scorer {
             index: TestIndex {
                 rt: timscentroid::rt_mapping::CycleToRTMapping::new(
@@ -1205,6 +1200,18 @@ mod tests {
             fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
             denoise_traces: false,
         };
+        (library, pipeline)
+    }
+
+    #[test]
+    fn phase1_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
+        use timsseek::scoring::pipeline::ScoringWorker;
+        use timsseek::scoring::{
+            CalibrantHeap,
+            PrescoreTimings,
+        };
+
+        let (library, pipeline) = flat_and_spike_candidates();
         let mut flats = library.geometry().flats();
         let broad = flats.next().unwrap();
         let narrow = flats.next().unwrap();
@@ -1231,6 +1238,55 @@ mod tests {
             heap.push(candidate);
         }
         assert_eq!(heap.iter().next().unwrap().speclib_index, narrow);
+    }
+
+    /// Run alone (`-- phase1_dump`): the dump path is read once per process.
+    #[cfg(feature = "phase1-dump")]
+    #[test]
+    fn phase1_dump_writes_one_row_per_candidate() {
+        use timsseek::scoring::PrescoreTimings;
+        use timsseek::scoring::phase1_dump::{
+            ENV_VAR,
+            IDENTITY_COLUMNS,
+        };
+        use timsseek::scoring::phase1_record::Phase1Record;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phase1.tsv");
+        // SAFETY: the test runs alone, so nothing reads the environment
+        // concurrently.
+        unsafe { std::env::set_var(ENV_VAR, &path) };
+        let (library, pipeline) = flat_and_spike_candidates();
+        let flats: Vec<_> = library.geometry().flats().collect();
+        let mut timings = PrescoreTimings::default();
+        let heaps = pipeline.prescore_partitioned_batch(
+            &library,
+            &flats,
+            2,
+            library.rt_range(),
+            &mut timings,
+        );
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        assert_eq!(header[..IDENTITY_COLUMNS.len()], IDENTITY_COLUMNS);
+        assert_eq!(header[IDENTITY_COLUMNS.len()..], Phase1Record::COLUMNS);
+        let rows: Vec<Vec<&str>> = lines.map(|line| line.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 2);
+        let rank = header.iter().position(|&c| c == "calibrant_rank").unwrap();
+        let mut dumped: Vec<f32> = rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row.len(), header.len());
+                assert_eq!((row[1], row[2], row[5]), ("2", "1", "ok"));
+                row[rank].parse().unwrap()
+            })
+            .collect();
+        let mut kept: Vec<f32> = heaps.iter().map(|c| c.score.get()).collect();
+        dumped.sort_by(f32::total_cmp);
+        kept.sort_by(f32::total_cmp);
+        assert_eq!(dumped, kept);
     }
 
     #[test]

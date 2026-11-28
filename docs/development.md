@@ -115,6 +115,7 @@ bases cannot supply its composition counts.
 | `track-alloc` | `timsseek_cli` | Global allocator tracking via `alloc_track` | Binary prints per-phase allocation deltas to stderr: `[alloc] <phase> d_bytes=... d_live=... churn=... peak=... hist=...`. Detect churn + memory regressions. Dev-only; do not ship. | `--features track-alloc` |
 | `dashboard` | `timsseek_cli` / `rescore_dash` | Ratatui TUI of a rescoring run: score separation, per-feature histograms, FDR and calibration curves | Interactive dev inspection. Dev-only; also needs `TIMSSEEK_RESCORE_DASHBOARD` at runtime (below). | `--features dashboard` |
 | `calib-dashboard` | `timsseek_cli` | Pulls in `calib_dash`, wiring an interactive terminal dashboard into Phase 1/2 of RT calibration | Step through Phase 1 prescore batches, watch the calibration curve/DP path converge, inspect the Phase 2 fit and derived tolerances. Does nothing on its own -- also requires `TIMSSEEK_CALIB_DASHBOARD=1` at runtime (see Env vars). Dev-only; do not ship. | `--features calib-dashboard` |
+| `phase1-dump` | `timsseek_cli` / `timsseek` | Writes one TSV row per Phase-1 candidate (identity, status, apex scalars) | Input of `apex_sim`'s `fit` example, which fits the simulator presets to real runs. Does nothing on its own -- also needs `TIMSSEEK_PHASE1_DUMP` (see Env vars). One raw input per run. Dev-only; do not ship. | `--features phase1-dump` |
 | `query-instr` | `timscentroid` | Per-peak atomic counters in `IndexedPeakGroup::for_each_peak` | Filter-funnel shape + pass rates. ~10× wall-time inflation -- funnel counts only, not timing. | `-p timscentroid --features query-instr` |
 | `aws` / `gcp` / `azure` | `timscentroid` | `object_store` cloud backends | Read `.d` / speclib from cloud | `--features aws` (etc.) |
 
@@ -131,6 +132,7 @@ Not shown by `--help`. Read directly via `std::env::var` / `var_os`.
 | `TIMSSEEK_CALIB_DASHBOARD` | `timsseek_cli` | unset | Set to `1`, `true` or `yes` to open the interactive RT-calibration dashboard. Inert unless the binary was built `--features calib-dashboard`. |
 | `TIMSSEEK_STDERR_LOG` | `timsseek` | unset | Extra EnvFilter directives for stderr when a log file is written, appended to the default `warn,timscentroid::indexing=info`. `TIMSSEEK_STDERR_LOG=timsseek::mem=debug` prints one line per phase: `mem phase=<name> speclib_gib=.. index_gib=.. results_gib=.. competed_gib=.. rss_gib=.. hwm_gib=..` (RSS and high-water mark from `/proc/self/status`; `na` off Linux). Invalid directives are reported and ignored. With `--log-path -`, use `RUST_LOG` instead. |
 | `CALIB_DASH_FRAME_BUDGET_MB` | `timsseek_cli` | `64` | Caps the dashboard's retained-frame slab, in megabytes. |
+| `TIMSSEEK_PHASE1_DUMP` | `timsseek`, built with `--features phase1-dump` | unset (off) | Path of the Phase-1 candidate dump; created or truncated at the first Phase-1 batch. Without the feature the dump is compiled out. |
 
 ## Taskfile
 

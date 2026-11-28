@@ -59,6 +59,8 @@ tasks:
     cmds:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo build --verbose -p timsseek_cli -p apex_sim -p timsseek_macros -p rescore_dash -p timsquery_viewer
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo test --verbose -p timsseek_cli -p apex_sim -p timsseek_macros -p rescore_dash -p timsquery_viewer --all-targets
+      # Alone: the dump path is read once per process.
+      - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo test -p timsseek_cli --features phase1-dump -- phase1_dump
 
   test:calibration:
     cmds:
@@ -88,6 +90,8 @@ tasks:
       - cargo clippy -p timsquery_pyo3 --all-targets -- -D warnings
       # dashboard.rs only exists under the opt-in feature.
       - cargo clippy -p timsseek_cli --features dashboard --all-targets -- -D warnings
+      # The Phase-1 dump only exists under the opt-in feature.
+      - cargo clippy -p timsseek_cli --features phase1-dump --all-targets -- -D warnings
 
   clippy:fix:
     cmds:

@@ -1446,9 +1446,17 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                     scorer.acquisition_rt_range_seconds(),
                 );
                 let mut t = PrescoreTimings::default();
+                #[cfg(feature = "phase1-dump")]
+                let mut dump = super::phase1_dump::Rows::new();
                 for &flat in chunk {
                     let q = get_item(flat);
-                    match scorer.prescore_with_windows(&q, worker, &mut t, rt, &peak_tolerance) {
+                    let result =
+                        scorer.prescore_with_windows(&q, worker, &mut t, rt, &peak_tolerance);
+                    #[cfg(feature = "phase1-dump")]
+                    dump.push(library, &q, &result, worker, &|idx| {
+                        scorer.map_rt_index_to_milis(idx)
+                    });
+                    match result {
                         Ok((loc, rank)) => {
                             let cand = CalibrantCandidate {
                                 score: rank,
@@ -1461,6 +1469,8 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                         Err(reason) => t.skips.bump(reason),
                     }
                 }
+                #[cfg(feature = "phase1-dump")]
+                dump.write();
                 (heap, t)
             },
             |(heap, timings), (partial_heap, partial_timings)| {
