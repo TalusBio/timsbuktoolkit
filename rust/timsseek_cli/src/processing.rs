@@ -18,6 +18,7 @@ use timsseek::ml::qvalues::{
 use timsseek::ml::{
     RescoreFeatureStats,
     RescoreModel,
+    RescoreSeedSalt,
     rescore_with,
 };
 use timsseek::rt_calibration::{
@@ -201,6 +202,7 @@ pub struct PipelineOptions<'a> {
     pub calibration: &'a CalibrationConfig,
     pub no_feature_stats: bool,
     pub rescore_model: RescoreModel,
+    pub rescore_seed_salt: RescoreSeedSalt,
     pub trace_selection: Option<&'a TraceSelection>,
 }
 
@@ -243,6 +245,7 @@ where
         calibration: calib_config,
         no_feature_stats,
         rescore_model,
+        rescore_seed_salt,
         ..
     } = *options;
     // === PHASE 1: Broad prescore -> collect top calibrants ===
@@ -407,8 +410,11 @@ where
     // === PHASE 5: Rescore ===
     let step = TimedStep::begin("Phase 5: Rescore");
     // The CLI flag overrides the configured model; MLP is the default.
-    info!("Phase 5 rescore model: {rescore_model:?}");
-    let (data, feature_stats) = rescore_with(rescore_model, competed, speclib)?;
+    info!(
+        "Phase 5 rescore model: {rescore_model:?}, seed salt: {}",
+        rescore_seed_salt.0
+    );
+    let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, speclib)?;
     let phase5_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
 

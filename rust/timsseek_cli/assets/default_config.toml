@@ -55,6 +55,13 @@ unannotated_peaks = "keep"
 ## representative inputs rather than relying on a fixed multiplier.
 rescore_model = "mlp"
 
+## Salt XORed into every rescorer seed: the fold shuffle, the GBM row/column
+## sampling and the MLP weight init (`--rescore-seed-salt` overrides this).
+## 0 keeps the compiled seeds. Rerunning one build under a few salts measures
+## how much of a metric difference is seed noise. Phase-1 calibrant sampling
+## keeps its own seeds, so calibration does not move with the salt.
+rescore_seed_salt = 0
+
 
 ## Extraction tolerances for the broad first-pass scoring (pre-calibration).
 ## Each field is an externally-tagged enum:

@@ -270,6 +270,12 @@ pub struct SearchArgs {
     #[arg(long, value_enum)]
     pub rescore_model: Option<CliRescoreModel>,
 
+    /// Salt XORed into every rescorer seed (fold shuffle, GBM sampling, MLP
+    /// init); overrides the config file. 0, the default, keeps the compiled
+    /// seeds. Rerun one build under a few salts to measure seed-to-seed noise.
+    #[arg(long, value_name = "SALT")]
+    pub rescore_seed_salt: Option<u64>,
+
     /// Print the default TOML configuration to stdout and exit.
     #[arg(long, conflicts_with = "write_default_config")]
     pub print_default_config: bool,

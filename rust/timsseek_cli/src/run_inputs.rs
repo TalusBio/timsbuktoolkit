@@ -210,6 +210,9 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     if let Some(model) = args.rescore_model {
         config.analysis.rescore_model = model.into();
     }
+    if let Some(salt) = args.rescore_seed_salt {
+        config.analysis.rescore_seed_salt = timsseek::ml::RescoreSeedSalt(salt);
+    }
 }
 
 fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, CliError> {
@@ -836,6 +839,36 @@ uri = "config_results"
             merged.sequences.map(|sequences| sequences.fasta),
             Some(PathBuf::from("flag.fasta"))
         );
+    }
+
+    /// A salted run is only reproducible if `config_used.json` records the salt.
+    #[test]
+    fn the_seed_salt_flag_beats_the_config_and_reaches_config_used() {
+        use timsseek::ml::RescoreSeedSalt;
+
+        let argv = [
+            "--output-uri",
+            "out",
+            "--raw-inputs",
+            "a.d",
+            "--speclib-uri",
+            "lib.mzspeclib.txt",
+        ];
+        let (unsalted, _) = resolve_pair(&argv, config_with(""));
+        assert_eq!(unsalted.analysis.rescore_seed_salt, RescoreSeedSalt(0));
+
+        let mut configured = config_with("");
+        configured.analysis.rescore_seed_salt = RescoreSeedSalt(3);
+        let (kept, _) = resolve_pair(&argv, configured.clone());
+        assert_eq!(kept.analysis.rescore_seed_salt, RescoreSeedSalt(3));
+
+        let flagged = [argv.as_slice(), &["--rescore-seed-salt", "7"]].concat();
+        let (merged, _) = resolve_pair(&flagged, configured);
+        assert_eq!(merged.analysis.rescore_seed_salt, RescoreSeedSalt(7));
+
+        let written = serde_json::to_string(&merged).expect("config serializes");
+        let reread: Config = serde_json::from_str(&written).expect("config_used.json is a Config");
+        assert_eq!(reread.analysis.rescore_seed_salt, RescoreSeedSalt(7));
     }
 
     /// `config_used.json` is the artifact a run is reproduced from, and it is

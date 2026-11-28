@@ -19,6 +19,7 @@ use super::mlp_fold::MlpFoldModel;
 use super::{
     LabelledScore,
     N_RESCORE_FOLDS,
+    RescoreSeedSalt,
     TargetDecoy,
 };
 use crate::data_sources::reference_library::ReferenceLibrary;
@@ -167,7 +168,8 @@ pub fn report_qvalues_at_thresholds<T: LabelledScore + std::fmt::Debug>(
 /// (and therefore the fold assignment + downstream target counts)
 /// reproducible across runs, eliminating RNG-driven noise in benches.
 /// `GBMConfig::default().seed == 0` already makes the boosting itself
-/// deterministic; this seals the only remaining entropy source.
+/// deterministic; this seals the only remaining entropy source. A
+/// [`RescoreSeedSalt`] other than the default moves both on purpose.
 const RESCORE_SHUFFLE_SEED: u64 = 42;
 
 /// Canonicalize candidate order, then apply the fixed seeded shuffle.
@@ -194,7 +196,7 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// Feature rows must be projected after this call because fold assignment and
 /// labels are positional. Building a frame first would misalign its rows after
 /// the shuffle without changing its shape.
-fn canonicalize_and_shuffle(data: &mut [CompetedCandidate]) {
+fn canonicalize_and_shuffle(data: &mut [CompetedCandidate], salt: RescoreSeedSalt) {
     data.sort_unstable_by(|a, b| {
         (
             &a.scoring.identity.source_id,
@@ -207,7 +209,7 @@ fn canonicalize_and_shuffle(data: &mut [CompetedCandidate]) {
     });
 
     use rand::SeedableRng;
-    let mut rng = rand::rngs::StdRng::seed_from_u64(RESCORE_SHUFFLE_SEED);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(salt.apply(RESCORE_SHUFFLE_SEED));
     data.shuffle(&mut rng);
 }
 
@@ -373,10 +375,14 @@ fn ensure_tree_splits(
     feature = "instrumentation",
     tracing::instrument(skip_all, level = "trace")
 )]
-pub fn rescore(mut data: Vec<CompetedCandidate>, library: &ReferenceLibrary) -> RescoreResult {
-    let config = GBMConfig::default();
+pub fn rescore(
+    mut data: Vec<CompetedCandidate>,
+    library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
+) -> RescoreResult {
+    let config = GBMConfig::default().salted(salt);
 
-    canonicalize_and_shuffle(&mut data);
+    canonicalize_and_shuffle(&mut data, salt);
 
     // The ALL-lane matrix (linear ++ nonlinear), built over `data` in its
     // post-shuffle order -- see `canonicalize_and_shuffle` for why that order is
@@ -419,10 +425,14 @@ pub fn rescore(mut data: Vec<CompetedCandidate>, library: &ReferenceLibrary) -> 
 /// Selected via the `rescore_model` config field / `--rescore-model` CLI flag
 /// ([`crate::ml::RescoreModel::Lda`]).
 /// See `ml::lda` for the fit details.
-pub fn rescore_lda(mut data: Vec<CompetedCandidate>, library: &ReferenceLibrary) -> RescoreResult {
+pub fn rescore_lda(
+    mut data: Vec<CompetedCandidate>,
+    library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
+) -> RescoreResult {
     // Canonical sort + seeded shuffle -- the same helper, key and seed as every
     // other rescorer.
-    canonicalize_and_shuffle(&mut data);
+    canonicalize_and_shuffle(&mut data, salt);
 
     // LDA trains on the LINEAR lane only: fields that are approx-Gaussian after
     // their declared per-row transform (raw/log2/ln1p). Skew-taming is done at
@@ -526,13 +536,14 @@ fn hybrid_frame(
 pub fn rescore_hybrid(
     mut data: Vec<CompetedCandidate>,
     library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
 ) -> RescoreResult {
-    let config = GBMConfig::default();
+    let config = GBMConfig::default().salted(salt);
 
     // Canonical sort + seeded shuffle -- IDENTICAL to `rescore` (same helper,
     // same key, same seed) so fold assignment and downstream q-values are
     // reproducible.
-    canonicalize_and_shuffle(&mut data);
+    canonicalize_and_shuffle(&mut data, salt);
 
     // Both lane projections read `data` in its post-shuffle order (see
     // `canonicalize_and_shuffle`), so row `i` is the same candidate in the
@@ -574,8 +585,13 @@ fn rescore_mlp_with(
     mut data: Vec<CompetedCandidate>,
     config: MlpConfig,
     library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
 ) -> RescoreResult {
-    canonicalize_and_shuffle(&mut data);
+    let config = MlpConfig {
+        seed: salt.apply(config.seed),
+        ..config
+    };
+    canonicalize_and_shuffle(&mut data, salt);
 
     // Fold assignment remains positional after this shuffle. Feature values are
     // streamed one row at a time into the MLP's two reusable batch buffers;
@@ -612,8 +628,12 @@ fn rescore_mlp_with(
 /// See `rescore_mlp_with` for the cross-fit and determinism contracts.
 ///
 /// Runtime and sensitivity comparisons are not constant across candidate counts.
-pub fn rescore_mlp(data: Vec<CompetedCandidate>, library: &ReferenceLibrary) -> RescoreResult {
-    rescore_mlp_with(data, MlpConfig::default(), library)
+pub fn rescore_mlp(
+    data: Vec<CompetedCandidate>,
+    library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
+) -> RescoreResult {
+    rescore_mlp_with(data, MlpConfig::default(), library, salt)
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,7 +1451,7 @@ mod feature_tests {
             streamed,
             build_all_matrix(&library, competed_rows(&data[..1]))
         );
-        let (out, stats) = rescore_lda(data, &library).unwrap();
+        let (out, stats) = rescore_lda(data, &library, RescoreSeedSalt::default()).unwrap();
         assert_eq!(out.len(), 90);
         assert!(!stats.is_empty());
         assert!(
@@ -1443,8 +1463,10 @@ mod feature_tests {
     #[test]
     fn rescore_lda_is_cross_fit_and_deterministic() {
         let n = 90;
-        let (out_a, stats_a) = rescore_lda(synthetic_competed(n), library()).unwrap();
-        let (out_b, _stats_b) = rescore_lda(synthetic_competed(n), library()).unwrap();
+        let (out_a, stats_a) =
+            rescore_lda(synthetic_competed(n), library(), RescoreSeedSalt::default()).unwrap();
+        let (out_b, _stats_b) =
+            rescore_lda(synthetic_competed(n), library(), RescoreSeedSalt::default()).unwrap();
 
         assert_eq!(out_a.len(), n as usize);
 
@@ -1473,9 +1495,76 @@ mod feature_tests {
         );
     }
 
+    fn shuffled_order(salt: RescoreSeedSalt) -> Vec<timsquery::models::OwnedSourceId> {
+        let mut data = synthetic_competed(60);
+        data.reverse();
+        canonicalize_and_shuffle(&mut data, salt);
+        data.into_iter()
+            .map(|candidate| candidate.scoring.identity.source_id)
+            .collect()
+    }
+
+    /// The default salt must keep the compiled shuffle seed, or every unsalted
+    /// run would silently change its fold assignment and scores.
+    #[test]
+    fn default_seed_salt_keeps_the_compiled_fold_shuffle() {
+        let mut expected = synthetic_competed(60);
+        expected.sort_unstable_by(|a, b| {
+            a.scoring
+                .identity
+                .source_id
+                .cmp(&b.scoring.identity.source_id)
+        });
+        expected.shuffle(&mut StdRng::seed_from_u64(RESCORE_SHUFFLE_SEED));
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|candidate| candidate.scoring.identity.source_id)
+            .collect();
+
+        assert_eq!(shuffled_order(RescoreSeedSalt::default()), expected);
+    }
+
+    #[test]
+    fn seed_salt_moves_the_fold_shuffle_deterministically() {
+        let salt = RescoreSeedSalt(0x5A17);
+        assert_eq!(shuffled_order(salt), shuffled_order(salt));
+        assert_ne!(
+            shuffled_order(salt),
+            shuffled_order(RescoreSeedSalt::default()),
+            "a salted run must assign folds differently"
+        );
+    }
+
+    #[test]
+    fn seed_salt_moves_rescorer_scores_deterministically() {
+        let n = 90;
+        let salt = RescoreSeedSalt(0x5A17);
+        let unsalted = RescoreSeedSalt::default();
+        let lda = |salt| {
+            rescore_lda(synthetic_competed(n), library(), salt)
+                .unwrap()
+                .0
+        };
+        let mlp = |salt| {
+            rescore_mlp_with(synthetic_competed(n), mlp_test_cfg(7), library(), salt)
+                .unwrap()
+                .0
+        };
+
+        assert_eq!(determinism_key(&lda(salt)), determinism_key(&lda(salt)));
+        assert_ne!(determinism_key(&lda(salt)), determinism_key(&lda(unsalted)));
+        assert_eq!(determinism_key(&mlp(salt)), determinism_key(&mlp(salt)));
+        assert_ne!(determinism_key(&mlp(salt)), determinism_key(&mlp(unsalted)));
+    }
+
     #[test]
     fn lda_sidecar_reports_every_linear_feature_including_zero_weights() {
-        let (_out, stats) = rescore_lda(synthetic_competed(90), library()).unwrap();
+        let (_out, stats) = rescore_lda(
+            synthetic_competed(90),
+            library(),
+            RescoreSeedSalt::default(),
+        )
+        .unwrap();
         assert_eq!(stats.len(), N_RESCORE_FOLDS as usize);
 
         for fs in &stats {
@@ -1646,7 +1735,14 @@ mod feature_tests {
         let n = 90;
 
         for seed in [7u64, 13, 42, 1234] {
-            let run = || rescore_mlp_with(synthetic_competed(n), mlp_test_cfg(seed), library());
+            let run = || {
+                rescore_mlp_with(
+                    synthetic_competed(n),
+                    mlp_test_cfg(seed),
+                    library(),
+                    RescoreSeedSalt::default(),
+                )
+            };
             let (out_a, stats_a) = run().unwrap();
             let (out_b, _) = run().unwrap();
 
@@ -1694,8 +1790,13 @@ mod feature_tests {
     #[test]
     fn mlp_streamed_rows_are_aligned_with_the_shuffled_data() {
         for seed in [7u64, 13, 42, 1234] {
-            let (out, _) =
-                rescore_mlp_with(synthetic_competed(120), mlp_test_cfg(seed), library()).unwrap();
+            let (out, _) = rescore_mlp_with(
+                synthetic_competed(120),
+                mlp_test_cfg(seed),
+                library(),
+                RescoreSeedSalt::default(),
+            )
+            .unwrap();
             let scores: Vec<f64> = out.iter().map(|r| r.discriminant_score as f64).collect();
             let is_target: Vec<bool> = out.iter().map(|r| r.scoring.identity.is_target).collect();
             let auc = pair_auc(&scores, &is_target);
@@ -1710,8 +1811,10 @@ mod feature_tests {
     #[test]
     fn rescore_hybrid_smoke_and_determinism() {
         let n = 360;
-        let (out_a, stats_a) = rescore_hybrid(synthetic_competed(n), library()).unwrap();
-        let (out_b, _stats_b) = rescore_hybrid(synthetic_competed(n), library()).unwrap();
+        let (out_a, stats_a) =
+            rescore_hybrid(synthetic_competed(n), library(), RescoreSeedSalt::default()).unwrap();
+        let (out_b, _stats_b) =
+            rescore_hybrid(synthetic_competed(n), library(), RescoreSeedSalt::default()).unwrap();
 
         assert_eq!(stats_a.len(), N_RESCORE_FOLDS as usize);
         for fs in &stats_a {
@@ -1814,7 +1917,7 @@ mod feature_tests {
     #[test]
     fn crossfit_rejects_incomplete_prediction_vectors() {
         let mut data = synthetic_competed(12);
-        canonicalize_and_shuffle(&mut data);
+        canonicalize_and_shuffle(&mut data, RescoreSeedSalt::default());
         let write_row =
             |c: &CompetedCandidate, out: &mut [f64]| write_competed_linear_row(library(), c, out);
         let dataset = hybrid_linear_dataset(library(), &data, &write_row);
@@ -1838,7 +1941,7 @@ mod feature_tests {
         const N: usize = 47;
 
         let mut data = synthetic_competed(N as u32);
-        canonicalize_and_shuffle(&mut data);
+        canonicalize_and_shuffle(&mut data, RescoreSeedSalt::default());
         let responses: Vec<f64> = data.iter().map(|c| c.get_y()).collect();
 
         let write_row =
@@ -1894,16 +1997,31 @@ mod feature_tests {
 
     #[test]
     fn standalone_mlp_rejects_an_untrainable_frame() {
-        let error = rescore_mlp_with(indistinguishable_competed(24), mlp_test_cfg(7), library())
-            .unwrap_err();
+        let error = rescore_mlp_with(
+            indistinguishable_competed(24),
+            mlp_test_cfg(7),
+            library(),
+            RescoreSeedSalt::default(),
+        )
+        .unwrap_err();
         assert!(matches!(error, RescoreError::Model { model: "MLP", .. }));
     }
 
     #[test]
     fn lda_and_hybrid_reject_an_untrainable_linear_frame() {
         for error in [
-            rescore_lda(indistinguishable_competed(24), library()).unwrap_err(),
-            rescore_hybrid(indistinguishable_competed(24), library()).unwrap_err(),
+            rescore_lda(
+                indistinguishable_competed(24),
+                library(),
+                RescoreSeedSalt::default(),
+            )
+            .unwrap_err(),
+            rescore_hybrid(
+                indistinguishable_competed(24),
+                library(),
+                RescoreSeedSalt::default(),
+            )
+            .unwrap_err(),
         ] {
             assert!(matches!(
                 error,
@@ -1950,7 +2068,12 @@ mod feature_tests {
     fn hybrid_lda_score_carries_the_linear_lane_into_the_gbm() {
         assert_nonlinear_lane_is_flat(&synthetic_competed(360), "lda_score");
 
-        let (out, stats) = rescore_hybrid(synthetic_competed(360), library()).unwrap();
+        let (out, stats) = rescore_hybrid(
+            synthetic_competed(360),
+            library(),
+            RescoreSeedSalt::default(),
+        )
+        .unwrap();
 
         let split_on_it = stats
             .iter()
