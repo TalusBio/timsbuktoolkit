@@ -262,9 +262,30 @@ impl<'de, T: RTIndex> Deserialize<'de> for CycleToRTMapping<T> {
     }
 }
 
+impl<T: RTIndex> alloc_track::HeapSize for CycleToRTMapping<T> {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            rt_milis,
+            phantom: _,
+        } = self;
+        alloc_track::flat_vec_bytes(rt_milis)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_bytes_counts_the_rt_buffer_capacity() {
+        use alloc_track::HeapSize;
+        let mut rt_milis = Vec::with_capacity(100);
+        rt_milis.extend([10, 20, 30]);
+        let capacity = rt_milis.capacity();
+        let mapping = CycleToRTMapping::<MS1CycleIndex>::new(rt_milis);
+        assert_eq!(mapping.heap_bytes(), capacity * size_of::<u32>());
+        assert!(capacity >= 100);
+    }
 
     #[test]
     fn test_ms1_cycle_index_serialization() {

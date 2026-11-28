@@ -8,6 +8,7 @@ mod dashboard;
 mod errors;
 mod filter_library;
 mod logging;
+mod mem_log;
 mod output_sink;
 mod predicted_library;
 mod processing;

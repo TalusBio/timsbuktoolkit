@@ -7863,6 +7863,7 @@ dependencies = [
 name = "timscentroid"
 version = "0.35.1"
 dependencies = [
+ "alloc_track",
  "arrow 59.2.0",
  "async-trait",
  "aws-config",
@@ -7898,6 +7899,7 @@ dependencies = [
 name = "timsquery"
 version = "0.35.1"
 dependencies = [
+ "alloc_track",
  "array2d",
  "arrow 59.2.0",
  "bon",
@@ -8095,6 +8097,7 @@ dependencies = [
 name = "timsseek"
 version = "0.35.1"
 dependencies = [
+ "alloc_track",
  "array2d",
  "arrow 59.2.0",
  "calibrt",

@@ -3,6 +3,15 @@
 //! Opt-in via the `enabled` feature. When off, `TrackingAllocator` is a
 //! zero-cost passthrough and `snap!` / `report_snapshot_diff` compile to
 //! nothing. See `.plans/2026-04-18-alloc-track.md` for design notes.
+//!
+//! [`HeapSize`] is always compiled: owning crates implement it so per-phase
+//! memory logs can name what holds the heap.
+
+mod heap_size;
+pub use heap_size::{
+    HeapSize,
+    flat_vec_bytes,
+};
 
 use std::alloc::{
     GlobalAlloc,

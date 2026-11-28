@@ -805,6 +805,59 @@ impl<T> std::fmt::Debug for RowValues<T> {
     }
 }
 
+impl alloc_track::HeapSize for DecoyGroups {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            codes,
+            labels,
+            singleton_limit: _,
+        } = self;
+        alloc_track::flat_vec_bytes(codes) + labels.heap_bytes()
+    }
+}
+
+/// `L: Copy` keeps fragment labels plain values, so their buffer is counted
+/// without a walk.
+impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
+    fn heap_bytes(&self) -> usize {
+        use alloc_track::flat_vec_bytes;
+        let Self {
+            caps: _,
+            decoy_resolution: _,
+            precursor_mz,
+            charge,
+            rt_values,
+            // A short scale label at most.
+            rt_axis: _,
+            rt_error,
+            mobility,
+            is_decoy,
+            pending_ids,
+            pending_groups,
+            source_ids,
+            decoy_groups,
+            frag_off,
+            frag_labels,
+            frag_mzs,
+            analytes,
+            entry_names,
+        } = self;
+        let rows = flat_vec_bytes(precursor_mz)
+            + flat_vec_bytes(charge)
+            + flat_vec_bytes(rt_values)
+            + flat_vec_bytes(mobility)
+            + flat_vec_bytes(is_decoy);
+        let ids = pending_ids.heap_bytes()
+            + pending_groups.heap_bytes()
+            + source_ids.heap_bytes()
+            + decoy_groups.heap_bytes()
+            + entry_names.heap_bytes();
+        let fragments =
+            flat_vec_bytes(frag_off) + flat_vec_bytes(frag_labels) + flat_vec_bytes(frag_mzs);
+        rows + ids + fragments + analytes.heap_bytes() + rt_error.heap_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
