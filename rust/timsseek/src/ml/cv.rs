@@ -169,6 +169,13 @@ impl Default for GBMConfig {
 }
 
 impl GBMConfig {
+    /// This config with its booster seed under `salt`. The booster samples
+    /// rows (`subsample`) and columns (`colsample_bytree`) from that seed.
+    pub(crate) fn salted(mut self, salt: super::RescoreSeedSalt) -> Self {
+        self.seed = salt.apply(self.seed);
+        self
+    }
+
     fn try_build(&self) -> Result<GradientBooster, ForustError> {
         let Self {
             iterations,

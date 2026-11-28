@@ -53,6 +53,11 @@ Four interchangeable rescorers in `ml/qvalues.rs`, selected by the
 same input, the same canonical sort + seeded shuffle, and the same FDR tail
 (`q = cummin(decoys / targets)`); only the discriminant differs.
 
+Every rescorer seed (fold shuffle, GBM sampling, MLP init) is XORed with
+`rescore_seed_salt` / `--rescore-seed-salt`. The default 0 keeps the compiled
+seeds; other values rerun the same build under different seeds to measure
+seed-to-seed noise.
+
 | Model | Feature lane | Fit |
 |---|---|---|
 | `gbm` | all | cross-validated gradient boosting (forust) |

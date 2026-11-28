@@ -333,6 +333,7 @@ impl SearchRun<'_> {
             calibration: &self.config.calibration,
             no_feature_stats: self.no_feature_stats,
             rescore_model: self.config.analysis.rescore_model,
+            rescore_seed_salt: self.config.analysis.rescore_seed_salt,
             trace_selection: self.trace_selection,
         };
         let report = processing::run_pipeline(

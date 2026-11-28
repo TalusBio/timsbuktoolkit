@@ -11,7 +11,10 @@ use timsquery::{
     IndexingCentroidingConfig,
     Tolerance,
 };
-use timsseek::ml::RescoreModel;
+use timsseek::ml::{
+    RescoreModel,
+    RescoreSeedSalt,
+};
 use timsseek::scoring::CalibrationConfig;
 use timsseek::scoring::apex_finding::DEFAULT_DENOISE_TRACES;
 use timsseek::{
@@ -256,6 +259,9 @@ pub struct AnalysisConfig {
 
     #[serde(default)]
     pub rescore_model: RescoreModel,
+
+    #[serde(default)]
+    pub rescore_seed_salt: RescoreSeedSalt,
 
     #[serde(default = "default_denoise_traces")]
     pub denoise_traces: bool,
