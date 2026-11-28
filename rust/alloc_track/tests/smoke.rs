@@ -49,3 +49,24 @@ fn counters_zero_const() {
     assert_eq!(z.total_bytes, 0);
     assert_eq!(z.hist, [0u64; 16]);
 }
+
+/// Growing a block counts only the size change. The default `realloc`
+/// (alloc + copy + free) would push the peak up by the whole new block while
+/// the old one is still counted.
+#[test]
+fn realloc_counts_the_size_change() {
+    const MIB: usize = 1 << 20;
+    let mut v: Vec<u8> = Vec::with_capacity(64 * MIB);
+    let mid = current();
+    v.reserve_exact(128 * MIB);
+    let after = current();
+    let live = |c: &Counters| usize::try_from(c.live_bytes).unwrap();
+    let peak = usize::try_from(after.peak_bytes).unwrap();
+    assert!(live(&after) >= live(&mid) + 64 * MIB);
+    assert!(
+        peak < live(&mid) + 96 * MIB,
+        "peak={peak} live_mid={}",
+        live(&mid)
+    );
+    drop(v);
+}

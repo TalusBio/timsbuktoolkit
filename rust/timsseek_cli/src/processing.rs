@@ -541,7 +541,11 @@ fn phase3_score<I: ScorerQueriable>(
     let n_chunks = total_peptides.div_ceil(chunk_size);
     let pb = make_progress_bar(n_chunks as u64, "Phase 3");
 
-    let mut results = Vec::new();
+    // Each library entry yields at most one result, so the bound is exact and
+    // known before scoring. Growing by doubling instead would leave up to 2x
+    // the rows in capacity, live through Phase 4.
+    let mut results = Vec::with_capacity(total_peptides);
+    let results_capacity = results.capacity();
     let mut skips = SkipCounts::default();
 
     let mut batch_scorer = pipeline.batch_scorer(
@@ -554,10 +558,19 @@ fn phase3_score<I: ScorerQueriable>(
     // scorer, which drives the lazy flyweight by index.
     for batch in speclib.chunks(chunk_size).progress_with(pb) {
         let (batch_results, batch_timings, batch_skips) = batch_scorer.score(&batch);
+        assert!(
+            batch_results.len() <= batch.len(),
+            "batch_results={} batch={}",
+            batch_results.len(),
+            batch.len()
+        );
         *timings += batch_timings;
         skips += batch_skips;
         results.extend(batch_results);
+        assert_eq!(results.capacity(), results_capacity, "results reallocated");
     }
+    // Return the skipped rows' slack. glibc shrinks a large block in place (mremap).
+    results.shrink_to_fit();
 
     let skipped = total_peptides - results.len();
     if skipped > total_peptides / 20 {
@@ -764,12 +777,9 @@ fn target_decoy_compete(
             }
         }
     }
-    // Each run is one competition. Keep only its highest-scoring member.
-    let group_lens: Vec<usize> = competition_groups.map(<[_]>::len).collect();
-
     info!(
         "Number of results after t/d competition: {}",
-        group_lens.len()
+        competition_groups.count()
     );
     let outcompeted_targets = targets_beaten_by_targets(&results);
     if outcompeted_targets > 0 {
@@ -780,18 +790,66 @@ fn target_decoy_compete(
         );
     }
 
-    let mut members = results.into_iter();
-    group_lens
+    keep_competition_winners(&mut results, score_cmp);
+    let mut competed = into_competed_in_place(results);
+    // The reused buffer still spans every Phase 3 row; return the losers' share.
+    competed.shrink_to_fit();
+    competed
+}
+
+/// Keep only each competition run's highest-scoring member, in run order, in
+/// the front of `sorted`, and drop the rest. Ties keep the last maximum, as
+/// [`Iterator::max_by`] does.
+///
+/// Works in place so Phase 4 never holds a second full-size buffer next to
+/// the Phase 3 results.
+fn keep_competition_winners(
+    sorted: &mut Vec<ScoredCandidate>,
+    score_cmp: impl Fn(&ScoredCandidate, &ScoredCandidate) -> std::cmp::Ordering,
+) {
+    let len = sorted.len();
+    let mut winners = 0;
+    let mut start = 0;
+    while start < len {
+        let mut end = start + 1;
+        while end < len
+            && sorted[end - 1]
+                .scoring
+                .identity
+                .competes_with(&sorted[end].scoring.identity)
+        {
+            end += 1;
+        }
+        let (winner, _) = sorted[start..end]
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| score_cmp(a, b))
+            .expect("runs are non-empty");
+        // `winners <= start`, so the swap only disturbs rows already decided.
+        assert!(winners <= start, "winners={winners} start={start}");
+        sorted.swap(winners, start + winner);
+        winners += 1;
+        start = end;
+    }
+    assert_eq!(start, len);
+    sorted.truncate(winners);
+}
+
+/// Convert competition winners without a second allocation: std collects a
+/// mapped `vec::IntoIter` into its own buffer when the target type is no
+/// larger and no more aligned. The const asserts keep that true.
+fn into_competed_in_place(winners: Vec<ScoredCandidate>) -> Vec<CompetedCandidate> {
+    const {
+        assert!(size_of::<CompetedCandidate>() <= size_of::<ScoredCandidate>());
+        assert!(align_of::<CompetedCandidate>() == align_of::<ScoredCandidate>());
+    }
+    let len = winners.len();
+    let competed: Vec<CompetedCandidate> = winners
         .into_iter()
-        .map(|len| {
-            members
-                .by_ref()
-                .take(len)
-                .max_by(score_cmp)
-                .expect("chunk_by yields non-empty runs")
-                .into_competed()
-        })
-        .collect()
+        .map(ScoredCandidate::into_competed)
+        .collect();
+    assert_eq!(competed.len(), len);
+    competed
 }
 
 pub fn run_pipeline(
@@ -1034,6 +1092,89 @@ mod tests {
             competed
                 .iter()
                 .any(|c| c.scoring.identity.source_id == "B".into())
+        );
+    }
+
+    /// The pre-in-place competition: collect one winner per run into a new
+    /// vec. Kept as the reference the in-place path must match bit for bit.
+    fn reference_winners(sorted: Vec<ScoredCandidate>) -> Vec<CompetedCandidate> {
+        let score_cmp = |a: &ScoredCandidate, b: &ScoredCandidate| {
+            a.scoring
+                .primary
+                .rank()
+                .partial_cmp(&b.scoring.primary.rank())
+                .unwrap()
+        };
+        let group_lens: Vec<usize> = sorted
+            .chunk_by(|a, b| a.scoring.identity.competes_with(&b.scoring.identity))
+            .map(<[_]>::len)
+            .collect();
+        let mut members = sorted.into_iter();
+        group_lens
+            .into_iter()
+            .map(|len| {
+                members
+                    .by_ref()
+                    .take(len)
+                    .max_by(score_cmp)
+                    .unwrap()
+                    .into_competed()
+            })
+            .collect()
+    }
+
+    /// Many groups of 1-4 members with scores from a small set, so ties pick
+    /// between distinct rows and a first-max/last-max mix-up would show.
+    #[test]
+    fn in_place_competition_matches_the_reference_path() {
+        let mut state = 0x9e37_79b9_u32;
+        let mut next = |bound: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % bound
+        };
+        let mut rows = Vec::with_capacity(400);
+        for group in 0..100 {
+            for member in 0..=next(4) {
+                let mut row = candidate(
+                    &format!("PEP{group}X{member}"),
+                    500.0 + f64::from(member),
+                    member == 0,
+                    group,
+                );
+                row.scoring.primary.main_score = f32::from(u8::try_from(next(3)).unwrap());
+                rows.push(row);
+            }
+        }
+        rows.sort_unstable_by_key(|row| row.scoring.identity.competition_key());
+
+        let expected = reference_winners(rows.clone());
+        keep_competition_winners(&mut rows, |a, b| {
+            a.scoring
+                .primary
+                .rank()
+                .partial_cmp(&b.scoring.primary.rank())
+                .unwrap()
+        });
+        let actual = into_competed_in_place(rows);
+        assert_eq!(actual.len(), 100);
+        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    }
+
+    /// A fresh collect would size the output to its length; reusing the
+    /// source buffer keeps its bytes, which is what keeps Phase 4 from holding
+    /// two full buffers.
+    #[test]
+    fn competed_conversion_reuses_the_results_buffer() {
+        let mut winners = Vec::with_capacity(64);
+        winners.push(candidate("A", 500.0, true, 0));
+        winners.push(candidate("B", 501.0, false, 1));
+        let source_bytes = winners.capacity() * size_of::<ScoredCandidate>();
+
+        let competed = into_competed_in_place(winners);
+        assert_eq!(competed.len(), 2);
+        assert_eq!(
+            competed.capacity(),
+            source_bytes / size_of::<CompetedCandidate>()
         );
     }
 }
