@@ -47,6 +47,7 @@ use timsseek::{
 };
 use tracing::{
     debug,
+    debug_span,
     info,
     warn,
 };
@@ -545,17 +546,12 @@ fn phase3_score<I: ScorerQueriable>(
     // fragmented range yields none: Phase 3 skips it through the same gate
     // counted here. So the bound is known before scoring. Growing by doubling
     // instead would leave up to 2x the rows in capacity, live through Phase 4.
-    let results_bound = {
-        let start = std::time::Instant::now();
-        let bound = pipeline.count_in_fragmented_range(speclib);
-        debug!(
-            results_bound = bound,
-            total_peptides,
-            elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
-            "Phase 3 results bound: library entries in the fragmented range"
-        );
-        bound
-    };
+    let results_bound = debug_span!("phase3::count_in_fragmented_range")
+        .in_scope(|| pipeline.count_in_fragmented_range(speclib));
+    debug!(
+        results_bound,
+        total_peptides, "Phase 3 results bound: library entries in the fragmented range"
+    );
     let mut results = Vec::with_capacity(results_bound);
     let mut results_capacity = results.capacity();
     let mut skips = SkipCounts::default();
