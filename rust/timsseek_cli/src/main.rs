@@ -6,6 +6,7 @@ mod config;
 #[cfg(feature = "dashboard")]
 mod dashboard;
 mod errors;
+mod filter_library;
 mod logging;
 mod output_sink;
 mod predicted_library;
@@ -74,6 +75,9 @@ fn run() -> std::result::Result<(), errors::CliError> {
     cli::warn_deprecated_spellings(std::env::args().skip(1));
 
     let cli = Cli::parse();
+    if let Some(Command::FilterLibrary(args)) = &cli.command {
+        return filter_library::run(args);
+    }
     if let Some(Command::BuildLibrary(build)) = &cli.command {
         // Ahead of any work, so prediction is not silent. Search installs its
         // own richer subscriber, which needs the resolved output directory to

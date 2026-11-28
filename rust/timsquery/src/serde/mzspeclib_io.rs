@@ -31,7 +31,12 @@
 //! different, and the counts are what tell them apart; see [`Degradation`].
 
 use std::collections::HashSet;
-use std::io::BufRead;
+use std::io::{
+    self,
+    BufRead,
+    BufReader,
+    Read,
+};
 use std::path::Path;
 
 use crate::models::{
@@ -131,6 +136,18 @@ const ION_MOBILITY_DRIFT_TIME: u32 = 1_002_476;
 /// msspeculator's numeric competition group, carried as a project-defined
 /// name/value pair because no PSI-MS term identifies it.
 const MSSPECULATOR_DECOY_GROUP: &str = "msspeculator:decoy_group";
+const SELECTED_ION_MZ: mzcv::Curie = mzcv::curie!(MS:1000744);
+const EXPERIMENTAL_PRECURSOR_MZ: mzcv::Curie = mzcv::curie!(MS:1003208);
+const ISOLATION_WINDOW_TARGET_MZ: mzcv::Curie = mzcv::curie!(MS:1000827);
+const RELATED_SPECTRUM_KEYS: mzcv::Curie = mzcv::curie!(MS:1003259);
+
+mod filter;
+pub use filter::{
+    FilterCounts,
+    FilterLibraryError,
+    PrecursorMzRange,
+    filter_mzspeclib,
+};
 
 /// Whether `accession` names a decoy spectrum.
 ///
@@ -172,16 +189,11 @@ pub fn sniff_mzspeclib_library_file(path: &Path) -> bool {
     if name.contains(".mzspeclib.") {
         return true;
     }
-    // gzip is opaque to a text probe, so an unrecognised name plus a `.gz`
-    // suffix is not this format.
-    if name.ends_with(".gz") {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(reader) = open_reader(path) else {
         return false;
     };
-    let mut first = String::new();
-    std::io::BufReader::new(file).read_line(&mut first).is_ok() && first.trim_end() == "<mzSpecLib>"
+    let mut first = String::with_capacity(64);
+    reader.take(64).read_line(&mut first).is_ok() && first.trim_end() == "<mzSpecLib>"
 }
 
 /// Open `path`, transparently decompressing a gzipped library.
@@ -191,15 +203,18 @@ pub fn sniff_mzspeclib_library_file(path: &Path) -> bool {
 /// plain.
 fn open_reader(path: &Path) -> Result<Box<dyn BufRead>, TargetReadingError> {
     let file = std::fs::File::open(path).map_err(TargetReadingError::IoError)?;
-    let gzipped = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gz"));
-    Ok(if gzipped {
-        Box::new(std::io::BufReader::new(flate2::read::GzDecoder::new(file)))
-    } else {
-        Box::new(std::io::BufReader::new(file))
-    })
+    let mut input = BufReader::new(file);
+    Ok(
+        if is_gzip(&mut input).map_err(TargetReadingError::IoError)? {
+            Box::new(BufReader::new(flate2::bufread::MultiGzDecoder::new(input)))
+        } else {
+            Box::new(input)
+        },
+    )
+}
+
+fn is_gzip(input: &mut impl BufRead) -> io::Result<bool> {
+    Ok(input.fill_buf()?.starts_with(&[0x1f, 0x8b]))
 }
 
 /// Read a library into a sealed arena.
@@ -626,28 +641,38 @@ fn precursor_mz(
     spectrum: &Spectrum,
     peptidoform: Option<&mzcore::sequence::PeptidoformIon>,
 ) -> f64 {
-    if let Some(precursor) = spectrum.description.precursor.first() {
-        if let Some(mz) = precursor.ions.first().map(|i| i.mz).filter(|mz| *mz > 0.0) {
-            return mz;
-        }
-        let target = f64::from(precursor.isolation_window.target);
-        if target > 0.0 {
-            return target;
-        }
-    }
+    spectrum
+        .description
+        .precursor
+        .first()
+        .and_then(|precursor| {
+            explicit_precursor_mz(
+                precursor.ions.first().map(|ion| ion.mz),
+                Some(precursor.isolation_window.target),
+            )
+        })
+        .or_else(|| analyte_precursor_mz(peptidoform))
+        .unwrap_or(0.0)
+}
+
+fn explicit_precursor_mz(selected: Option<f64>, isolation: Option<f32>) -> Option<f64> {
+    selected
+        .filter(|mz| *mz > 0.0)
+        .or_else(|| isolation.map(f64::from).filter(|mz| *mz > 0.0))
+}
+
+fn analyte_precursor_mz(peptidoform: Option<&mzcore::sequence::PeptidoformIon>) -> Option<f64> {
     // Last resort: the analyte's own composition, the way mzannotate's writer
     // derives `MS:1003053|theoretical monoisotopic m/z` from it.
-    peptidoform
-        .and_then(|ion| {
-            let carriers = ion.get_charge_carriers()?;
-            let charge = carriers.charge().value as f64;
-            if charge == 0.0 {
-                return None;
-            }
-            let formula = (ion.formulas() + carriers.formula()).to_vec().pop()?;
-            Some(formula.monoisotopic_mass().value / charge)
-        })
-        .unwrap_or(0.0)
+    peptidoform.and_then(|ion| {
+        let carriers = ion.get_charge_carriers()?;
+        let charge = carriers.charge().value as f64;
+        if charge == 0.0 {
+            return None;
+        }
+        let formula = (ion.formulas() + carriers.formula()).to_vec().pop()?;
+        Some(formula.monoisotopic_mass().value / charge)
+    })
 }
 
 /// `MS:1000041|charge state`, then the peptidoform's own charge carriers.
@@ -939,7 +964,7 @@ fn declared_group(spectrum: &Spectrum) -> Result<Option<DeclaredGroup>, TargetRe
         .attributes
         .iter()
         .flatten()
-        .find(|a| a.name.accession == mzcv::curie!(MS:1003259));
+        .find(|a| a.name.accession == RELATED_SPECTRUM_KEYS);
     let Some(related) = related else {
         return Ok(None);
     };

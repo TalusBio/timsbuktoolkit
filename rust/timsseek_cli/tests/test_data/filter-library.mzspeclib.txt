@@ -1,0 +1,66 @@
+<mzSpecLib>
+MS:1003186|library format version=1.0
+MS:1003188|library name=Range fixture
+[7]MS:1003275|other attribute name=fixture
+[7]MS:1003276|other attribute value=preserve me
+<AttributeSet Spectrum=all>
+MS:1003072|spectrum origin type=MS:1003074|predicted spectrum
+<AttributeSet Spectrum=Decoy>
+MS:1003072|spectrum origin type=MS:1003195|unnatural peptidoform decoy spectrum
+<Spectrum=2>
+MS:1003061|library spectrum name=Below
+MS:1000744|selected ion m/z=499
+MS:1000041|charge state=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation=PEPTIDEK/2
+<Peaks>
+120.0	0.5	y1
+<Spectrum=7>
+MS:1003061|library spectrum name=Lower bound target
+[3]MS:1003275|other attribute name=msspeculator:decoy_group
+[3]MS:1003276|other attribute value=42
+MS:1000744|selected ion m/z=500
+MS:1003208|experimental precursor monoisotopic m/z=490
+MS:1000041|charge state=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation=PEPTIDEK/2
+<Peaks>
+121.0	0.6	y1
+<Spectrum=11>
+MS:1003061|library spectrum name=Above
+MS:1000744|selected ion m/z=601
+MS:1000041|charge state=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation=PEPTIDEK/2
+<Peaks>
+122.0	0.7	y1
+<Spectrum=18>
+MS:1003061|library spectrum name=Upper bound decoy
+MS:1003212|library attribute set name=Decoy
+[1]MS:1003259|related spectrum keys=35
+[1]MS:1003261|related spectrum description=Upper bound target
+MS:1000744|selected ion m/z=600
+MS:1000041|charge state=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation=PEPTIDEK/2
+<Peaks>
+123.0	0.8	y1
+<Spectrum=24>
+MS:1003061|library spectrum name=Lower bound decoy
+MS:1003212|library attribute set name=Decoy
+[3]MS:1003275|other attribute name=msspeculator:decoy_group
+[3]MS:1003276|other attribute value=42
+MS:1000744|selected ion m/z=500
+MS:1000041|charge state=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation=PEPTIDEK/2
+<Peaks>
+124.0	0.9	y1
+<Spectrum=35>
+MS:1003061|library spectrum name=Upper bound target
+MS:1003208|experimental precursor monoisotopic m/z=600.00001
+MS:1000041|charge state=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation=PEPTIDEK/2
+<Peaks>
+125.0	1.0	y1

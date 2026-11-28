@@ -18,6 +18,7 @@ pub enum CliError {
     LibraryBuild {
         source: String,
     },
+    LibraryFilter(timsquery::serde::FilterLibraryError),
 }
 
 impl std::fmt::Display for CliError {
@@ -34,6 +35,7 @@ impl std::fmt::Display for CliError {
             }
             CliError::DataReading { source } => write!(f, "Error reading data: {}", source),
             CliError::LibraryBuild { source } => write!(f, "Error building library: {}", source),
+            CliError::LibraryFilter(source) => write!(f, "Error filtering library: {source}"),
         }
     }
 }
