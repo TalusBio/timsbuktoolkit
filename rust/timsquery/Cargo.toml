@@ -39,6 +39,10 @@ mzannotate = { workspace = true }
 mzcore = { workspace = true }
 mzcv = { workspace = true }
 flate2 = "1.1"
+# filter-library: provenance checksum, group index, atomic output.
+sha2 = "0.10"
+rusqlite = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 # Forward mzML/mzdata ingest support down to timscentroid, where the reader lives.
@@ -47,10 +51,6 @@ mzdata = ["timscentroid/mzdata"]
 # Constructors for the opaque arena handles (`models::test_handles`). Enabled
 # only through a `dev-dependency`, so a shipped build still cannot mint one.
 test-support = []
-
-[dev-dependencies]
-tempfile = { workspace = true }
-
 
 [lib]
 

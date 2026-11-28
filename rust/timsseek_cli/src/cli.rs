@@ -72,6 +72,9 @@ pub enum Command {
     Search(Box<SearchArgs>),
     /// Predict a spectral library from a FASTA or peptide TSV and write it.
     BuildLibrary(Box<BuildLibraryArgs>),
+    /// Library prep for the benchmark: keep mzSpecLib spectra in an inclusive precursor m/z range.
+    #[command(hide = true)]
+    FilterLibrary(crate::filter_library::FilterLibraryArgs),
 }
 
 /// Subcommand spelling put on a clock, warned about by

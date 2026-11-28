@@ -19,5 +19,11 @@ pub use library_file::{
     read_targets,
     read_targets_with,
 };
+pub use mzspeclib_io::{
+    FilterCounts,
+    FilterLibraryError,
+    PrecursorMzRange,
+    filter_mzspeclib,
+};
 pub use precursor_extras::PrecursorExtras;
 pub use spectronaut_io::LibrarySniffError;
