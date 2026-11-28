@@ -541,11 +541,23 @@ fn phase3_score<I: ScorerQueriable>(
     let n_chunks = total_peptides.div_ceil(chunk_size);
     let pb = make_progress_bar(n_chunks as u64, "Phase 3");
 
-    // Each library entry yields at most one result, so the bound is exact and
-    // known before scoring. Growing by doubling instead would leave up to 2x
-    // the rows in capacity, live through Phase 4.
-    let mut results = Vec::with_capacity(total_peptides);
-    let results_capacity = results.capacity();
+    // Each library entry yields at most one result, and an entry outside the
+    // fragmented range yields none: Phase 3 skips it through the same gate
+    // counted here. So the bound is known before scoring. Growing by doubling
+    // instead would leave up to 2x the rows in capacity, live through Phase 4.
+    let results_bound = {
+        let start = std::time::Instant::now();
+        let bound = pipeline.count_in_fragmented_range(speclib);
+        debug!(
+            results_bound = bound,
+            total_peptides,
+            elapsed_ms = start.elapsed().as_secs_f64() * 1000.0,
+            "Phase 3 results bound: library entries in the fragmented range"
+        );
+        bound
+    };
+    let mut results = Vec::with_capacity(results_bound);
+    let mut results_capacity = results.capacity();
     let mut skips = SkipCounts::default();
 
     let mut batch_scorer = pipeline.batch_scorer(
@@ -558,14 +570,37 @@ fn phase3_score<I: ScorerQueriable>(
     // scorer, which drives the lazy flyweight by index.
     for batch in speclib.chunks(chunk_size).progress_with(pb) {
         let (batch_results, batch_timings, batch_skips) = batch_scorer.score(&batch);
+        let batch_in_range = usize::try_from(batch_skips.precursor_out_of_fragmented_range)
+            .ok()
+            .and_then(|out_of_range| batch.len().checked_sub(out_of_range))
+            .expect("range skips are a subset of the batch");
         assert!(
-            batch_results.len() <= batch.len(),
-            "batch_results={} batch={}",
+            batch_results.len() <= batch_in_range,
+            "batch_results={} batch_in_range={batch_in_range} batch={}",
             batch_results.len(),
             batch.len()
         );
         *timings += batch_timings;
         skips += batch_skips;
+        if results_capacity - results.len() < batch_results.len() {
+            // The bound undercounted: the gate counted above and the gate
+            // Phase 3 applied disagree. That is a bug, so fail in debug; in
+            // release, grow once and keep going rather than lose the run.
+            debug_assert!(
+                false,
+                "Phase 3 results bound too small: bound={results_bound} len={} batch={}",
+                results.len(),
+                batch_results.len()
+            );
+            warn!(
+                "Phase 3 results bound too small (bound={results_bound}, len={}, batch={}); \
+                 growing the results buffer",
+                results.len(),
+                batch_results.len()
+            );
+            results.reserve(batch_results.len());
+            results_capacity = results.capacity();
+        }
         results.extend(batch_results);
         assert_eq!(results.capacity(), results_capacity, "results reallocated");
     }

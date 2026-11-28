@@ -626,6 +626,33 @@ pub struct Scorer<I: ScorerQueriable> {
 }
 
 impl<I: ScorerQueriable> Scorer<I> {
+    /// The precursor-range gate shared by Phase 1 and Phase 3: a query is
+    /// scored only when its precursor m/z limits overlap the acquisition's
+    /// fragmented range. Phase 3 skips the rest as
+    /// [`SkipReason::PrecursorOutOfFragmentedRange`] before any extraction.
+    pub fn precursor_in_fragmented_range(&self, query: &RefQuery<'_>) -> bool {
+        let (lower, upper) = query.precursor_mz_limits();
+        let limits = TupleRange::try_new(lower, upper).expect("Should already be ordered");
+        self.fragmented_range.intersects(limits)
+    }
+
+    /// Library entries that pass [`Self::precursor_in_fragmented_range`].
+    ///
+    /// Phase 3 yields at most one result per entry and none for an entry the
+    /// gate rejects, so this is an upper bound on its result count.
+    pub fn count_in_fragmented_range(&self, library: &ReferenceLibrary) -> usize {
+        let count = library
+            .iter()
+            .filter(|query| self.precursor_in_fragmented_range(query))
+            .count();
+        assert!(
+            count <= library.len(),
+            "count={count} len={}",
+            library.len()
+        );
+        count
+    }
+
     pub fn acquisition_rt_range_seconds(&self) -> (f64, f64) {
         let (lo, hi) = self.index.ms1_cycle_mapping().range_milis();
         (lo as f64 / 1000.0, hi as f64 / 1000.0)
@@ -1106,11 +1133,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         // `fold_reduce` scores contiguous blocks, driving the flyweight by
         // index; the flyweight itself is never stored.
         // Precursor-range gate over the flyweight geometry.
-        let filter_fn = |q: &RefQuery<'_>| {
-            let tmp = q.precursor_mz_limits();
-            let lims = TupleRange::try_new(tmp.0, tmp.1).expect("Should already be ordered");
-            self.fragmented_range.intersects(lims)
-        };
+        let filter_fn = |q: &RefQuery<'_>| self.precursor_in_fragmented_range(q);
         // All Phase 3 extractions retain at most this many fragment rows.
         let max_frags = TOP_N_FRAGMENTS;
 
@@ -1320,11 +1343,7 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
         // The flat index IS the global speclib index (see `Speclib::item_at`),
         // so it doubles as `CalibrantCandidate::speclib_index` -- no separate
         // chunk offset needed.
-        let filter_fn = |q: &RefQuery<'_>| {
-            let tmp = q.precursor_mz_limits();
-            let lims = TupleRange::try_new(tmp.0, tmp.1).expect("Should already be ordered");
-            scorer.fragmented_range.intersects(lims)
-        };
+        let filter_fn = |q: &RefQuery<'_>| scorer.precursor_in_fragmented_range(q);
 
         let num_cycles = scorer.num_cycles();
         let rt = scorer.prescore_rt();
@@ -1539,5 +1558,93 @@ mod tests {
             scores
         };
         assert_eq!(scores(&direct), scores(&left));
+    }
+
+    /// One MS2 window over 440-560 m/z with a single peak, so Phase 3 can run
+    /// end to end without calibration.
+    fn one_window_scorer() -> Scorer<timscentroid::IndexedTimstofPeaks> {
+        use timscentroid::geometry::QuadrupoleIsolationScheme;
+        use timscentroid::indexing::{
+            IndexedPeak,
+            IndexedPeakGroup,
+        };
+        use timscentroid::rt_mapping::{
+            CycleToRTMapping,
+            WindowCycleIndex,
+        };
+        let ms2 = vec![IndexedPeak {
+            mz: 300.0,
+            intensity: 1.0,
+            mobility_ook0: half::f16::ONE,
+            cycle_index: WindowCycleIndex::new(0),
+        }];
+        let (ms2, _) = IndexedPeakGroup::testing_new(ms2, CycleToRTMapping::new(vec![0]), 4);
+        let ms1 = vec![IndexedPeak {
+            mz: 500.0,
+            intensity: 1.0,
+            mobility_ook0: half::f16::ONE,
+            cycle_index: MS1CycleIndex::new(0),
+        }];
+        let (ms1, _) = IndexedPeakGroup::testing_new(ms1, CycleToRTMapping::new(vec![0]), 4);
+        let window = QuadrupoleIsolationScheme::from_xxyy([(440.0, 560.0, 0.0, 2.0)].into_iter());
+        Scorer {
+            index: timscentroid::IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)]),
+            broad_tolerance: timsquery::Tolerance::default(),
+            fragmented_range: (440.0, 560.0).try_into().unwrap(),
+            denoise_traces: false,
+        }
+    }
+
+    /// Library rows below, inside, straddling and above the 440-560 window.
+    fn precursor_spread_lib() -> ReferenceLibrary {
+        let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+        let frags = [
+            (IonAnnot::try_from("y3").unwrap(), 300.0),
+            (IonAnnot::try_from("y8").unwrap(), 800.0),
+        ];
+        for precursor_mz in [300.0, 439.5, 450.0, 500.0, 559.9, 600.0, 900.0] {
+            geom.push_row(Row {
+                precursor_mz,
+                charge: 2,
+                mobility: 1.0,
+                frags: &frags,
+                ..Default::default()
+            });
+        }
+        let geom = geom
+            .seal(crate::models::DecoyPolicy::Never)
+            .expect("fixture ids are usable");
+        let frag_intens = std::iter::repeat_n([1.0, 0.5], 7).flatten().collect();
+        ReferenceLibrary::from_sealed_arena(timsquery::serde::TargetTable::Mzpaf {
+            geom,
+            frag_intens: Some(frag_intens),
+        })
+        .expect("fixture is a valid reference library")
+    }
+
+    /// The pre-Phase-3 count must agree with the entries Phase 3 does not skip
+    /// as out of the fragmented range: it sizes the results buffer.
+    #[test]
+    fn fragmented_range_count_matches_phase3_range_skips() {
+        let scorer = one_window_scorer();
+        let lib = precursor_spread_lib();
+        let in_range = scorer.count_in_fragmented_range(&lib);
+        // The fixture must exercise both sides of the gate.
+        assert!(in_range > 0, "in_range={in_range}");
+        assert!(
+            in_range < lib.len(),
+            "in_range={in_range} len={}",
+            lib.len()
+        );
+
+        let flats: Vec<_> = lib.geometry().flats().collect();
+        let (results, _, skips) = scorer.batch_scorer(&lib, None, None, None).score(&flats);
+        let out_of_range = usize::try_from(skips.precursor_out_of_fragmented_range).unwrap();
+        assert_eq!(in_range, lib.len() - out_of_range);
+        assert!(
+            results.len() <= in_range,
+            "results={} in_range={in_range}",
+            results.len()
+        );
     }
 }
