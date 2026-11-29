@@ -437,6 +437,7 @@ impl ReferenceLibrary {
     /// itself; all public loading routes finish here and report the resolved plan.
     pub(crate) fn from_sealed_arena(arena: TargetTable) -> Result<Self, TargetReadingError> {
         let lib = Self::from_arena(arena)?;
+        lib.report_precursor_filter();
         lib.report_decoys();
         lib.report_scoring_plan();
         lib.log_entry_stats();
@@ -499,6 +500,33 @@ impl ReferenceLibrary {
             return 0.0;
         }
         self.geom.n_fragments() as f64 / n_rows as f64
+    }
+
+    /// The precursor filter the rows were read through, and what it dropped.
+    pub fn precursor_filter(&self) -> timsquery::models::PrecursorFilterOutcome {
+        self.geom.precursor_filter()
+    }
+
+    /// One line per load: how many stored rows the acquisition's fragmented
+    /// range kept and dropped, or that no range was applied.
+    fn report_precursor_filter(&self) {
+        let timsquery::models::PrecursorFilterOutcome {
+            filter,
+            rows_dropped,
+        } = self.precursor_filter();
+        let rows_kept = self.geom.n_rows();
+        match filter {
+            timsquery::models::PrecursorFilter::Unrestricted => {
+                assert_eq!(rows_dropped, 0);
+                tracing::info!("Library precursor filter: none; kept all {rows_kept} stored rows");
+            }
+            timsquery::models::PrecursorFilter::Within(range) => tracing::info!(
+                "Library precursor filter: kept {rows_kept} stored rows, dropped {rows_dropped} \
+                 outside {:.3}-{:.3} m/z",
+                range.start(),
+                range.end(),
+            ),
+        }
     }
 
     /// What will actually be scored on the decoy side of the FDR estimate.
@@ -1620,6 +1648,7 @@ mod load_tests {
             crate::models::LoadPolicy {
                 decoys: crate::models::DecoyPolicy::IfMissing,
                 unannotated: crate::models::UnannotatedPeaks::Skip,
+                ..Default::default()
             },
         )
         .expect_err("a library with nothing to score against is not searchable");

@@ -4,6 +4,7 @@ pub mod capabilities;
 pub mod extraction_query;
 pub mod indexed_data;
 mod lazy;
+pub mod precursor_filter;
 pub mod query_handle;
 pub mod retention_time;
 pub use retention_time::{
@@ -26,6 +27,11 @@ pub use capabilities::{
     FragmentFeatureState,
     IsotopeStrategy,
     TargetCapabilities,
+};
+pub use precursor_filter::{
+    PrecursorFilter,
+    PrecursorFilterOutcome,
+    precursor_in_fragmented_range,
 };
 pub use query_handle::{
     Query,

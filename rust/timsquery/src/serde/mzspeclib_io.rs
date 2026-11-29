@@ -248,7 +248,8 @@ fn read_counting_degradation(
     let mut parser = MzSpecLibLibrary::open(reader, Some(path.to_path_buf()), ontologies())
         .map_err(|e| TargetReadingError::SpeclibParse(format!("mzSpecLib header: {e}")))?;
 
-    let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+    let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
+        .with_precursor_filter(policy.precursor);
     let mut frag_intens: Vec<f32> = Vec::new();
     let mut spectrum_keys = Vec::new();
     let mut related_keys = HashSet::new();
@@ -284,6 +285,11 @@ fn read_counting_degradation(
         // Dropped here, so the decoy's peaks are never pushed and its group
         // never interns.
         if !policy.decoys.accepts(row.is_decoy) {
+            continue;
+        }
+        // Outside the acquisition: never pushed, so neither its peaks nor its
+        // key reach the arena.
+        if !geom.admits_precursor(row.precursor_mz, row.charge) {
             continue;
         }
         // Counted past that filter rather than inside the extract, because the
@@ -2059,5 +2065,147 @@ mod tests {
             !is_ms_term(&term(None), SPECTRUM_ORIGIN_TYPE),
             "a param with no vocabulary names no controlled term"
         );
+    }
+
+    /// A library of annotated entries at the given `(selected ion m/z, charge)`,
+    /// named `p<i>` in order. Annotated, so an unfiltered load derives mass-shift
+    /// decoys.
+    fn precursor_library(entries: &[(f64, u8)]) -> (tempfile::TempDir, PathBuf) {
+        let mut text = String::from(
+            "<mzSpecLib>\nMS:1003186|library format version=1.0\nMS:1003188|library name=precursors\n",
+        );
+        for (i, (mz, charge)) in entries.iter().enumerate() {
+            text.push_str(&format!(
+                "<Spectrum={}>\nMS:1003061|library spectrum name=p{i}\nMS:1000041|charge state={charge}\n\
+                 MS:1000744|selected ion m/z={mz}\nMS:1003059|number of peaks=2\n<Analyte=1>\n\
+                 MS:1003270|proforma peptidoform ion notation=PEPTIDEK/{charge}\n<Peaks>\n\
+                 227.10\t0.5\tb2\n376.20\t1.0\ty3\n\n",
+                i + 1
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("precursors.mzspeclib.txt");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    fn read_filtered(path: &Path, precursor: crate::models::PrecursorFilter) -> TargetTable {
+        read_mzspeclib_library_file(
+            path,
+            LoadPolicy {
+                precursor,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn ids_and_sidecar(table: &TargetTable) -> (Vec<String>, &TargetColumns<IonAnnot>) {
+        let TargetTable::Mzpaf { geom, frag_intens } = table else {
+            panic!("mzSpecLib carries ion chemistry");
+        };
+        assert_eq!(frag_intens.as_ref().unwrap().len(), geom.n_fragments());
+        (
+            geom.rows().map(|r| geom.output_id(r).to_string()).collect(),
+            geom,
+        )
+    }
+
+    fn fragmented(lower: f64, upper: f64) -> crate::utils::TupleRange<f64> {
+        crate::utils::TupleRange::try_new(lower, upper).unwrap()
+    }
+
+    /// Rows whose every variant is outside the range are never pushed: their
+    /// fragments and intensities are absent, and the arena counts them.
+    #[test]
+    fn a_fragmented_range_drops_rows_outside_it_while_reading() {
+        let (_dir, path) = precursor_library(&[(300.0, 2), (500.0, 2), (900.0, 2), (1300.0, 2)]);
+        let filter = crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0);
+        let table = read_filtered(&path, filter);
+        let (ids, geom) = ids_and_sidecar(&table);
+        assert_eq!(ids, ["p1", "p2"]);
+        assert_eq!(geom.precursor_filter().filter, filter);
+        assert_eq!(geom.precursor_filter().rows_dropped, 2);
+    }
+
+    /// A row just past the edge is dropped by the bare range and kept once the
+    /// range is padded.
+    #[test]
+    fn padding_keeps_rows_just_past_the_edge() {
+        // Charge 2 reaches 7.0 m/z below the mono (the minus decoy), so 1210
+        // misses 1200 but meets 1205.
+        let (_dir, path) = precursor_library(&[(1210.0, 2), (800.0, 2)]);
+        let bare = read_filtered(
+            &path,
+            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0),
+        );
+        assert_eq!(ids_and_sidecar(&bare).0, ["p1"]);
+        let padded = read_filtered(
+            &path,
+            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 5.0, 5.0),
+        );
+        assert_eq!(ids_and_sidecar(&padded).0, ["p0", "p1"]);
+        assert_eq!(
+            ids_and_sidecar(&padded).1.precursor_filter().rows_dropped,
+            0
+        );
+    }
+
+    /// No range known (the probe failed): every row is read.
+    #[test]
+    fn an_unrestricted_load_keeps_every_row() {
+        let (_dir, path) = precursor_library(&[(300.0, 2), (500.0, 2), (1300.0, 2)]);
+        let table = read_filtered(&path, crate::models::PrecursorFilter::Unrestricted);
+        let (ids, geom) = ids_and_sidecar(&table);
+        assert_eq!(ids, ["p0", "p1", "p2"]);
+        assert_eq!(geom.precursor_filter().rows_dropped, 0);
+    }
+
+    /// The load keeps a superset of what the search scores: every entry
+    /// (target or derived decoy) that passes the search's unpadded gate in an
+    /// unfiltered load belongs to a row the filtered load kept. Swept across
+    /// both edges at every charge, where decoy reach and isotopes matter.
+    #[test]
+    fn the_load_filter_never_drops_an_entry_the_search_gate_scores() {
+        let range = fragmented(400.0, 1200.0);
+        let mut entries = Vec::with_capacity(4 * 2 * 161);
+        for charge in 1..=4u8 {
+            for edge in [400.0, 1200.0] {
+                for step in 0..=160 {
+                    entries.push((edge - 20.0 + 0.25 * f64::from(step), charge));
+                }
+            }
+        }
+        let (_dir, path) = precursor_library(&entries);
+        let unfiltered = read_filtered(&path, crate::models::PrecursorFilter::Unrestricted);
+        let filtered = read_filtered(
+            &path,
+            crate::models::PrecursorFilter::padded(range, 0.0, 0.0),
+        );
+        let (_, all) = ids_and_sidecar(&unfiltered);
+        let (kept, trimmed) = ids_and_sidecar(&filtered);
+        assert!(matches!(
+            all.capabilities().decoys,
+            crate::models::DecoyStrategy::MassShift { .. }
+        ));
+
+        let kept: std::collections::HashSet<String> = kept.into_iter().collect();
+        let mut scored = 0;
+        for flat in all.flats() {
+            let query = all.item_at(flat);
+            let limits = crate::traits::Target::precursor_mz_limits(&query);
+            if crate::models::precursor_in_fragmented_range(range, limits) {
+                scored += 1;
+                let id = all.output_id(query.row()).to_string();
+                assert!(
+                    kept.contains(&id),
+                    "{id} scored at {limits:?} but dropped at load"
+                );
+            }
+        }
+        assert!(scored > 0);
+        let dropped = trimmed.precursor_filter().rows_dropped;
+        assert!(dropped > 0, "the sweep reaches past the decoy reach");
+        assert_eq!(kept.len() as u64 + dropped, all.n_rows() as u64);
     }
 }

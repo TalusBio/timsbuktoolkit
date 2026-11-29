@@ -204,7 +204,7 @@ impl TargetTable {
     /// too, so `seal()` sees shipped decoys and the timsseek parse gate sees the
     /// modified sequence.
     fn mzpaf_with_intensities(
-        decoys: DecoyPolicy,
+        policy: LoadPolicy,
         egs: Vec<OwnedTarget<IonAnnot>>,
         rows: Vec<PrecursorExtras>,
     ) -> Result<Self, TargetReadingError> {
@@ -216,7 +216,8 @@ impl TargetTable {
             )));
         }
 
-        let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+        let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
+            .with_precursor_filter(policy.precursor);
         let mut frag_intens: Vec<f32> = Vec::new();
 
         for (eg, row) in egs.iter().zip(rows) {
@@ -224,7 +225,10 @@ impl TargetTable {
             // through this adapter. Dropping a shipped decoy here rather than
             // after sealing means its fragments are never parsed and the
             // arena's own `MassShift` downgrade never sees it.
-            if !decoys.accepts(row.is_decoy) {
+            if !policy.decoys.accepts(row.is_decoy) {
+                continue;
+            }
+            if !geom.admits_precursor(eg.precursor_mz(), eg.precursor_charge()) {
                 continue;
             }
             // Reference intensities keyed by fragment label (see fn docs).
@@ -262,7 +266,7 @@ impl TargetTable {
             )));
         }
 
-        let geom = geom.seal(decoys)?;
+        let geom = geom.seal(policy.decoys)?;
         Ok(TargetTable::Mzpaf {
             geom,
             frag_intens: Some(frag_intens),
@@ -285,16 +289,20 @@ impl TargetTable {
     /// historical behavior where timsseek rejected that shape.
     fn from_elution_groups(
         egc: ElutionGroupCollection,
-        decoys: DecoyPolicy,
+        policy: LoadPolicy,
     ) -> Result<Self, TargetReadingError> {
         match egc {
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)) => {
-                Self::mzpaf_with_intensities(decoys, egs, extras)
+                Self::mzpaf_with_intensities(policy, egs, extras)
             }
             ElutionGroupCollection::MzpafLabels(egs, None) => {
                 let mut geom =
-                    TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+                    TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
+                        .with_precursor_filter(policy.precursor);
                 for eg in &egs {
+                    if !geom.admits_precursor(eg.precursor_mz(), eg.precursor_charge()) {
+                        continue;
+                    }
                     let frags: Vec<(IonAnnot, f64)> =
                         eg.iter_fragments().map(|(l, mz)| (*l, mz)).collect();
                     geom.push_row(Row {
@@ -307,7 +315,7 @@ impl TargetTable {
                         ..Default::default()
                     });
                 }
-                let geom = geom.seal(decoys)?;
+                let geom = geom.seal(policy.decoys)?;
                 Ok(TargetTable::Mzpaf {
                     geom,
                     frag_intens: None,
@@ -323,8 +331,12 @@ impl TargetTable {
                 // target's own fragments.
                 let mut geom = TargetColumnsBuilder::with_capabilities(
                     TargetCapabilities::default_unlabeled(),
-                );
+                )
+                .with_precursor_filter(policy.precursor);
                 for eg in &egs {
+                    if !geom.admits_precursor(eg.precursor_mz(), eg.precursor_charge()) {
+                        continue;
+                    }
                     let frags: Vec<(Arc<str>, f64)> = eg
                         .iter_fragments()
                         .map(|(l, mz)| (Arc::<str>::from(l.as_str()), mz))
@@ -388,7 +400,7 @@ impl LibraryReader for DiannParquetReader {
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy.decoys,
+            policy,
         )
     }
 }
@@ -410,7 +422,7 @@ impl LibraryReader for DiannTsvReader {
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy.decoys,
+            policy,
         )
     }
 }
@@ -432,7 +444,7 @@ impl LibraryReader for SpectronautReader {
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy.decoys,
+            policy,
         )
     }
 }
@@ -454,7 +466,7 @@ impl LibraryReader for SkylineReader {
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy.decoys,
+            policy,
         )
     }
 }
@@ -472,7 +484,7 @@ impl LibraryReader for DiannSpeclibReader {
     }
 
     fn read(&self, path: &Path, policy: LoadPolicy) -> Result<TargetTable, TargetReadingError> {
-        read_diann_speclib_library_file(path, policy.decoys)
+        read_diann_speclib_library_file(path, policy)
     }
 }
 
@@ -560,7 +572,7 @@ pub fn read_targets_with<T: AsRef<Path>>(
     // got further, since a `.speclib` desync says more than "not valid JSON".
     info!("Dispatching library read to json (terminal)");
     match ElutionGroupCollection::try_read_json(path) {
-        Ok(egs) => TargetTable::from_elution_groups(egs, policy.decoys),
+        Ok(egs) => TargetTable::from_elution_groups(egs, policy),
         Err(e) => Err(last_err.unwrap_or(e)),
     }
 }

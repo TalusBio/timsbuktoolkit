@@ -149,3 +149,56 @@ fn ingests_synthetic_dia_mzml() {
     );
     assert_eq!(rts[0], 6000);
 }
+
+/// The metadata-only probe reports the hull the built index reports, so a
+/// library trimmed by it before the index exists keeps every entry the search
+/// would score. Then a window only an MS2 before the first MS1 declares: the
+/// index skips that spectrum, the probe still counts it (a superset, never a
+/// subset).
+#[test]
+fn metadata_probe_matches_the_index_hull() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("synthetic.mzML");
+    std::fs::write(&path, synthetic_dia_mzml()).unwrap();
+
+    let probed = timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).unwrap();
+    let cfg = timscentroid::IndexingCentroidingConfig::default();
+    let index = from_mzml_file(&path, &cfg).unwrap();
+    assert_eq!(probed, index.fragmented_range());
+    assert_eq!(probed.as_tuple(), (400.0, 404.0));
+
+    let warm_up = spectrum(
+        0,
+        "scan=warmup",
+        2,
+        0.05,
+        Some((380.0, 382.0)),
+        &[(300.0, 10.0)],
+    );
+    let with_warm_up =
+        synthetic_dia_mzml().replacen("<spectrum ", &format!("{warm_up}<spectrum "), 1);
+    std::fs::write(&path, with_warm_up).unwrap();
+    let probed = timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).unwrap();
+    let index = from_mzml_file(&path, &cfg).unwrap();
+    assert_eq!(index.fragmented_range().as_tuple(), (400.0, 404.0));
+    assert_eq!(probed.as_tuple(), (380.0, 404.0));
+}
+
+/// An mzML with no MS2 window has no range to probe.
+#[test]
+fn metadata_probe_without_ms2_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ms1_only.mzML");
+    let ms1 = spectrum(0, "scan=1", 1, 0.1, None, &[(500.0, 1.0)]);
+    std::fs::write(
+        &path,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
+  <run id="synthetic"><spectrumList count="1">{ms1}</spectrumList></run>
+</mzML>"#
+        ),
+    )
+    .unwrap();
+    assert!(timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).is_err());
+}

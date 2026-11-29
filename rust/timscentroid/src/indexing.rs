@@ -302,25 +302,20 @@ impl IndexedTimstofPeaks {
         }
     }
 
+    /// The m/z hull of every MS2 window group, by
+    /// [`crate::geometry::fragmented_range_of`].
+    ///
+    /// # Panics
+    /// When the index has no MS2 window group (not a DIA run).
     pub fn fragmented_range(&self) -> TupleRange<f64> {
-        let mut min_mz = f64::MAX;
-        let mut max_mz = f64::MIN;
         for (wg, _peaks) in self.ms2_window_groups.iter() {
-            let (start, end) = wg
-                .fragmented_range()
-                .expect("Window group should have a valid range");
-            if start < min_mz {
-                min_mz = start;
-            }
-            if end > max_mz {
-                max_mz = end;
-            }
+            assert!(
+                wg.fragmented_range().is_some(),
+                "Window group should have a valid range"
+            );
         }
-        if min_mz <= max_mz {
-            TupleRange::try_new(min_mz, max_mz).unwrap()
-        } else {
-            panic!("No window groups found when calculating fragmented range");
-        }
+        crate::geometry::fragmented_range_of(self.ms2_window_groups.iter().map(|(wg, _)| wg))
+            .expect("No window groups found when calculating fragmented range")
     }
 
     /// Print a summary of the indexed peaks.
@@ -1950,6 +1945,50 @@ mod tests {
                 cycle_index: T::new(cycle_index),
             })
             .collect()
+    }
+
+    /// `metadata.json` alone yields the hull the loaded index reports, even
+    /// with every peak shard gone.
+    #[test]
+    fn saved_index_fragmented_range_reads_metadata_only() {
+        let rts = vec![100, 200];
+        let (ms1, _) = IndexedPeakGroup::new(
+            tuples_to_peaks(&[(500.0, 1.0, 1.0, 0)]),
+            CycleToRTMapping::<MS1CycleIndex>::new(rts.clone()),
+            4,
+        );
+        let group = |mz: f32| {
+            IndexedPeakGroup::new(
+                tuples_to_peaks(&[(mz, 1.0, 1.0, 0)]),
+                CycleToRTMapping::<WindowCycleIndex>::new(rts.clone()),
+                4,
+            )
+            .0
+        };
+        let narrow = QuadrupoleIsolationScheme::from_xxyy([(490.0, 510.0, 0.9, 1.1)].into_iter());
+        let wide = QuadrupoleIsolationScheme::from_xxyy([(505.0, 530.5, 0.8, 1.0)].into_iter());
+        let index = IndexedTimstofPeaks::from_parts(
+            ms1,
+            vec![(narrow, group(300.0)), (wide, group(310.0))],
+        );
+        let dir = tempfile::tempdir().unwrap();
+        index.save_to_directory(dir.path()).unwrap();
+        let location = || crate::StorageLocation::from_path(dir.path());
+        let loaded = IndexedTimstofPeaks::load_from_storage(location()).unwrap();
+
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().unwrap() != "metadata.json" {
+                std::fs::remove_file(&path)
+                    .or_else(|_| std::fs::remove_dir_all(&path))
+                    .unwrap();
+            }
+        }
+        let probed = IndexedTimstofPeaks::read_fragmented_range(location())
+            .unwrap()
+            .unwrap();
+        assert_eq!(probed, loaded.fragmented_range());
+        assert_eq!(probed.as_tuple(), (490.0, 530.5));
     }
 
     #[test]

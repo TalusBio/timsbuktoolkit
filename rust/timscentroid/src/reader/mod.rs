@@ -22,7 +22,12 @@ use http::Uri;
 use url::Url;
 
 use crate::centroiding::IndexingCentroidingConfig;
+use crate::geometry::{
+    QuadrupoleIsolationScheme,
+    fragmented_range_of,
+};
 use crate::indexing::IndexedTimstofPeaks;
+use crate::utils::TupleRange;
 
 /// Outcome of a cheap URI-only claim check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +161,26 @@ pub trait RawReader: Send + Sync {
         src: &ResolvedSource,
         cfg: &IndexingCentroidingConfig,
     ) -> Result<IndexedTimstofPeaks, ReadError>;
+
+    /// Capability: the acquisition's fragmented m/z range from metadata only --
+    /// the hull [`IndexedTimstofPeaks::fragmented_range`] would report once
+    /// [`Self::read`] built the index, or a superset of it, without reading any
+    /// peak. `src` is the same staged source `read` opens.
+    ///
+    /// - `Ok(Some(range))`: the reader read it cheaply.
+    /// - `Ok(None)`: this format has no cheap metadata path; the reader does not
+    ///   offer the capability. Callers carry on without the range.
+    /// - `Err`: the reader offers it but the read failed (no DIA windows, a
+    ///   corrupt table). Callers carry on without the range too; it is never a
+    ///   reason to fail a run, since [`Self::read`] reports real damage.
+    ///
+    /// A superset, never a subset: a caller trims the library by it before the
+    /// index exists, so a window this misses would drop entries the search
+    /// would have scored.
+    fn read_fragmented_range(
+        &self,
+        src: &ResolvedSource,
+    ) -> Result<Option<TupleRange<f64>>, ReadError>;
 }
 
 /// Ordered set of backends. First `Yes` wins.
@@ -294,6 +319,36 @@ impl RawReader for BrukerTdfReader {
         let (idx, _stats) = IndexedTimstofPeaks::from_timstof_file(&tt, *cfg)
             .map_err(|e| ReadError::Build(format!("{path:?}: {e}")))?;
         Ok(idx)
+    }
+
+    /// The DIA window table in `analysis.tdf`, read through the same
+    /// `QuadrupoleSettingsReader` the frame reader uses to label every MS2
+    /// frame. The table lists every window group, so this covers each group the
+    /// index keeps (the ones some frame references). `analysis.tdf_bin` must
+    /// exist but is never read.
+    ///
+    /// Ion mobility is irrelevant to the m/z hull, so scan numbers stand in for
+    /// 1/K0 and no calibration is read: every ring's m/z vertices are the
+    /// windows' own isolation bounds whatever the mobility axis.
+    fn read_fragmented_range(
+        &self,
+        src: &ResolvedSource,
+    ) -> Result<Option<TupleRange<f64>>, ReadError> {
+        let path = src.entry_path();
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| ReadError::Build(format!("path is not valid UTF-8: {path:?}")))?;
+        let quads = timsrust::tdf::QuadrupoleSettingsReader::new(path_str)
+            .map_err(|e| ReadError::Build(format!("{path:?}: DIA window table: {e}")))?;
+        let schemes: Vec<QuadrupoleIsolationScheme> = quads
+            .iter()
+            .map(|quad| QuadrupoleIsolationScheme::from_quad(quad, |scan| scan))
+            .collect();
+        assert_eq!(schemes.len(), quads.len());
+        let range = fragmented_range_of(&schemes).ok_or_else(|| {
+            ReadError::Build(format!("{path:?} declares no DIA isolation window"))
+        })?;
+        Ok(Some(range))
     }
 }
 

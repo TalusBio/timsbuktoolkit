@@ -630,10 +630,16 @@ impl<I: ScorerQueriable> Scorer<I> {
     /// scored only when its precursor m/z limits overlap the acquisition's
     /// fragmented range. Phase 3 skips the rest as
     /// [`SkipReason::PrecursorOutOfFragmentedRange`] before any extraction.
+    ///
+    /// The predicate is [`timsquery::models::precursor_in_fragmented_range`],
+    /// the one a library load filters rows by. That filter keeps a superset of
+    /// what passes here (a padded range, a bound over every variant), so this
+    /// gate still runs on a filtered library and still skips its edge rows.
     pub fn precursor_in_fragmented_range(&self, query: &RefQuery<'_>) -> bool {
-        let (lower, upper) = query.precursor_mz_limits();
-        let limits = TupleRange::try_new(lower, upper).expect("Should already be ordered");
-        self.fragmented_range.intersects(limits)
+        timsquery::models::precursor_in_fragmented_range(
+            self.fragmented_range,
+            query.precursor_mz_limits(),
+        )
     }
 
     /// Library entries that pass [`Self::precursor_in_fragmented_range`].

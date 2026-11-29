@@ -322,6 +322,39 @@ pub(crate) fn stage_local_tar(
     Ok(staged)
 }
 
+/// Stage only `analysis.tdf` out of a tarred `.d`, for metadata reads.
+///
+/// The tar is walked by header (range reads, local or S3), so the multi-GB
+/// `analysis.tdf_bin` is never copied. An empty `analysis.tdf_bin` stands in
+/// for it, because timsrust opens a `.d` only when both files exist; a reader
+/// of the SQLite tables never touches it. Do not build an index from the
+/// result.
+pub(crate) fn stage_tar_metadata(
+    tempdir: tempfile::TempDir,
+    spec: &SourceSpec,
+) -> Result<StagedDotD, StageError> {
+    let mut reader: Box<dyn TarReader> = match spec {
+        SourceSpec::S3Tar { loc, key } => Box::new(S3TarReader::new(loc, key)?),
+        SourceSpec::LocalTar { path } => Box::new(LocalTarReader::new(path)?),
+    };
+    let index = walk_tar_index(reader.as_mut())?;
+    let dotd = tempdir.path().join("sample.d");
+    std::fs::create_dir_all(&dotd).map_err(StageError::Io)?;
+    std::fs::File::create(tempdir.path().join(".lock")).map_err(StageError::Io)?;
+    let (offset, size) = *index
+        .get(TDF_METADATA)
+        .expect("walk_tar_index guarantees every required file");
+    let bar = make_bar(size, TDF_METADATA);
+    reader.copy_range_to_file(offset, size, &dotd.join(TDF_METADATA), &bar)?;
+    bar.finish_and_clear();
+    std::fs::File::create(dotd.join(TDF_BINARY)).map_err(StageError::Io)?;
+    Ok(StagedDotD::owned(tempdir, dotd))
+}
+
+const TDF_METADATA: &str = "analysis.tdf";
+const TDF_BINARY: &str = "analysis.tdf_bin";
+const _: () = assert!(REQUIRED.len() == 2);
+
 fn materialize(
     backend: &PerRunTempdir,
     reader: &mut dyn TarReader,
@@ -343,8 +376,8 @@ fn materialize(
 // -------- walker unit tests --------
 
 #[cfg(test)]
-mod walker_tests {
-    use super::*;
+pub(crate) mod test_support {
+    use super::BLOCK;
 
     fn build_ustar_header(name: &str, size: u64, typeflag: u8) -> Vec<u8> {
         let mut buf = vec![0u8; BLOCK];
@@ -362,6 +395,24 @@ mod walker_tests {
         let pad = (BLOCK - payload.len() % BLOCK) % BLOCK;
         payload.extend(std::iter::repeat_n(0u8, pad));
     }
+
+    /// A ustar archive of `(name, payload, typeflag)` entries.
+    pub(crate) fn minimal_tar(entries: &[(&str, Vec<u8>, u8)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, payload, typeflag) in entries {
+            out.extend_from_slice(&build_ustar_header(name, payload.len() as u64, *typeflag));
+            out.extend_from_slice(payload);
+            pad_to_block(&mut out);
+        }
+        out.extend(std::iter::repeat_n(0u8, BLOCK * 2));
+        out
+    }
+}
+
+#[cfg(test)]
+mod walker_tests {
+    use super::test_support::minimal_tar;
+    use super::*;
 
     struct InMemTar {
         data: Vec<u8>,
@@ -395,17 +446,6 @@ mod walker_tests {
             bar.inc(bytes.len() as u64);
             Ok(())
         }
-    }
-
-    fn minimal_tar(entries: &[(&str, Vec<u8>, u8)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (name, payload, typeflag) in entries {
-            out.extend_from_slice(&build_ustar_header(name, payload.len() as u64, *typeflag));
-            out.extend_from_slice(payload);
-            pad_to_block(&mut out);
-        }
-        out.extend(std::iter::repeat_n(0u8, BLOCK * 2));
-        out
     }
 
     #[test]
