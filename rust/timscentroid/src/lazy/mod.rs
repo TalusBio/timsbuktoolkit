@@ -391,17 +391,19 @@ impl LazyIndexedTimstofPeaks {
                         return None;
                     }
 
-                    Some(IndexedPeak {
-                        mz,
-                        intensity,
-                        mobility_ook0: mobility_f16,
-                        cycle_index: T::new(cycle_u32),
-                    })
+                    Some(
+                        lazy_cycle_index::<T>(cycle_u32).map(|cycle_index| IndexedPeak {
+                            mz,
+                            intensity,
+                            mobility_ook0: mobility_f16,
+                            cycle_index,
+                        }),
+                    )
                 } else {
                     None
                 }
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
 
         Ok(peaks)
     }
@@ -486,17 +488,21 @@ impl LazyIndexedTimstofPeaks {
                         return None;
                     }
 
-                    Some(IndexedPeak {
-                        mz,
-                        intensity,
-                        mobility_ook0: mobility_f16,
-                        cycle_index: T::new(cycle_u32),
-                    })
+                    Some(
+                        lazy_cycle_index::<T>(cycle_u32).map(|cycle_index| IndexedPeak {
+                            mz,
+                            intensity,
+                            mobility_ook0: mobility_f16,
+                            cycle_index,
+                        }),
+                    )
                 } else {
                     None
                 }
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            // This sync path has no error channel; query errors above panic too.
+            .unwrap_or_else(|error| panic!("lazy MS1 query: {error}"));
 
         peaks.into_iter()
     }
@@ -618,4 +624,14 @@ impl LazyIndexedTimstofPeaks {
                 Vec::new()
             })
     }
+}
+
+/// Narrow a stored u32 cycle index to the in-memory u16 one, refusing values
+/// past [`crate::rt_mapping::MAX_CYCLE_COUNT`] instead of wrapping them.
+fn lazy_cycle_index<T: RTIndex>(cycle: u32) -> Result<T, SerializationError> {
+    T::try_new(cycle).ok_or_else(|| SerializationError::WrongColumnType {
+        column: "cycle_index".to_string(),
+        expected: "cycle index below MAX_CYCLE_COUNT (65536)",
+        got: cycle.to_string(),
+    })
 }

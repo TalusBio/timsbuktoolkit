@@ -30,6 +30,7 @@ use crate::geometry::QuadrupoleIsolationScheme;
 use crate::indexing::{
     IndexedPeakGroup,
     IndexedTimstofPeaks,
+    MobilityLayout,
     PeakColumns,
     PeakColumnsView,
 };
@@ -598,6 +599,10 @@ impl IndexedTimstofPeaks {
         storage: StorageProvider,
         meta: TimscentroidMetadata,
     ) -> Result<Self, SerializationError> {
+        // Indices written before the layout split stored a sentinel mobility
+        // column for non-TIMS runs; the run's mobility kind decides whether it
+        // is kept, exactly as a fresh build would.
+        let layout = MobilityLayout::for_kind(&meta.mobility_kind);
         let (ms1_result, ms2_results): (
             Result<_, SerializationError>,
             Vec<Result<_, SerializationError>>,
@@ -606,7 +611,7 @@ impl IndexedTimstofPeaks {
             || {
                 // Normalize path separators for cross-platform compatibility
                 let ms1_path = normalize_storage_path(&meta.ms1_peaks.relative_path);
-                let ms1_cols = storage.read_parquet_peaks(&ms1_path)?;
+                let ms1_cols = storage.read_parquet_peaks(&ms1_path, layout)?;
 
                 let (ms1_peaks, _stats) = IndexedPeakGroup::new_from_soa(
                     ms1_cols,
@@ -622,7 +627,7 @@ impl IndexedTimstofPeaks {
                     .map(|group_meta| {
                         // Normalize path separators for cross-platform compatibility
                         let path = normalize_storage_path(&group_meta.group_info.relative_path);
-                        let cols = storage.read_parquet_peaks(&path)?;
+                        let cols = storage.read_parquet_peaks(&path, layout)?;
 
                         let (group, _stats) = IndexedPeakGroup::new_from_soa(
                             cols,
@@ -687,8 +692,10 @@ fn write_peaks_to_parquet_bytes<T: RTIndex>(
         let chunk = cols.slice(off..end);
         let mz_array = Float32Array::from_iter_values(chunk.mz().iter().copied());
         let intensity_array = Float32Array::from_iter_values(chunk.intensity().iter().copied());
+        // Groups without a mobility column write the sentinel, so the file
+        // schema is the same for every run.
         let mobility_array =
-            Float16Array::from_iter_values(chunk.mobility().iter().map(|m| m.to_f16()));
+            Float16Array::from_iter_values((0..chunk.len()).map(|i| chunk.mobility_at(i).to_f16()));
         let cycle_array =
             UInt32Array::from_iter_values(chunk.cycle_index().iter().map(|c| c.as_u32()));
 
@@ -763,15 +770,34 @@ pub(crate) fn extend_soa_from_batch<T: RTIndex>(
     let n = batch.num_rows();
     dst.reserve(n);
 
-    for i in 0..n {
-        let mob = crate::utils::MobInt::from_f16(mobility.value(i)).map_err(|e| {
-            SerializationError::WrongColumnType {
-                column: "mobility_ook0".to_string(),
-                expected: "non-negative non-NaN f16",
-                got: format!("{e}"),
+    // Files store cycle indices as u32; the index holds u16 (see
+    // `MAX_CYCLE_COUNT`). Narrow with a check, never a wrap.
+    let cycle_at = |i: usize| {
+        T::try_new(cycle.value(i)).ok_or_else(|| SerializationError::WrongColumnType {
+            column: "cycle_index".to_string(),
+            expected: "cycle index below MAX_CYCLE_COUNT (65536)",
+            got: cycle.value(i).to_string(),
+        })
+    };
+    match dst.mobility_layout() {
+        MobilityLayout::PerPeak => {
+            for i in 0..n {
+                let mob = crate::utils::MobInt::from_f16(mobility.value(i)).map_err(|e| {
+                    SerializationError::WrongColumnType {
+                        column: "mobility_ook0".to_string(),
+                        expected: "non-negative non-NaN f16",
+                        got: format!("{e}"),
+                    }
+                })?;
+                dst.push(mz.value(i), intensity.value(i), mob, cycle_at(i)?);
             }
-        })?;
-        dst.push(mz.value(i), intensity.value(i), mob, T::new(cycle.value(i)));
+        }
+        // Non-TIMS runs only ever wrote the sentinel here; it is not kept.
+        MobilityLayout::Absent => {
+            for i in 0..n {
+                dst.push_without_mobility(mz.value(i), intensity.value(i), cycle_at(i)?);
+            }
+        }
     }
 
     Ok(())

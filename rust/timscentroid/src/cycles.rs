@@ -9,6 +9,7 @@
 //! neighbouring cycles, which is what was measured; filling with empty frames would
 //! claim zero intensity where nothing was acquired.
 
+use crate::rt_mapping::MAX_CYCLE_COUNT;
 use timsrust::core::MSLevel;
 use timsrust::tdf::TdfFrameReader;
 use tracing::{
@@ -56,6 +57,11 @@ pub enum CycleError {
         first_frame: usize,
         first_rt_seconds: f64,
     },
+    #[error(
+        "{cycles} acquisition cycles exceed the {max}-cycle limit of the index layout \
+         (cycle indices are stored as u16)"
+    )]
+    TooManyCycles { cycles: usize, max: usize },
     #[error("cannot read frame metadata: {0}")]
     Metadata(String),
 }
@@ -153,6 +159,15 @@ impl CycleTable {
             }
         }
         let n_complete = next - FIRST_CYCLE;
+        // Cycle indices run 0..next (slot 0 is never a cycle), so the RT mapping
+        // holds `next` entries.
+        let cycle_count = usize::try_from(next).expect("u32 fits usize");
+        if cycle_count > MAX_CYCLE_COUNT {
+            return Err(CycleError::TooManyCycles {
+                cycles: cycle_count,
+                max: MAX_CYCLE_COUNT,
+            });
+        }
         let total = last - first + 1;
         let fraction = dropped_interior.len() as f64 / total as f64;
         if fraction > DROPPED_FRACTION_MAX {
@@ -258,6 +273,22 @@ mod tests {
         assert!(table.dropped_interior.is_empty());
         assert_eq!(table.cycle_of(0), Some(1));
         assert_eq!(table.cycle_of(19), Some(5));
+    }
+
+    /// Cycle indices start at 1, so 65,535 complete cycles fill the u16 index
+    /// space exactly and one more must be refused, not wrapped.
+    #[test]
+    fn cycle_count_is_bounded_by_the_u16_index() {
+        let table = CycleTable::build(&run(MAX_CYCLE_COUNT - 1, &[])).unwrap();
+        assert_eq!(table.n_complete as usize, MAX_CYCLE_COUNT - 1);
+        let error = CycleTable::build(&run(MAX_CYCLE_COUNT, &[])).unwrap_err();
+        assert!(matches!(
+            error,
+            CycleError::TooManyCycles {
+                cycles,
+                max: MAX_CYCLE_COUNT
+            } if cycles == MAX_CYCLE_COUNT + 1
+        ));
     }
 
     #[test]

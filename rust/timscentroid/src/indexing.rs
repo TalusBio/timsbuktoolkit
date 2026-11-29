@@ -102,6 +102,12 @@ impl ConvertableDomain for CalibratedScan2ImConverter {
 // at 12 bytes per peak (4 + 4 + 2 + 2) = 406 MB per window group
 // Which is not horrendous tbh ...
 
+// Index columns: 4 B m/z + 4 B intensity + 2 B cycle, plus 2 B mobility on TIMS
+// runs only (see `MobilityLayout`).
+const _: () = assert!(size_of::<MS1CycleIndex>() == 2);
+const _: () = assert!(size_of::<WindowCycleIndex>() == 2);
+const _: () = assert!(size_of::<MobInt>() == 2);
+
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IndexedPeak<T: RTIndex> {
     pub mz: f32,
@@ -524,27 +530,79 @@ impl IndexedTimstofPeaks {
     }
 }
 
+/// 1/K0 reported for every peak of a group without a mobility column (non-TIMS
+/// runs). Queries on such runs leave mobility unrestricted; the value only
+/// fills `IndexedPeak::mobility_ook0` and sorts as a constant.
+pub const MOBILITY_SENTINEL_OOK0: f32 = 1.0;
+
+/// [`MOBILITY_SENTINEL_OOK0`] as a column value.
+pub(crate) fn mobility_sentinel() -> MobInt {
+    MobInt::from_f16(f16::from_f32(MOBILITY_SENTINEL_OOK0)).expect("sentinel is non-negative")
+}
+
+/// Whether a peak group stores one mobility value per peak.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobilityLayout {
+    /// A `MobInt` column (TIMS runs).
+    PerPeak,
+    /// No column; every peak reads [`MOBILITY_SENTINEL_OOK0`].
+    Absent,
+}
+
+impl MobilityLayout {
+    /// The layout a run with this mobility axis is indexed with. Only a 1/K0 axis
+    /// is searchable, so only it pays two bytes per peak.
+    pub fn for_kind(kind: &MobilityKind) -> Self {
+        match kind {
+            MobilityKind::Ook0 => Self::PerPeak,
+            MobilityKind::Absent | MobilityKind::Unsupported(_) => Self::Absent,
+        }
+    }
+}
+
 /// Owned SoA column buffers for a peak set.
 ///
-/// Four length-aligned columns carried together as a single value. Fields
-/// are private so the "all columns same length" invariant can't be broken
-/// by a direct push to one column -- callers go through `push`, which
-/// advances all four in lockstep.
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+/// Length-aligned columns carried together as a single value. Fields are
+/// private so the "all columns same length" invariant can't be broken by a
+/// direct push to one column -- callers go through `push`, which advances all
+/// columns in lockstep. The mobility column is absent for
+/// [`MobilityLayout::Absent`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeakColumns<T: RTIndex> {
     mz: Vec<f32>,
     intensity: Vec<f32>,
-    mobility: Vec<MobInt>,
+    mobility: Option<Vec<MobInt>>,
     cycle_index: Vec<T>,
 }
 
 impl<T: RTIndex> PeakColumns<T> {
-    pub fn with_capacity(n: usize) -> Self {
+    pub fn with_capacity(n: usize, layout: MobilityLayout) -> Self {
+        let mobility = match layout {
+            MobilityLayout::PerPeak => Some(Vec::with_capacity(n)),
+            MobilityLayout::Absent => None,
+        };
         Self {
             mz: Vec::with_capacity(n),
             intensity: Vec::with_capacity(n),
-            mobility: Vec::with_capacity(n),
+            mobility,
             cycle_index: Vec::with_capacity(n),
+        }
+    }
+
+    /// Column bytes per peak: f32 mz + f32 intensity + sizeof<T> cycle index,
+    /// plus a u16 mobility for [`MobilityLayout::PerPeak`].
+    pub fn bytes_per_peak(&self) -> usize {
+        let mobility = match self.mobility_layout() {
+            MobilityLayout::PerPeak => size_of::<MobInt>(),
+            MobilityLayout::Absent => 0,
+        };
+        size_of::<f32>() * 2 + mobility + size_of::<T>()
+    }
+
+    pub fn mobility_layout(&self) -> MobilityLayout {
+        match self.mobility {
+            Some(_) => MobilityLayout::PerPeak,
+            None => MobilityLayout::Absent,
         }
     }
 
@@ -556,44 +614,69 @@ impl<T: RTIndex> PeakColumns<T> {
         self.mz.is_empty()
     }
 
-    /// Reserve `n` more slots across all four columns.
+    /// Reserve `n` more slots across all columns.
     pub fn reserve(&mut self, n: usize) {
         self.mz.reserve(n);
         self.intensity.reserve(n);
-        self.mobility.reserve(n);
-        self.cycle_index.reserve(n);
-    }
-
-    /// Atomic row append -- all four columns advance together.
-    #[inline]
-    pub fn push(&mut self, mz: f32, intensity: f32, mobility: MobInt, cycle_index: T) {
-        self.mz.push(mz);
-        self.intensity.push(intensity);
-        self.mobility.push(mobility);
-        self.cycle_index.push(cycle_index);
-    }
-
-    /// Borrow all four columns as aligned slices (whole-group view).
-    pub fn view(&self) -> PeakColumnsView<'_, T> {
-        PeakColumnsView {
-            mz: &self.mz,
-            intensity: &self.intensity,
-            mobility: &self.mobility,
-            cycle_index: &self.cycle_index,
+        if let Some(mobility) = &mut self.mobility {
+            mobility.reserve(n);
         }
+        self.cycle_index.reserve(n);
     }
 
     /// Empty every column, keeping the allocations for reuse as scratch.
     pub fn clear(&mut self) {
         self.mz.clear();
         self.intensity.clear();
-        self.mobility.clear();
+        if let Some(mobility) = &mut self.mobility {
+            mobility.clear();
+        }
         self.cycle_index.clear();
+    }
+
+    /// Atomic row append -- all columns advance together.
+    ///
+    /// # Panics
+    /// If the columns have no mobility column (use [`Self::push_without_mobility`]).
+    #[inline]
+    pub fn push(&mut self, mz: f32, intensity: f32, mobility: MobInt, cycle_index: T) {
+        self.mobility
+            .as_mut()
+            .expect("push with a mobility value needs MobilityLayout::PerPeak")
+            .push(mobility);
+        self.mz.push(mz);
+        self.intensity.push(intensity);
+        self.cycle_index.push(cycle_index);
+    }
+
+    /// Atomic row append for [`MobilityLayout::Absent`] columns.
+    ///
+    /// # Panics
+    /// If the columns carry a mobility column.
+    #[inline]
+    pub fn push_without_mobility(&mut self, mz: f32, intensity: f32, cycle_index: T) {
+        assert!(
+            self.mobility.is_none(),
+            "push_without_mobility needs MobilityLayout::Absent"
+        );
+        self.mz.push(mz);
+        self.intensity.push(intensity);
+        self.cycle_index.push(cycle_index);
+    }
+
+    /// Borrow all columns as aligned slices (whole-group view).
+    pub fn view(&self) -> PeakColumnsView<'_, T> {
+        PeakColumnsView {
+            mz: &self.mz,
+            intensity: &self.intensity,
+            mobility: self.mobility.as_deref(),
+            cycle_index: &self.cycle_index,
+        }
     }
 }
 
-/// Borrowed view over four aligned SoA columns. Used for whole-group access
-/// and, when narrowed via `slice(...)`, for bucket-scoped access.
+/// Borrowed view over aligned SoA columns. Used for whole-group access and,
+/// when narrowed via `slice(...)`, for bucket-scoped access.
 ///
 /// Any sub-view obtained by slicing a cycle-sorted range (i.e. a bucket slice
 /// from the group) preserves that ordering, so `find_cycle_range` is valid on
@@ -602,7 +685,7 @@ impl<T: RTIndex> PeakColumns<T> {
 pub struct PeakColumnsView<'a, T: RTIndex> {
     mz: &'a [f32],
     intensity: &'a [f32],
-    mobility: &'a [MobInt],
+    mobility: Option<&'a [MobInt]>,
     cycle_index: &'a [T],
 }
 
@@ -615,8 +698,17 @@ impl<'a, T: RTIndex> PeakColumnsView<'a, T> {
         self.intensity
     }
 
-    pub fn mobility(&self) -> &'a [MobInt] {
+    /// The mobility column, `None` for [`MobilityLayout::Absent`].
+    pub fn mobility(&self) -> Option<&'a [MobInt]> {
         self.mobility
+    }
+
+    /// Mobility of row `i`, the sentinel when the column is absent.
+    pub fn mobility_at(&self, i: usize) -> MobInt {
+        match self.mobility {
+            Some(mobility) => mobility[i],
+            None => mobility_sentinel(),
+        }
     }
 
     pub fn cycle_index(&self) -> &'a [T] {
@@ -632,8 +724,6 @@ impl<'a, T: RTIndex> PeakColumnsView<'a, T> {
     }
 
     /// Materialize a single peak from column index `i`.
-    ///
-    /// LLVM SROA elides the temporary when the consumer reads one field.
     #[inline(always)]
     pub fn materialize(&self, i: usize) -> IndexedPeak<T>
     where
@@ -642,18 +732,18 @@ impl<'a, T: RTIndex> PeakColumnsView<'a, T> {
         IndexedPeak {
             mz: self.mz[i],
             intensity: self.intensity[i],
-            mobility_ook0: self.mobility[i].to_f16(),
+            mobility_ook0: self.mobility_at(i).to_f16(),
             cycle_index: self.cycle_index[i],
         }
     }
 
-    /// Narrow to a sub-range across all four columns in lockstep.
+    /// Narrow to a sub-range across all columns in lockstep.
     #[inline(always)]
     pub fn slice(&self, range: std::ops::Range<usize>) -> Self {
         Self {
             mz: &self.mz[range.clone()],
             intensity: &self.intensity[range.clone()],
-            mobility: &self.mobility[range.clone()],
+            mobility: self.mobility.map(|mobility| &mobility[range.clone()]),
             cycle_index: &self.cycle_index[range],
         }
     }
@@ -664,56 +754,193 @@ impl<'a, T: RTIndex> PeakColumnsView<'a, T> {
     /// ascending. True for bucket-scoped sub-views of an `IndexedPeakGroup`
     /// (the group's bucketing invariant), undefined otherwise.
     pub fn find_cycle_range(&self, cycle_range: TupleRange<T>) -> std::ops::Range<usize> {
-        let start_idx = self
-            .cycle_index
-            .partition_point(|x| *x < cycle_range.start());
+        find_cycle_range(self.cycle_index, cycle_range)
+    }
+}
 
-        // Gallop for the upper bound: buckets are mz-sliced so their rows span
-        // the whole acquisition, while an RT window covers a few percent of it,
-        // putting the answer a handful of elements past `start_idx`.
-        let rest = &self.cycle_index[start_idx..];
-        let end = cycle_range.end();
-        let mut hi = 1usize;
-        while hi < rest.len() && rest[hi - 1] <= end {
-            hi <<= 1;
+/// Binary-search a cycle-sorted column for rows with cycle in range.
+fn find_cycle_range<T: RTIndex>(
+    cycle_index: &[T],
+    cycle_range: TupleRange<T>,
+) -> std::ops::Range<usize> {
+    let start_idx = cycle_index.partition_point(|x| *x < cycle_range.start());
+
+    // Gallop for the upper bound: buckets are mz-sliced so their rows span
+    // the whole acquisition, while an RT window covers a few percent of it,
+    // putting the answer a handful of elements past `start_idx`.
+    let rest = &cycle_index[start_idx..];
+    let end = cycle_range.end();
+    let mut hi = 1usize;
+    while hi < rest.len() && rest[hi - 1] <= end {
+        hi <<= 1;
+    }
+    // Everything below `lo` is known `<= end`; the answer is in [lo, hi).
+    let lo = hi >> 1;
+    let hi = hi.min(rest.len());
+    let end_idx = start_idx + lo + rest[lo..hi].partition_point(|x| *x <= end);
+    start_idx..end_idx
+}
+
+/// Where a scan reads mobility from. The scan is generic over this, so the
+/// storage layout is chosen once per query and the per-peak loop has no
+/// layout branch: [`StoredMobility`] compiles to the plain column scan, and
+/// [`ConstMobility`] folds the mobility test into a per-chunk constant.
+pub(crate) trait MobilityLane: Copy {
+    /// What one fixed-N chunk of rows holds.
+    type Chunk<const N: usize>: MobilityChunk<N>;
+
+    /// Split into fixed-N chunks plus the `< N` remainder, like
+    /// `slice::as_chunks`. Callers zip the chunks with the other columns,
+    /// which bound the iteration.
+    fn split_chunks<const N: usize>(self) -> (impl Iterator<Item = Self::Chunk<N>>, Self);
+
+    fn get(self, row: usize) -> MobInt;
+
+    fn slice(self, range: std::ops::Range<usize>) -> Self;
+}
+
+/// One fixed-N chunk of a [`MobilityLane`].
+pub(crate) trait MobilityChunk<const N: usize>: Copy {
+    /// Clear lanes whose mobility is outside `[lo, hi]`.
+    fn retain_in_range(&self, mask: &mut [bool; N], lo: MobInt, hi: MobInt);
+
+    fn get(&self, lane: usize) -> MobInt;
+}
+
+/// A stored mobility column.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StoredMobility<'a>(&'a [MobInt]);
+
+impl<'a> MobilityLane for StoredMobility<'a> {
+    type Chunk<const N: usize> = &'a [MobInt; N];
+
+    #[inline(always)]
+    fn split_chunks<const N: usize>(self) -> (impl Iterator<Item = &'a [MobInt; N]>, Self) {
+        let (chunks, tail) = self.0.as_chunks::<N>();
+        (chunks.iter(), StoredMobility(tail))
+    }
+
+    #[inline(always)]
+    fn get(self, row: usize) -> MobInt {
+        self.0[row]
+    }
+
+    #[inline(always)]
+    fn slice(self, range: std::ops::Range<usize>) -> Self {
+        StoredMobility(&self.0[range])
+    }
+}
+
+impl<const N: usize> MobilityChunk<N> for &[MobInt; N] {
+    #[inline(always)]
+    fn retain_in_range(&self, mask: &mut [bool; N], lo: MobInt, hi: MobInt) {
+        apply_mob_mask::<N>(mask, self, lo, hi);
+    }
+
+    #[inline(always)]
+    fn get(&self, lane: usize) -> MobInt {
+        self[lane]
+    }
+}
+
+/// The same mobility for every row: groups without a mobility column.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ConstMobility(MobInt);
+
+impl MobilityLane for ConstMobility {
+    type Chunk<const N: usize> = ConstMobility;
+
+    #[inline(always)]
+    fn split_chunks<const N: usize>(self) -> (impl Iterator<Item = ConstMobility>, Self) {
+        (std::iter::repeat(self), self)
+    }
+
+    #[inline(always)]
+    fn get(self, _row: usize) -> MobInt {
+        self.0
+    }
+
+    #[inline(always)]
+    fn slice(self, _range: std::ops::Range<usize>) -> Self {
+        self
+    }
+}
+
+impl<const N: usize> MobilityChunk<N> for ConstMobility {
+    #[inline(always)]
+    fn retain_in_range(&self, mask: &mut [bool; N], lo: MobInt, hi: MobInt) {
+        let inside = lo <= self.0 && self.0 <= hi;
+        for lane in mask.iter_mut() {
+            *lane &= inside;
         }
-        // Everything below `lo` is known `<= end`; the answer is in [lo, hi).
-        let lo = hi >> 1;
-        let hi = hi.min(rest.len());
-        let end_idx = start_idx + lo + rest[lo..hi].partition_point(|x| *x <= end);
-        start_idx..end_idx
+    }
+
+    #[inline(always)]
+    fn get(&self, _lane: usize) -> MobInt {
+        self.0
+    }
+}
+
+/// Borrowed bucket columns with mobility read through a [`MobilityLane`]. The
+/// query scan's counterpart of [`PeakColumnsView`].
+#[derive(Debug, Clone, Copy)]
+struct LaneView<'a, T: RTIndex, M: MobilityLane> {
+    mz: &'a [f32],
+    intensity: &'a [f32],
+    mobility: M,
+    cycle_index: &'a [T],
+}
+
+impl<'a, T: RTIndex, M: MobilityLane> LaneView<'a, T, M> {
+    fn len(&self) -> usize {
+        self.cycle_index.len()
+    }
+
+    #[inline(always)]
+    fn slice(&self, range: std::ops::Range<usize>) -> Self {
+        Self {
+            mz: &self.mz[range.clone()],
+            intensity: &self.intensity[range.clone()],
+            mobility: self.mobility.slice(range.clone()),
+            cycle_index: &self.cycle_index[range],
+        }
+    }
+
+    #[inline(always)]
+    fn materialize(&self, i: usize) -> IndexedPeak<T> {
+        IndexedPeak {
+            mz: self.mz[i],
+            intensity: self.intensity[i],
+            mobility_ook0: self.mobility.get(i).to_f16(),
+            cycle_index: self.cycle_index[i],
+        }
     }
 
     /// Split into an iterator of fixed-N chunks plus a sub-view over the
-    /// `< N` remainder. Mirrors `slice::as_chunks` across all four columns.
+    /// `< N` remainder. Mirrors `slice::as_chunks` across all columns.
     #[inline(always)]
-    pub fn as_chunks<const N: usize>(
+    fn as_chunks<const N: usize>(
         &self,
     ) -> (
-        impl Iterator<Item = PeakColumnsChunk<'a, T, N>> + use<'a, T, N>,
-        PeakColumnsView<'a, T>,
-    )
-    where
-        T: Copy,
-    {
+        impl Iterator<Item = LaneChunk<'a, T, M, N>> + use<'a, T, M, N>,
+        LaneView<'a, T, M>,
+    ) {
         let (mz_c, mz_t) = self.mz.as_chunks::<N>();
-        let (mob_c, mob_t) = self.mobility.as_chunks::<N>();
+        let (mob_c, mob_t) = self.mobility.split_chunks::<N>();
         let (int_c, int_t) = self.intensity.as_chunks::<N>();
         let (cyc_c, cyc_t) = self.cycle_index.as_chunks::<N>();
         let iter = mz_c
             .iter()
-            .zip(mob_c.iter())
+            .zip(mob_c)
             .zip(int_c.iter())
             .zip(cyc_c.iter())
-            .map(
-                |(((mz, mobility), intensity), cycle_index)| PeakColumnsChunk {
-                    mz,
-                    mobility,
-                    intensity,
-                    cycle_index,
-                },
-            );
-        let tail = PeakColumnsView {
+            .map(|(((mz, mobility), intensity), cycle_index)| LaneChunk {
+                mz,
+                mobility,
+                intensity,
+                cycle_index,
+            });
+        let tail = LaneView {
             mz: mz_t,
             mobility: mob_t,
             intensity: int_t,
@@ -723,32 +950,23 @@ impl<'a, T: RTIndex> PeakColumnsView<'a, T> {
     }
 }
 
-/// Borrowed fixed-N chunk across the four SoA columns. Yielded by
-/// `PeakColumnsView::as_chunks`.
-#[derive(Debug, Clone, Copy)]
-pub struct PeakColumnsChunk<'a, T: RTIndex, const N: usize> {
+/// Borrowed fixed-N chunk across the columns. Yielded by `LaneView::as_chunks`.
+#[derive(Clone, Copy)]
+struct LaneChunk<'a, T: RTIndex, M: MobilityLane, const N: usize> {
     mz: &'a [f32; N],
-    mobility: &'a [MobInt; N],
+    mobility: M::Chunk<N>,
     intensity: &'a [f32; N],
     cycle_index: &'a [T; N],
 }
 
-impl<'a, T: RTIndex + Copy, const N: usize> PeakColumnsChunk<'a, T, N> {
-    pub fn mz(&self) -> &'a [f32; N] {
-        self.mz
-    }
-
-    pub fn mobility(&self) -> &'a [MobInt; N] {
-        self.mobility
-    }
-
+impl<T: RTIndex, M: MobilityLane, const N: usize> LaneChunk<'_, T, M, N> {
     /// Materialize a single peak from chunk-local index `i`.
     #[inline(always)]
-    pub fn materialize(&self, i: usize) -> IndexedPeak<T> {
+    fn materialize(&self, i: usize) -> IndexedPeak<T> {
         IndexedPeak {
             mz: self.mz[i],
             intensity: self.intensity[i],
-            mobility_ook0: self.mobility[i].to_f16(),
+            mobility_ook0: self.mobility.get(i).to_f16(),
             cycle_index: self.cycle_index[i],
         }
     }
@@ -1039,7 +1257,7 @@ pub fn reset_for_each_peak_funnel() {
 /// from the centroider's `f16::from_f64` on a non-negative converter or from
 /// test fixtures; the `expect` is a guard, not error handling.
 fn flush_aos_to_soa<T: RTIndex + Copy>(peaks: Vec<IndexedPeak<T>>) -> PeakColumns<T> {
-    let mut cols = PeakColumns::with_capacity(peaks.len());
+    let mut cols = PeakColumns::with_capacity(peaks.len(), MobilityLayout::PerPeak);
     for p in peaks {
         let mob = MobInt::from_f16(p.mobility_ook0).expect("mobility must be non-neg non-NaN");
         cols.push(p.mz, p.intensity, mob, p.cycle_index);
@@ -1091,7 +1309,6 @@ struct BucketSortKey {
 }
 
 const _: () = assert!(size_of::<BucketSortKey>() == 16);
-const _: () = assert!(size_of::<BucketSortKey>() == size_of::<IndexedPeak<MS1CycleIndex>>());
 
 /// Sorted, bucketed columns plus the bookkeeping `IndexedPeakGroup` needs.
 struct BucketedColumns<T: RTIndex> {
@@ -1141,8 +1358,7 @@ fn sort_into_buckets<T: RTIndex>(
     let mut order = sort_pairs_by_mz(view.mz(), mz_order);
     let sorting_time = st.elapsed();
     let st = std::time::Instant::now();
-    let bucket_mz_ranges =
-        sort_buckets_by_cycle(&mut order, view.mobility(), view.cycle_index(), bucket_size);
+    let bucket_mz_ranges = sort_buckets_by_cycle(&mut order, view, bucket_size);
     let cols = match source {
         UnsortedColumns::Owned(cols) => gather_owned(cols, &order),
         UnsortedColumns::Borrowed(cols) => gather_borrowed(cols, &order),
@@ -1187,12 +1403,11 @@ fn sort_pairs_by_mz(mz: &[f32], mz_order: MzOrder) -> Vec<(f32, u32)> {
 /// return each bucket's m/z range (first and last m/z before the bucket sort).
 fn sort_buckets_by_cycle<T: RTIndex>(
     order: &mut [(f32, u32)],
-    mobility: &[MobInt],
-    cycle_index: &[T],
+    columns: PeakColumnsView<'_, T>,
     bucket_size: usize,
 ) -> Vec<TupleRange<f32>> {
-    assert_eq!(mobility.len(), order.len());
-    assert_eq!(cycle_index.len(), order.len());
+    assert_eq!(columns.len(), order.len());
+    let cycle_index = columns.cycle_index();
     let ranges: Vec<TupleRange<f32>> = order
         .par_chunks_mut(bucket_size)
         .map_init(
@@ -1206,7 +1421,7 @@ fn sort_buckets_by_cycle<T: RTIndex>(
                     BucketSortKey {
                         mz,
                         slot,
-                        mobility: mobility[slot_index],
+                        mobility: columns.mobility_at(slot_index),
                         cycle: cycle_index[slot_index].as_u32(),
                     }
                 }));
@@ -1266,8 +1481,7 @@ fn gather_owned<T: RTIndex>(cols: PeakColumns<T>, order: &[(f32, u32)]) -> PeakC
     drop(mz);
     let intensity_sorted = gather(&intensity, order);
     drop(intensity);
-    let mobility_sorted = gather(&mobility, order);
-    drop(mobility);
+    let mobility_sorted = mobility.map(|mobility| gather(&mobility, order));
     let cycle_index_sorted = gather(&cycle_index, order);
     drop(cycle_index);
     PeakColumns {
@@ -1282,7 +1496,10 @@ fn gather_borrowed<T: RTIndex>(cols: &PeakColumns<T>, order: &[(f32, u32)]) -> P
     PeakColumns {
         mz: gather(&cols.mz, order),
         intensity: gather(&cols.intensity, order),
-        mobility: gather(&cols.mobility, order),
+        mobility: cols
+            .mobility
+            .as_ref()
+            .map(|mobility| gather(mobility, order)),
         cycle_index: gather(&cols.cycle_index, order),
     }
 }
@@ -1389,18 +1606,18 @@ fn apply_mob_mask<const N: usize>(
 /// callback sees the same `&IndexedPeak<T>` API as the AoS version. LLVM SROA
 /// elides the temporary struct when the callback reads a single field.
 #[inline(always)]
-fn scan_bucket_slice<T, F>(
-    view: PeakColumnsView<'_, T>,
+fn scan_bucket_slice<T, M, F>(
+    view: LaneView<'_, T, M>,
     mz_filter: OptionallyRestricted<TupleRange<f32>>,
-    im_range: OptionallyRestricted<TupleRange<f16>>,
+    im_bounds: OptionallyRestricted<(MobInt, MobInt)>,
     f: &mut F,
     local: &mut FepLocal,
 ) where
     T: RTIndex + Copy,
+    M: MobilityLane,
     F: FnMut(&IndexedPeak<T>),
 {
     const N: usize = SCAN_CHUNK;
-    let im_bounds = im_range_to_mob_bounds(im_range);
     let (chunks, tail) = view.as_chunks::<N>();
 
     // Bulk chunked path: fixed-N mask compute is autovec-friendly.
@@ -1410,11 +1627,11 @@ fn scan_bucket_slice<T, F>(
     for chunk in chunks {
         let mut mask = [true; N];
         if let Restricted(r) = mz_filter {
-            apply_mz_mask::<N>(&mut mask, chunk.mz(), r);
+            apply_mz_mask::<N>(&mut mask, chunk.mz, r);
         }
         local.count_after_mz_mask::<N>(&mask);
         if let Restricted((lo, hi)) = im_bounds {
-            apply_mob_mask::<N>(&mut mask, chunk.mobility(), lo, hi);
+            chunk.mobility.retain_in_range(&mut mask, lo, hi);
         }
         local.count_after_im_mask::<N>(&mask);
         // Walk the mask as one integer: one branch per *passing* lane. `bool` is
@@ -1434,18 +1651,16 @@ fn scan_bucket_slice<T, F>(
         Restricted((lo, hi)) => lo <= m && m <= hi,
         Unrestricted => true,
     };
-    let tail_mz = tail.mz();
-    let tail_mob = tail.mobility();
-    for i in 0..tail.len() {
+    for (i, &mz) in tail.mz.iter().enumerate() {
         let mz_pass = match mz_filter {
-            Restricted(r) => r.contains(tail_mz[i]),
+            Restricted(r) => r.contains(mz),
             Unrestricted => true,
         };
         if !mz_pass {
             continue;
         }
         local.bump_after_mz(1);
-        if !im_ok(tail_mob[i]) {
+        if !im_ok(tail.mobility.get(i)) {
             continue;
         }
         local.bump_after_im();
@@ -1475,22 +1690,57 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
     /// `RAYON_NUM_THREADS=1`; inlining the consumer via `#[inline]`
     /// lets LLVM schedule the mz/im filter + user body as a single
     /// basic block.
+    ///
+    /// The mobility layout is matched here, once per call; each arm runs a
+    /// scan monomorphized for that layout.
     #[inline]
     pub fn for_each_peak<F>(
         &self,
         mz_range: TupleRange<f32>,
         cycle_range: OptionallyRestricted<TupleRange<T>>,
         im_range: OptionallyRestricted<TupleRange<f16>>,
-        mut f: F,
+        f: F,
     ) where
         F: FnMut(&IndexedPeak<T>),
     {
+        let im_bounds = im_range_to_mob_bounds(im_range);
+        match self.cols.mobility.as_deref() {
+            Some(mobility) => {
+                let lane = StoredMobility(mobility);
+                self.for_each_peak_in(lane, mz_range, cycle_range, im_bounds, f);
+            }
+            None => {
+                let lane = ConstMobility(mobility_sentinel());
+                self.for_each_peak_in(lane, mz_range, cycle_range, im_bounds, f);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn for_each_peak_in<M, F>(
+        &self,
+        mobility: M,
+        mz_range: TupleRange<f32>,
+        cycle_range: OptionallyRestricted<TupleRange<T>>,
+        im_bounds: OptionallyRestricted<(MobInt, MobInt)>,
+        mut f: F,
+    ) where
+        M: MobilityLane,
+        F: FnMut(&IndexedPeak<T>),
+    {
         let mut local = FepLocal::default();
+        let columns = LaneView {
+            mz: &self.cols.mz,
+            intensity: &self.cols.intensity,
+            mobility,
+            cycle_index: &self.cols.cycle_index,
+        };
         let bucket_range = self.query_bucket_range(mz_range);
         for bucket_idx in bucket_range {
-            let Some(bucket) = self.get_bucket(bucket_idx) else {
+            let Some(bucket_rows) = self.get_bucket_range(bucket_idx) else {
                 continue;
             };
+            let bucket = columns.slice(bucket_rows);
             // Bucket fully inside query mz -> skip per-peak mz compare.
             // `scan_bucket_slice` has two specialized bodies the LLVM
             // inliner folds the `OptionallyRestricted` match down to.
@@ -1498,7 +1748,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             local.bump_bucket(bucket_mz_contained);
             let (start, end) = match cycle_range.as_ref() {
                 Restricted(cr) => {
-                    let r = bucket.find_cycle_range(*cr);
+                    let r = find_cycle_range(bucket.cycle_index, *cr);
                     (r.start, r.end)
                 }
                 Unrestricted => (0, bucket.len()),
@@ -1506,9 +1756,9 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             local.bump_in_cycle((end - start) as u32);
             let sub = bucket.slice(start..end);
             if bucket_mz_contained {
-                scan_bucket_slice(sub, Unrestricted, im_range, &mut f, &mut local);
+                scan_bucket_slice(sub, Unrestricted, im_bounds, &mut f, &mut local);
             } else {
-                scan_bucket_slice(sub, Restricted(mz_range), im_range, &mut f, &mut local);
+                scan_bucket_slice(sub, Restricted(mz_range), im_bounds, &mut f, &mut local);
             }
         }
         local.flush();
@@ -1684,11 +1934,8 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
         let self_mem = std::mem::size_of::<Self>();
         let bucket_mem =
             std::mem::size_of::<TupleRange<f32>>() * (self.bucket_mz_ranges.capacity());
-        // All four columns have equal length; use the row count × per-peak bytes.
-        let per_peak_bytes = std::mem::size_of::<f32>() * 2
-            + std::mem::size_of::<MobInt>()
-            + std::mem::size_of::<T>();
-        let col_mem = self.cols.len() * per_peak_bytes;
+        // All columns have equal length; use the row count × per-peak bytes.
+        let col_mem = self.cols.len() * self.cols.bytes_per_peak();
         self_mem + bucket_mem + col_mem
     }
 
@@ -1927,11 +2174,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
     fn print_glimpse(&self) {
         let num_buckets = self.bucket_mz_ranges.len();
         let num_peaks = self.num_peaks();
-        // Four columns: f32 mz + f32 intensity + u16 mobility + sizeof<T> cycle_index.
-        let per_peak_bytes = std::mem::size_of::<f32>() * 2
-            + std::mem::size_of::<MobInt>()
-            + std::mem::size_of::<T>();
-        let mem_usage = num_peaks * per_peak_bytes;
+        let mem_usage = num_peaks * self.cols.bytes_per_peak();
         println!("IndexedPeakGroup Glimpse:");
         println!("  Number of peaks: {}", num_peaks);
         println!("  Number of buckets: {}", num_buckets);
@@ -2022,7 +2265,7 @@ impl<'a, T: RTIndex + Copy> QueryPeaksIterator<'a, T> {
             if !self.mz_range.contains(bucket.mz()[i]) {
                 continue;
             }
-            let mob = bucket.mobility()[i];
+            let mob = bucket.mobility_at(i);
             let im_ok = match self.im_bounds {
                 Restricted((lo, hi)) => lo <= mob && mob <= hi,
                 Unrestricted => true,
@@ -2109,7 +2352,7 @@ impl<T: RTIndex> alloc_track::HeapSize for PeakColumns<T> {
         } = self;
         alloc_track::flat_vec_bytes(mz)
             + alloc_track::flat_vec_bytes(intensity)
-            + alloc_track::flat_vec_bytes(mobility)
+            + mobility.as_ref().map_or(0, alloc_track::flat_vec_bytes)
             + alloc_track::flat_vec_bytes(cycle_index)
     }
 }
@@ -2246,6 +2489,125 @@ mod tests {
         assert!(group.bucket_mz_ranges.is_empty());
         let group = group.rebucket(2);
         assert_eq!(group.num_peaks(), 0);
+    }
+
+    /// The same peaks with every mobility at the sentinel, once with a stored
+    /// column and once without.
+    fn sentinel_and_absent_groups(
+        peaks: &[IndexedPeak<MS1CycleIndex>],
+    ) -> (
+        IndexedPeakGroup<MS1CycleIndex>,
+        IndexedPeakGroup<MS1CycleIndex>,
+    ) {
+        let cycle_to_rt = CycleToRTMapping::<MS1CycleIndex>::new((0..40u32).collect());
+        let sentinel = f16::from_f32(MOBILITY_SENTINEL_OOK0);
+        let with_column: Vec<_> = peaks
+            .iter()
+            .map(|p| IndexedPeak {
+                mobility_ook0: sentinel,
+                ..*p
+            })
+            .collect();
+        let mut absent = PeakColumns::with_capacity(peaks.len(), MobilityLayout::Absent);
+        for p in peaks {
+            absent.push_without_mobility(p.mz, p.intensity, p.cycle_index);
+        }
+        let (stored, _) = IndexedPeakGroup::new(with_column, cycle_to_rt.clone(), 64);
+        let (constant, _) = IndexedPeakGroup::new_from_scratch(&absent, cycle_to_rt, 64);
+        assert_eq!(stored.cols.mobility_layout(), MobilityLayout::PerPeak);
+        assert_eq!(constant.cols.mobility_layout(), MobilityLayout::Absent);
+        (stored, constant)
+    }
+
+    /// A group without a mobility column answers every query exactly like one
+    /// whose column holds the sentinel everywhere: same peaks, same order, same
+    /// reported mobility, including restricted mobility ranges that do and do
+    /// not contain the sentinel.
+    #[test]
+    fn absent_mobility_queries_like_a_sentinel_column() {
+        let peaks = tie_heavy_peaks(5_000, 5);
+        let (stored, constant) = sentinel_and_absent_groups(&peaks);
+        assert_eq!(
+            constant.cols.bytes_per_peak() + size_of::<MobInt>(),
+            stored.cols.bytes_per_peak()
+        );
+        let im_ranges = [
+            OptionallyRestricted::Unrestricted,
+            OptionallyRestricted::Restricted(
+                TupleRange::try_new(f16::from_f32(0.9), f16::from_f32(1.1)).unwrap(),
+            ),
+            OptionallyRestricted::Restricted(
+                TupleRange::try_new(f16::from_f32(0.5), f16::from_f32(0.8)).unwrap(),
+            ),
+        ];
+        let cycle_ranges = [
+            OptionallyRestricted::Unrestricted,
+            OptionallyRestricted::Restricted(
+                TupleRange::try_new(MS1CycleIndex::new(3), MS1CycleIndex::new(21)).unwrap(),
+            ),
+        ];
+        let mz_range = TupleRange::try_new(401.0f32, 410.3).unwrap();
+        for im_range in im_ranges {
+            for cycle_range in cycle_ranges {
+                let collect = |group: &IndexedPeakGroup<MS1CycleIndex>| {
+                    let mut out = Vec::with_capacity(peaks.len());
+                    group.for_each_peak(mz_range, cycle_range, im_range, |p| out.push(*p));
+                    out
+                };
+                assert_eq!(collect(&constant), collect(&stored));
+                let iterated: Vec<_> = constant
+                    .query_peaks(mz_range, cycle_range, im_range)
+                    .collect();
+                assert_eq!(iterated, collect(&stored));
+            }
+        }
+    }
+
+    /// A non-TIMS index saves the same file schema as before (a sentinel
+    /// mobility column) and loads back without a mobility column.
+    #[test]
+    fn absent_mobility_round_trips_through_parquet() {
+        let peaks = tie_heavy_peaks(3_000, 6);
+        let (stored, constant) = sentinel_and_absent_groups(&peaks);
+        let index = IndexedTimstofPeaks::from_parts(constant, vec![])
+            .with_mobility_kind(MobilityKind::Absent);
+        let dir = tempfile::tempdir().unwrap();
+        index.save_to_directory(dir.path()).unwrap();
+        let loaded =
+            IndexedTimstofPeaks::load_from_storage(crate::StorageLocation::from_path(dir.path()))
+                .unwrap();
+        assert_eq!(
+            loaded.ms1_peaks.cols.mobility_layout(),
+            MobilityLayout::Absent
+        );
+        let a = loaded.ms1_peaks.columns();
+        let b = stored.columns();
+        assert_eq!(a.mz(), b.mz());
+        assert_eq!(a.intensity(), b.intensity());
+        assert_eq!(a.cycle_index(), b.cycle_index());
+
+        // The same file read as a TIMS run keeps the (sentinel) column.
+        let path = dir.path().join("metadata.json");
+        let mut metadata: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        metadata["mobility_kind"] = serde_json::json!("Ook0");
+        std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        let as_tims =
+            IndexedTimstofPeaks::load_from_storage(crate::StorageLocation::from_path(dir.path()))
+                .unwrap();
+        let c = as_tims.ms1_peaks.columns();
+        assert_eq!(c.mobility(), b.mobility());
+    }
+
+    #[test]
+    fn cycle_index_past_u16_is_refused() {
+        assert!(MS1CycleIndex::try_new(u32::from(u16::MAX)).is_some());
+        assert!(MS1CycleIndex::try_new(u32::from(u16::MAX) + 1).is_none());
+        assert!(WindowCycleIndex::try_new(1 << 20).is_none());
+        let too_many: Vec<u32> = (0..=u32::from(u16::MAX) + 1).collect();
+        let json = serde_json::to_string(&too_many).unwrap();
+        assert!(serde_json::from_str::<CycleToRTMapping<MS1CycleIndex>>(&json).is_err());
+        assert!(serde_json::from_str::<MS1CycleIndex>("65536").is_err());
     }
     #[test]
     fn ms2_rt_mapping_stays_sorted_with_a_gap() {
@@ -2515,7 +2877,7 @@ mod tests {
             let view = PeakColumnsView {
                 mz: &ignored_f32,
                 intensity: &ignored_f32,
-                mobility: &ignored_mob,
+                mobility: Some(&ignored_mob),
                 cycle_index: &cycles,
             };
             let max = shape.iter().copied().max().unwrap_or(0) + 3;

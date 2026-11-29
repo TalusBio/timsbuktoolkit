@@ -17,18 +17,22 @@ use std::ops::{
     RangeInclusive,
 };
 
+/// Most cycles one run can hold. Peaks store their cycle index as a `u16`, so
+/// a run with more cycles must be refused at build time, never wrapped.
+pub const MAX_CYCLE_COUNT: usize = 1 << 16;
+
+const _: () = assert!(MAX_CYCLE_COUNT - 1 == u16::MAX as usize);
+
 /// Represents an index into the MS1 cycles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MS1CycleIndex {
-    pub index: u32,
+    index: u16,
 }
 
 /// Represents an index into the MS2 windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowCycleIndex {
-    /// TODO: add a field for the window number?
-    /// In theory an u16 should be enough here.
-    pub index: u32,
+    index: u16,
 }
 
 impl From<MS1CycleIndex> for WindowCycleIndex {
@@ -41,33 +45,51 @@ pub trait RTIndex:
     Copy + PartialEq + Eq + PartialOrd + Ord + std::fmt::Debug + Send + Sync + Debug
 {
     fn index(&self) -> usize;
-    fn new(index: u32) -> Self;
+    /// `None` when `index` does not fit the per-peak cycle storage (see
+    /// [`MAX_CYCLE_COUNT`]). Use this on values read from outside the process.
+    fn try_new(index: u32) -> Option<Self>;
     fn as_u32(&self) -> u32;
+
+    /// # Panics
+    /// If `index` is at or above [`MAX_CYCLE_COUNT`]. Index builders refuse runs
+    /// with more cycles before any index is created, so this is a programmer
+    /// error.
+    fn new(index: u32) -> Self {
+        Self::try_new(index).unwrap_or_else(|| {
+            panic!("cycle index {index} exceeds the {MAX_CYCLE_COUNT}-cycle limit")
+        })
+    }
 }
+
 impl RTIndex for MS1CycleIndex {
     fn index(&self) -> usize {
-        self.index as usize
+        usize::from(self.index)
     }
 
-    fn new(index: u32) -> Self {
-        MS1CycleIndex { index }
+    fn try_new(index: u32) -> Option<Self> {
+        u16::try_from(index)
+            .ok()
+            .map(|index| MS1CycleIndex { index })
     }
 
     fn as_u32(&self) -> u32 {
-        self.index
+        u32::from(self.index)
     }
 }
+
 impl RTIndex for WindowCycleIndex {
     fn index(&self) -> usize {
-        self.index as usize
+        usize::from(self.index)
     }
 
-    fn new(index: u32) -> Self {
-        WindowCycleIndex { index }
+    fn try_new(index: u32) -> Option<Self> {
+        u16::try_from(index)
+            .ok()
+            .map(|index| WindowCycleIndex { index })
     }
 
     fn as_u32(&self) -> u32 {
-        self.index
+        u32::from(self.index)
     }
 }
 
@@ -103,8 +125,16 @@ impl<T: RTIndex> Debug for CycleToRTMapping<T> {
 }
 
 impl<T: RTIndex> CycleToRTMapping<T> {
+    /// # Panics
+    /// If `rt_milis` holds more than [`MAX_CYCLE_COUNT`] cycles; builders and
+    /// the deserializer refuse such runs first.
     pub fn new(rt_milis: Vec<u32>) -> Self {
         // TODO: check that rt_milis is sorted ascendingly?
+        assert!(
+            rt_milis.len() <= MAX_CYCLE_COUNT,
+            "{} cycles exceed the {MAX_CYCLE_COUNT}-cycle limit",
+            rt_milis.len()
+        );
         Self {
             rt_milis,
             phantom: std::marker::PhantomData,
@@ -205,12 +235,18 @@ pub enum RTMappingError {
     IndexOutOfBounds,
 }
 
+fn cycle_index_overflow<E: serde::de::Error>(index: u32) -> E {
+    E::custom(format!(
+        "cycle index {index} exceeds the {MAX_CYCLE_COUNT}-cycle limit of the index layout"
+    ))
+}
+
 impl Serialize for MS1CycleIndex {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        serializer.serialize_u32(self.index)
+        serializer.serialize_u32(self.as_u32())
     }
 }
 
@@ -220,7 +256,7 @@ impl<'de> Deserialize<'de> for MS1CycleIndex {
         D: serde::Deserializer<'de>,
     {
         let index = u32::deserialize(deserializer)?;
-        Ok(MS1CycleIndex { index })
+        MS1CycleIndex::try_new(index).ok_or_else(|| cycle_index_overflow::<D::Error>(index))
     }
 }
 
@@ -229,7 +265,7 @@ impl Serialize for WindowCycleIndex {
     where
         S: serde::Serializer,
     {
-        serializer.serialize_u32(self.index)
+        serializer.serialize_u32(self.as_u32())
     }
 }
 
@@ -239,7 +275,7 @@ impl<'de> Deserialize<'de> for WindowCycleIndex {
         D: serde::Deserializer<'de>,
     {
         let index = u32::deserialize(deserializer)?;
-        Ok(WindowCycleIndex { index })
+        WindowCycleIndex::try_new(index).ok_or_else(|| cycle_index_overflow::<D::Error>(index))
     }
 }
 
@@ -258,6 +294,12 @@ impl<'de, T: RTIndex> Deserialize<'de> for CycleToRTMapping<T> {
         D: serde::Deserializer<'de>,
     {
         let rt_milis = Vec::<u32>::deserialize(deserializer)?;
+        if rt_milis.len() > MAX_CYCLE_COUNT {
+            return Err(serde::de::Error::custom(format!(
+                "{} cycles exceed the {MAX_CYCLE_COUNT}-cycle limit of the index layout",
+                rt_milis.len()
+            )));
+        }
         Ok(CycleToRTMapping::new(rt_milis))
     }
 }
@@ -289,20 +331,20 @@ mod tests {
 
     #[test]
     fn test_ms1_cycle_index_serialization() {
-        let index = MS1CycleIndex { index: 42 };
+        let index = MS1CycleIndex::new(42);
         let serialized = serde_json::to_string(&index).unwrap();
         assert_eq!(serialized, "42");
         let deserialized: MS1CycleIndex = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(deserialized.index, 42);
+        assert_eq!(deserialized.as_u32(), 42);
     }
 
     #[test]
     fn test_window_cycle_index_serialization() {
-        let index = WindowCycleIndex { index: 99 };
+        let index = WindowCycleIndex::new(99);
         let serialized = serde_json::to_string(&index).unwrap();
         assert_eq!(serialized, "99");
         let deserialized: WindowCycleIndex = serde_json::from_str(&serialized).unwrap();
-        assert_eq!(deserialized.index, 99);
+        assert_eq!(deserialized.as_u32(), 99);
     }
 
     #[test]

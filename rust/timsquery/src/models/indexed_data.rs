@@ -753,7 +753,8 @@ mod mobility_gate_tests {
             &collector,
             &PeakTolerance::default(),
             &MobilityKind::Absent,
-            MS1CycleIndex::new,
+            // One cycle per second keeps the bounds inside the u16 cycle range.
+            |rt_ms| MS1CycleIndex::new(rt_ms / 1000),
         );
         let timscentroid::utils::OptionallyRestricted::Restricted(bounds) = ranges.ms1_cycle_range
         else {
@@ -761,7 +762,7 @@ mod mobility_gate_tests {
         };
         assert_eq!(
             bounds,
-            TupleRange::try_new(MS1CycleIndex::new(70_000), MS1CycleIndex::new(129_999)).unwrap()
+            TupleRange::try_new(MS1CycleIndex::new(70), MS1CycleIndex::new(129)).unwrap()
         );
         assert_eq!(source.rt_seconds(), 900.0);
     }
