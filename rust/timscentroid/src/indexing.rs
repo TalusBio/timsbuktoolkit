@@ -1281,6 +1281,8 @@ enum MzOrder {
 /// left untouched and copied.
 enum UnsortedColumns<'a, T: RTIndex> {
     Owned(PeakColumns<T>),
+    // Only the mzML builder (`mzdata` feature) reuses a scratch buffer.
+    #[cfg_attr(not(feature = "mzdata"), allow(dead_code))]
     Borrowed(&'a PeakColumns<T>),
 }
 
@@ -1797,6 +1799,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
     /// Construct from a borrowed scratch buffer that the caller reuses for the
     /// next group. The group gets its own exactly sized columns.
     #[instrument(level = "info", skip_all, fields(num_peaks = scratch.len()))]
+    #[cfg_attr(not(feature = "mzdata"), allow(dead_code))]
     pub(crate) fn new_from_scratch(
         scratch: &PeakColumns<T>,
         cycle_to_rt_ms: CycleToRTMapping<T>,
@@ -1868,7 +1871,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
     /// small buckets, wide queries (Phase 1) tolerate larger ones.
     ///
     /// Cost: one O(N log N) m/z sort of `(mz, slot)` pairs, a cycle sort per
-    /// bucket, then one gather per column (see [`sort_into_buckets`]).
+    /// bucket, then one gather per column (see `sort_into_buckets`).
     pub fn rebucket(self, new_bucket_size: usize) -> Self {
         assert!(new_bucket_size > 0, "bucket_size must be > 0");
         if new_bucket_size == self.bucket_size {
