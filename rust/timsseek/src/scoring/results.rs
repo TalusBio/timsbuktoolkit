@@ -212,6 +212,53 @@ impl FinalResult {
     }
 }
 
+impl alloc_track::HeapSize for ScoringFields {
+    fn heap_bytes(&self) -> usize {
+        // Every block but `identity` holds plain values. Destructured in full
+        // so a block that starts owning heap memory has to be added here.
+        let Self {
+            identity,
+            rt: _,
+            mobility: _,
+            primary: _,
+            evidence: _,
+            features: _,
+            apex_lazy: _,
+            secondary_lazy: _,
+            counts: _,
+            finalize_counts: _,
+            intensities: _,
+            ion_errors: _,
+            rel_intensities: _,
+            shadow: _,
+            poisson: _,
+        } = self;
+        identity.source_id.heap_bytes()
+    }
+}
+
+impl alloc_track::HeapSize for ScoredCandidate {
+    fn heap_bytes(&self) -> usize {
+        // `ShadowContext` is plain values.
+        let Self {
+            scoring,
+            shadow_context: _,
+        } = self;
+        scoring.heap_bytes()
+    }
+}
+
+impl alloc_track::HeapSize for CompetedCandidate {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            scoring,
+            discriminant_score: _,
+            qvalue: _,
+        } = self;
+        scoring.heap_bytes()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Stage conversions
 // ---------------------------------------------------------------------------

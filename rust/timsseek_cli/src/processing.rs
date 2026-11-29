@@ -5,6 +5,10 @@ use crate::artifacts::{
     PERFORMANCE_REPORT,
     RESULTS_PARQUET,
 };
+use crate::mem_log::{
+    self,
+    Candidates,
+};
 use indicatif::ProgressIterator;
 use timsquery::IndexedTimstofPeaks;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
@@ -229,7 +233,9 @@ pub fn execute_pipeline<I>(
     options: &PipelineOptions<'_>,
 ) -> std::result::Result<PipelineReport, TimsSeekError>
 where
-    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
+    I: ScorerQueriable
+        + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>
+        + alloc_track::HeapSize,
 {
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
     if !matches!(
@@ -284,6 +290,7 @@ where
         ))
         .as_millis() as u64;
     alloc_track::snap!("Phase 1: Prescore");
+    mem_log::log_phase("prescore", speclib, &pipeline.index, Candidates::None);
     timscentroid::indexing::dump_for_each_peak_funnel("Phase 1");
     timscentroid::indexing::reset_for_each_peak_funnel();
     info!(
@@ -324,6 +331,7 @@ where
         ))
         .as_millis() as u64;
     alloc_track::snap!("Phase 2: Calibrate");
+    mem_log::log_phase("calibrate", speclib, &pipeline.index, Candidates::None);
     // Print tolerance summary
     if let Some(summary) = calibration.ridge_width_summary() {
         println!(
@@ -381,6 +389,12 @@ where
     );
     step.finish_with(format_args!("{} peptides", results.len()));
     alloc_track::snap!("Phase 3: Score");
+    mem_log::log_phase(
+        "score",
+        speclib,
+        &pipeline.index,
+        Candidates::Scored(&results),
+    );
     timscentroid::indexing::dump_for_each_peak_funnel("Phase 3");
     timscentroid::indexing::reset_for_each_peak_funnel();
     if let Some(shadow) = shadow {
@@ -393,6 +407,12 @@ where
     let total_scored = results.len();
 
     // === PHASE 4: Target-decoy competition ===
+    mem_log::log_phase(
+        "compete_start",
+        speclib,
+        &pipeline.index,
+        Candidates::Scored(&results),
+    );
     let step = TimedStep::begin("Phase 4: Compete");
     let mut competed = target_decoy_compete(results, speclib, trace.as_mut());
     competed.sort_unstable_by(|x, y| {
@@ -407,6 +427,12 @@ where
         .finish_with(format_args!("{} candidates", total_after_competition))
         .as_millis() as u64;
     alloc_track::snap!("Phase 4: Compete");
+    mem_log::log_phase(
+        "compete",
+        speclib,
+        &pipeline.index,
+        Candidates::Competed(&competed),
+    );
 
     // === PHASE 5: Rescore ===
     let step = TimedStep::begin("Phase 5: Rescore");
@@ -418,6 +444,7 @@ where
     let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, speclib)?;
     let phase5_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
+    mem_log::log_phase("rescore", speclib, &pipeline.index, Candidates::None);
 
     // Collect q-value threshold counts -- full report to log, key result to stdout
     let qval_report = report_qvalues_at_thresholds(&data, &[0.01, 0.05, 0.1, 0.5, 1.0]);
@@ -478,6 +505,7 @@ where
     }
     let phase6_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 6: Write output");
+    mem_log::log_phase("write", speclib, &pipeline.index, Candidates::None);
     info!("Wrote final results to {:?}", out_path_pq);
 
     if !no_feature_stats && let Err(e) = write_feature_stats_sidecar(&feature_stats, &out_path_pq) {

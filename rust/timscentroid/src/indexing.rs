@@ -1875,6 +1875,67 @@ impl<'a, T: RTIndex + Copy> Iterator for QueryPeaksIterator<'a, T> {
     }
 }
 
+impl alloc_track::HeapSize for IndexedTimstofPeaks {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            ms2_window_groups,
+            ms1_peaks,
+            mobility_kind,
+            dropped_cycles,
+        } = self;
+        let ms2_buffer = ms2_window_groups.capacity()
+            * size_of::<(
+                QuadrupoleIsolationScheme,
+                IndexedPeakGroup<WindowCycleIndex>,
+            )>();
+        let ms2_groups: usize = ms2_window_groups
+            .iter()
+            .map(|(scheme, group)| scheme.heap_bytes() + group.heap_bytes())
+            .sum();
+        let mobility_label = match mobility_kind {
+            MobilityKind::Ook0 | MobilityKind::Absent => 0,
+            MobilityKind::Unsupported(label) => label.capacity(),
+        };
+        // `DroppedCycle` holds only scalars.
+        let dropped = dropped_cycles.capacity() * size_of::<crate::cycles::DroppedCycle>();
+        ms2_buffer + ms2_groups + ms1_peaks.heap_bytes() + mobility_label + dropped
+    }
+}
+
+impl<T: RTIndex> alloc_track::HeapSize for IndexedPeakGroup<T> {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            cols,
+            bucket_mz_ranges,
+            bucket_size: _,
+            cycle_to_rt_ms,
+            frame_present,
+        } = self;
+        let frame_present = frame_present
+            .as_ref()
+            .map_or(0, alloc_track::flat_vec_bytes);
+        cols.heap_bytes()
+            + alloc_track::flat_vec_bytes(bucket_mz_ranges)
+            + cycle_to_rt_ms.heap_bytes()
+            + frame_present
+    }
+}
+
+impl<T: RTIndex> alloc_track::HeapSize for PeakColumns<T> {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            mz,
+            intensity,
+            mobility,
+            cycle_index,
+        } = self;
+        alloc_track::flat_vec_bytes(mz)
+            + alloc_track::flat_vec_bytes(intensity)
+            + alloc_track::flat_vec_bytes(mobility)
+            + alloc_track::flat_vec_bytes(cycle_index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

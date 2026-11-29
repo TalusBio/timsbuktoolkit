@@ -551,6 +551,24 @@ impl ReferenceLibrary {
     }
 }
 
+impl alloc_track::HeapSize for ReferenceLibrary {
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            geom,
+            frag_intens,
+            // Per-column decisions: a few KiB.
+            plan: _,
+            opaque_labels,
+        } = self;
+        // A label shared between entries is counted once per entry.
+        let labels = opaque_labels.as_ref().map_or(0, |labels| {
+            let text: usize = labels.iter().map(|label| label.len()).sum();
+            labels.capacity() * size_of::<std::sync::Arc<str>>() + text
+        });
+        geom.heap_bytes() + alloc_track::flat_vec_bytes(frag_intens) + labels
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

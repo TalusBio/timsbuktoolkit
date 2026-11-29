@@ -37,6 +37,31 @@ fn env_filter(level: &str) -> EnvFilter {
         .add_directive("timscentroid::storage=warn".parse().unwrap())
 }
 
+/// Extra directives for stderr when a log file takes the full log, appended
+/// to [`STDERR_DIRECTIVES`]. Example: `TIMSSEEK_STDERR_LOG=timsseek::mem=debug`.
+const STDERR_LOG_ENV: &str = "TIMSSEEK_STDERR_LOG";
+
+/// Warnings, plus the index build's one-line tolerance report: a build
+/// parameter the user should see next to "Loading index".
+const STDERR_DIRECTIVES: &str = "warn,timscentroid::indexing=info";
+
+/// The stderr filter used next to a log file. Invalid extra directives are
+/// reported and dropped, keeping the default.
+fn stderr_filter(extra: Option<&str>) -> EnvFilter {
+    let extra = extra.map(str::trim).filter(|extra| !extra.is_empty());
+    let Some(extra) = extra else {
+        return EnvFilter::new(STDERR_DIRECTIVES);
+    };
+    match EnvFilter::try_new(format!("{STDERR_DIRECTIVES},{extra}")) {
+        Ok(filter) => filter,
+        Err(error) => {
+            // No subscriber is installed yet, so stderr is the only channel.
+            eprintln!("ignoring {STDERR_LOG_ENV}={extra:?}: {error}");
+            EnvFilter::new(STDERR_DIRECTIVES)
+        }
+    }
+}
+
 /// A stderr-only subscriber, for subcommands with no output directory to put a
 /// log file in.
 ///
@@ -91,12 +116,10 @@ pub(crate) fn init_tracing(args: &SearchArgs, resolved: &ResolvedInputs) -> Trac
             let fl = fmt::layer()
                 .with_writer(std::sync::Mutex::new(log_file))
                 .with_filter(build_env_filter());
-            // Warnings, plus the index build's one-line tolerance report: a
-            // build parameter the user should see next to "Loading index".
             let sl = fmt::layer()
                 .with_writer(std::io::stderr)
                 .without_time()
-                .with_filter(EnvFilter::new("warn,timscentroid::indexing=info"));
+                .with_filter(stderr_filter(std::env::var(STDERR_LOG_ENV).ok().as_deref()));
             (Some(fl), Some(sl), None)
         } else {
             let sl = fmt::layer()
@@ -170,5 +193,36 @@ pub(crate) fn init_tracing(args: &SearchArgs, resolved: &ResolvedInputs) -> Trac
         _tree_guard: Box::new(_tree_guard),
         #[cfg(not(feature = "instrumentation"))]
         _empty: (),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing::level_filters::LevelFilter;
+
+    #[test]
+    fn stderr_defaults_to_warnings_and_the_index_report() {
+        assert_eq!(
+            stderr_filter(None).max_level_hint(),
+            Some(LevelFilter::INFO)
+        );
+        assert_eq!(
+            stderr_filter(Some("  ")).max_level_hint(),
+            Some(LevelFilter::INFO)
+        );
+    }
+
+    #[test]
+    fn stderr_extra_directives_open_the_mem_target() {
+        let filter = stderr_filter(Some("timsseek::mem=debug"));
+        assert_eq!(filter.max_level_hint(), Some(LevelFilter::DEBUG));
+        assert!(filter.to_string().contains("timsseek::mem=debug"));
+    }
+
+    #[test]
+    fn invalid_stderr_directives_keep_the_default() {
+        let filter = stderr_filter(Some("timsseek::mem=loud"));
+        assert_eq!(filter.max_level_hint(), Some(LevelFilter::INFO));
     }
 }

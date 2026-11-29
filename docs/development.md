@@ -125,6 +125,7 @@ Not shown by `--help`. Read directly via `std::env::var` / `var_os`.
 | `TIMSCENTROID_WORKER_THREADS` | any using `timscentroid` (`timsseek`, `timsquery_cli`, `timsquery_viewer`) | `8` | Tokio runtime worker threads for cloud (`object_store` / S3) reads. Bump for higher remote concurrency. |
 | `TIMSSEEK_RESCORE_DASHBOARD` | `timsseek`, built with `--features dashboard` | unset (off) | Any value but `0`/`false` opens the rescore dashboard TUI after the Phase 6 write; without `--features dashboard` the check is compiled out entirely. Warns and skips when stdout is not a terminal. Invocation: `cargo run -r --bin timsseek --features dashboard -- ...`. |
 | `TIMSSEEK_CALIB_DASHBOARD` | `timsseek_cli` | unset | Set to `1`, `true` or `yes` to open the interactive RT-calibration dashboard. Inert unless the binary was built `--features calib-dashboard`. |
+| `TIMSSEEK_STDERR_LOG` | `timsseek` | unset | Extra EnvFilter directives for stderr when a log file is written, appended to the default `warn,timscentroid::indexing=info`. `TIMSSEEK_STDERR_LOG=timsseek::mem=debug` prints one line per phase: `mem phase=<name> speclib_gib=.. index_gib=.. results_gib=.. competed_gib=.. rss_gib=.. hwm_gib=..` (RSS and high-water mark from `/proc/self/status`; `na` off Linux). Invalid directives are reported and ignored. With `--log-path -`, use `RUST_LOG` instead. |
 | `CALIB_DASH_FRAME_BUDGET_MB` | `timsseek_cli` | `64` | Caps the dashboard's retained-frame slab, in megabytes. |
 
 ## Taskfile

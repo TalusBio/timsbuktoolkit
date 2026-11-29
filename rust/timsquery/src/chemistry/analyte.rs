@@ -861,6 +861,61 @@ fn unmodified_formula(peptide: PeptideRef<'_>) -> Option<mzcore::chemistry::Mole
     Some(formula)
 }
 
+fn property_heap_bytes<T>(property: &Property<T>, inner: impl Fn(&T) -> usize) -> usize {
+    match property {
+        Property::Missing | Property::NotApplicable => 0,
+        Property::Known(value) => inner(value),
+        Property::Unresolved {
+            recovered,
+            annotation,
+        } => recovered.as_ref().map_or(0, &inner) + annotation.capacity(),
+    }
+}
+
+impl alloc_track::HeapSize for StoredAnalyte {
+    fn heap_bytes(&self) -> usize {
+        let Self { peptide, formula } = self;
+        let peptide = property_heap_bytes(peptide, |peptide| {
+            let StoredPeptide {
+                residues: _,
+                modifications,
+            } = peptide;
+            property_heap_bytes(modifications, |_| 0)
+        });
+        let formula = property_heap_bytes(formula, |formula| {
+            let Formula { elements, basis: _ } = formula;
+            // Plain values: an element, an isotope and a count.
+            elements.capacity()
+                * size_of::<(
+                    mzcore::chemistry::Element,
+                    Option<std::num::NonZeroU16>,
+                    i32,
+                )>()
+        });
+        peptide + formula
+    }
+}
+
+impl alloc_track::HeapSize for AnalyteColumns {
+    /// `registry` and `intern` hold one entry per distinct modification, tens
+    /// at most, so their buffers are counted and their strings are not.
+    fn heap_bytes(&self) -> usize {
+        let Self {
+            rows,
+            residues,
+            modifications,
+            registry,
+            intern,
+        } = self;
+        let intern_buffer = intern.capacity() * size_of::<(String, usize)>();
+        rows.heap_bytes()
+            + residues.capacity()
+            + alloc_track::flat_vec_bytes(modifications)
+            + registry.capacity() * size_of::<ModificationDefinition>()
+            + intern_buffer
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

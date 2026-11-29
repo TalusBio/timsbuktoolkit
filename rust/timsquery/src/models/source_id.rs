@@ -289,6 +289,25 @@ impl SourceIds {
     }
 }
 
+impl alloc_track::HeapSize for OwnedSourceId {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Numeric(_) => 0,
+            Self::Text(text) => text.capacity(),
+        }
+    }
+}
+
+impl alloc_track::HeapSize for SourceIds {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Absent => 0,
+            Self::Numeric(ids) => alloc_track::flat_vec_bytes(ids),
+            Self::Text { blob, offsets } => blob.capacity() + alloc_track::flat_vec_bytes(offsets),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

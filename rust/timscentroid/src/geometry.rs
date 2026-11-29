@@ -498,6 +498,15 @@ fn xxyys_to_geometry(xxyys: &[(f64, f64, f64, f64)]) -> MultiPolygon<f64> {
     multy_poly.simplify_vw_preserve(0.01)
 }
 
+/// Counts the shape buffer only. A `Polygon` ring's `geo` vertex buffers are
+/// skipped: a few per window group, against an index of millions of peaks.
+impl alloc_track::HeapSize for QuadrupoleIsolationScheme {
+    fn heap_bytes(&self) -> usize {
+        let Self { ring_shapes } = self;
+        ring_shapes.capacity() * size_of::<RingShape>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
