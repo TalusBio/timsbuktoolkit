@@ -2,7 +2,7 @@
 //! the files staged for it.
 //!
 //! [`RawInput`] is the one place raw dispatch happens. It picks the reader by
-//! sniffing the URI, asks the reader what it needs -- its [`Manifest`] for an
+//! sniffing the URI, asks the reader what it needs -- its [`Manifest`](timscentroid::reader::Manifest) for an
 //! index, its [`RangeInputs`] for the fragmented range -- and stages exactly
 //! that out of the [`RawSource`] with [`stage`]. Transport never guesses vendor
 //! shape, and no step branches on the format.
