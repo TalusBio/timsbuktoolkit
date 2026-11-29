@@ -20,10 +20,8 @@ use crate::commands::{
 };
 use crate::error::CliError;
 
-#[cfg(any(target_os = "windows", target_env = "musl"))]
 use mimalloc::MiMalloc;
 
-#[cfg(any(target_os = "windows", target_env = "musl"))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
