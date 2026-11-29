@@ -9,8 +9,13 @@ use crate::models::capabilities::{
     DecoyResolution,
     DecoyResolutionReason,
     DecoyStrategy,
+    IsotopeStrategy,
     MASS_SHIFT_VARIANTS,
     TargetCapabilities,
+};
+use crate::models::precursor_filter::{
+    PrecursorFilter,
+    PrecursorFilterOutcome,
 };
 use crate::models::query_handle::QueryRef;
 use crate::models::source_id::{
@@ -225,6 +230,10 @@ pub enum TargetBuildError {
 pub struct TargetColumns<L: KeyLike> {
     pub(crate) caps: TargetCapabilities,
     decoy_resolution: Option<DecoyResolution>,
+    /// The precursor filter rows were pushed through, and how many it
+    /// rejected. Set by [`TargetColumnsBuilder::with_precursor_filter`],
+    /// counted by [`TargetColumnsBuilder::admits_precursor`].
+    pub(crate) precursor_filter: PrecursorFilterOutcome,
     // per-target scalars, len = n_rows; addressed by `RowIdx`, never by a
     // caller-supplied id (those live in `source_ids`)
     pub(crate) precursor_mz: Vec<f64>,
@@ -277,6 +286,31 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
         }
     }
 
+    /// Push rows through `filter`: a reader asks [`Self::admits_precursor`]
+    /// before it pushes a row or any of the row's sidecar values.
+    ///
+    /// # Panics
+    /// When rows were already pushed: they would have bypassed the filter.
+    pub fn with_precursor_filter(mut self, filter: PrecursorFilter) -> Self {
+        assert_eq!(self.inner.n_rows(), 0, "set the filter before any row");
+        assert_eq!(self.inner.precursor_filter.rows_dropped, 0);
+        self.inner.precursor_filter.filter = filter;
+        self
+    }
+
+    /// Whether a row with this precursor passes the filter. A rejected row is
+    /// counted as dropped, so call it once per row and push only on `true`.
+    pub fn admits_precursor(&mut self, precursor_mz: f64, charge: u8) -> bool {
+        let IsotopeStrategy::FromComposition { n_isotopes } = self.inner.caps.isotopes;
+        let outcome = &mut self.inner.precursor_filter;
+        let admitted = outcome.filter.admits(precursor_mz, charge, n_isotopes);
+        if !admitted {
+            assert_ne!(outcome.filter, PrecursorFilter::Unrestricted);
+            outcome.rows_dropped += 1;
+        }
+        admitted
+    }
+
     pub fn push_row(&mut self, row: Row<'_, L>) {
         self.inner.push_row(row);
     }
@@ -302,6 +336,7 @@ impl<L: KeyLike> TargetColumns<L> {
         Self {
             caps,
             decoy_resolution: None,
+            precursor_filter: PrecursorFilterOutcome::default(),
             precursor_mz: Vec::new(),
             charge: Vec::new(),
             rt_values: Vec::new(),
@@ -642,6 +677,13 @@ impl<L: KeyLike> TargetColumns<L> {
         &self.caps
     }
 
+    /// The precursor filter the rows were read through and how many rows it
+    /// dropped. [`PrecursorFilter::Unrestricted`] with zero dropped for a load
+    /// that set none.
+    pub fn precursor_filter(&self) -> PrecursorFilterOutcome {
+        self.precursor_filter
+    }
+
     fn build_source_ids(&mut self) -> Result<(), SourceIdError> {
         let n = self.n_rows();
         debug_assert_eq!(self.pending_ids.len(), n, "an id per row, or none");
@@ -824,6 +866,7 @@ impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
         let Self {
             caps: _,
             decoy_resolution: _,
+            precursor_filter: _,
             precursor_mz,
             charge,
             rt_values,

@@ -34,7 +34,11 @@ use crate::ion::{
     IonSeriesOrdinal,
     NeutralLoss,
 };
-use crate::models::capabilities::DecoyPolicy;
+use crate::models::capabilities::{
+    DecoyPolicy,
+    LoadPolicy,
+};
+use crate::models::precursor_filter::PrecursorFilter;
 use crate::models::{
     Row,
     TargetCapabilities,
@@ -467,7 +471,10 @@ impl SpecLib {
     ///
     /// Returns the mapped entries in file order, merged drop stats, and whether
     /// parsing landed exactly on EOF (a `false` signals a structural desync).
-    pub(crate) fn parse_parallel(&self) -> Result<ParsedSpeclib, TargetReadingError> {
+    pub(crate) fn parse_parallel(
+        &self,
+        precursor: PrecursorFilter,
+    ) -> Result<ParsedSpeclib, TargetReadingError> {
         use rayon::prelude::*;
 
         // Phase A: serial offset scan, then the trailing section 8 / EOF check.
@@ -493,49 +500,50 @@ impl SpecLib {
         // slot is a per-worker dedup scratch buffer reused across every entry
         // that worker maps (see `map_entry`), so the hot loop allocates only the
         // persistent output, not a fresh dedup Vec per entry.
-        let (geom, frag_intens, stats, _scratch) =
-            offsets
-                .par_iter()
-                .try_fold(
-                    || {
-                        (
+        let (geom, frag_intens, stats, _scratch) = offsets
+            .par_iter()
+            .try_fold(
+                || {
+                    (
                             TargetColumnsBuilder::with_capabilities(
                                 TargetCapabilities::default_diann(),
-                            ),
+                            )
+                            .with_precursor_filter(precursor),
                             Vec::<f32>::new(),
                             SpeclibDecodeStats::default(),
                             Vec::new(),
                         )
-                    },
-                    |(mut geom, mut frag_intens, mut stats, mut scratch),
-                     &off|
-                     -> Result<_, TargetReadingError> {
-                        let mut cur = Cursor::new(self.data.bytes());
-                        cur.pos = off;
-                        let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
-                        map_entry(view, &mut geom, &mut frag_intens, &mut stats, &mut scratch)?;
-                        Ok((geom, frag_intens, stats, scratch))
-                    },
-                )
-                .try_reduce(
-                    || {
-                        (
+                },
+                |(mut geom, mut frag_intens, mut stats, mut scratch),
+                 &off|
+                 -> Result<_, TargetReadingError> {
+                    let mut cur = Cursor::new(self.data.bytes());
+                    cur.pos = off;
+                    let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
+                    map_entry(view, &mut geom, &mut frag_intens, &mut stats, &mut scratch)?;
+                    Ok((geom, frag_intens, stats, scratch))
+                },
+            )
+            .try_reduce(
+                || {
+                    (
                             TargetColumnsBuilder::with_capabilities(
                                 TargetCapabilities::default_diann(),
-                            ),
+                            )
+                            .with_precursor_filter(precursor),
                             Vec::<f32>::new(),
                             SpeclibDecodeStats::default(),
                             Vec::new(),
                         )
-                    },
-                    |(mut a_geom, mut a_int, sa, scratch), (b_geom, b_int, sb, _)| {
-                        append_arena(&mut a_geom, b_geom);
-                        a_int.extend(b_int);
-                        let mut merged = sa;
-                        merged.merge(&sb);
-                        Ok((a_geom, a_int, merged, scratch))
-                    },
-                )?;
+                },
+                |(mut a_geom, mut a_int, sa, scratch), (b_geom, b_int, sb, _)| {
+                    append_arena(&mut a_geom, b_geom);
+                    a_int.extend(b_int);
+                    let mut merged = sa;
+                    merged.merge(&sb);
+                    Ok((a_geom, a_int, merged, scratch))
+                },
+            )?;
 
         Ok((geom, frag_intens, stats, at_eof))
     }
@@ -651,6 +659,8 @@ fn residue_count(stripped: &str) -> usize {
 /// empty identity in either position is a no-op on capabilities.
 fn append_arena(dst: &mut TargetColumnsBuilder<IonAnnot>, src: TargetColumnsBuilder<IonAnnot>) {
     let (dst, mut src) = (&mut dst.inner, src.inner);
+    assert_eq!(dst.precursor_filter.filter, src.precursor_filter.filter);
+    dst.precursor_filter.rows_dropped += src.precursor_filter.rows_dropped;
     // Bases captured BEFORE the backing arenas are appended.
     let frag_base = dst.frag_labels.len();
 
@@ -720,6 +730,10 @@ fn map_entry(
         return Err(TargetReadingError::SpeclibParse(format!(
             "entry {name:?}: precursor charge {charge} out of range 1..=255 (corrupt record?)"
         )));
+    }
+    // Outside the acquisition: return before any fragment or intensity is pushed.
+    if !geom.admits_precursor(pep.mz() as f64, charge as u8) {
+        return Ok(());
     }
     let charge_suffix = charge.to_string();
     let modified_peptide = match name.strip_suffix(&charge_suffix) {
@@ -896,7 +910,7 @@ type ParsedSpeclib = (
 /// Reads the file, parses the header, then parses+maps entries in parallel
 /// (`SpecLib::open` + `SpecLib::parse_parallel`).
 pub fn parse_speclib_reader<R: Read>(reader: R) -> Result<ParsedSpeclib, TargetReadingError> {
-    SpecLib::open(reader)?.parse_parallel()
+    SpecLib::open(reader)?.parse_parallel(PrecursorFilter::Unrestricted)
 }
 
 /// Cheap sniff: extension is `.speclib` and the first 4 bytes are not the
@@ -930,14 +944,16 @@ pub fn sniff_diann_speclib_library_file<T: AsRef<Path>>(path: T) -> bool {
 /// returning [`TargetTable::Mzpaf`] with the reference-intensity sidecar.
 pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
     path: T,
-    decoys: DecoyPolicy,
+    policy: LoadPolicy,
 ) -> Result<TargetTable, TargetReadingError> {
+    let decoys = policy.decoys;
     let path = path.as_ref();
     info!("Reading DIA-NN .speclib binary from {}", path.display());
 
     // mmap the file (not an owned read) -- pages fault in on demand, no
     // file-sized resident buffer.
-    let (geom, frag_intens, stats, at_eof) = SpecLib::open_mmap(path)?.parse_parallel()?;
+    let (geom, frag_intens, stats, at_eof) =
+        SpecLib::open_mmap(path)?.parse_parallel(policy.precursor)?;
 
     if !at_eof {
         // A parse that doesn't land on EOF means the entries were misaligned

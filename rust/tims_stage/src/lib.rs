@@ -11,6 +11,7 @@ pub mod download;
 pub mod error;
 pub mod load;
 pub mod open;
+pub mod probe;
 pub mod resolve;
 pub mod tar;
 pub mod upload;
@@ -35,6 +36,10 @@ pub use open::{
     open_reader,
     open_reader_with_cap,
     uri_exists,
+};
+pub use probe::{
+    ProbeError,
+    probe_fragmented_range,
 };
 pub use resolve::{
     Resolved,
