@@ -269,6 +269,18 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
         imp::on_dealloc(layout.size());
         unsafe { self.inner.dealloc(ptr, layout) }
     }
+
+    /// Forwarded, not left to the default alloc + copy + free: the inner
+    /// allocator resizes large blocks in place, and the default would count a
+    /// transient second copy that the real allocator never makes.
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let p = unsafe { self.inner.realloc(ptr, layout, new_size) };
+        if !p.is_null() {
+            imp::on_dealloc(layout.size());
+            imp::on_alloc(new_size);
+        }
+        p
+    }
 }
 
 // --- disabled (no-op) impl -----------------------------------------------
@@ -291,6 +303,10 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for TrackingAllocator<A> {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { self.inner.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        unsafe { self.inner.realloc(ptr, layout, new_size) }
     }
 }
 
