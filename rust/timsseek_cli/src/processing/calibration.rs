@@ -915,18 +915,18 @@ fn measure_poisson_gain<I: ScorerQueriable>(
     let step = TimedStep::begin_deferred("  Poisson gain");
     let mapping = index.ms1_cycle_mapping();
     assert!(u32::try_from(mapping.len()).is_ok());
-    let mut windows: Vec<(ResolvedRt, usize)> = Vec::with_capacity(accepted.len());
+    let mut windows: Vec<GainWindow> = Vec::with_capacity(accepted.len());
     windows.extend(accepted.iter().map(|&(_, rt)| gain_window(mapping, rt)));
     let max_cycles = windows
         .iter()
-        .map(|&(rt, _)| ChromatogramCollector::<IonAnnot, f32>::query_cycles(rt, mapping).1)
+        .map(|window| ChromatogramCollector::<IonAnnot, f32>::query_cycles(window.rt, mapping).1)
         .max()
         .expect("accepted calibrants are nonempty");
     assert!((1..=mapping.len()).contains(&max_cycles));
 
     let first_item = library.item_at(first_row);
     let mut chromatograms = ChromatogramCollector::<IonAnnot, f32>::new_with_capacity(
-        &ExtractionQuery::new(&first_item, windows[0].0),
+        &ExtractionQuery::new(&first_item, windows[0].rt),
         mapping,
         MAX_PRECURSORS,
         MAX_FRAGMENTS,
@@ -935,15 +935,16 @@ fn measure_poisson_gain<I: ScorerQueriable>(
     .expect("validated calibrant geometry");
     let mut scratch = CalibrantGainScratch::new();
     let mut samples = Vec::with_capacity(accepted.len());
-    for (&(row, _), &(rt, apex)) in accepted.iter().zip(&windows) {
+    for (&(row, _), window) in accepted.iter().zip(&windows) {
         let item = library.item_at(row);
-        let query = ExtractionQuery::new(&item, rt);
+        let query = ExtractionQuery::new(&item, window.rt);
         chromatograms
             .try_reset_with(&query, mapping)
             .expect("validated calibrant geometry");
         assert!(chromatograms.num_cycles() <= max_cycles);
         index.add_query(&mut chromatograms, tolerance);
-        let apex_local = apex
+        let apex_local = window
+            .apex_cycle
             .checked_sub(chromatograms.cycle_offset())
             .expect("gain window starts at or before the apex");
         if let Some(gain) = scratch.measure(&chromatograms.fragments, apex_local) {
@@ -965,12 +966,23 @@ fn measure_poisson_gain<I: ScorerQueriable>(
     gain
 }
 
+/// A calibrant's extraction window for the gain measurement.
+#[derive(Debug, Clone, Copy)]
+struct GainWindow {
+    /// RT window to extract. Holds `apex_cycle +- GAIN_STENCIL_HALF_CYCLES`
+    /// unless the acquisition edge clips it.
+    rt: ResolvedRt,
+    /// Absolute MS1 cycle nearest the calibrant's observed apex. Subtract the
+    /// extraction's `cycle_offset()` to index into the chromatogram.
+    apex_cycle: usize,
+}
+
 /// The calibrant RT window for the gain, and the apex cycle. A window in
 /// seconds can hold fewer cycles than the gain stencil reads (+-5 s is three
 /// 3.64 s cycles), which leaves every calibrant without a sample. Widen it to
 /// `apex +- GAIN_STENCIL_HALF_CYCLES` cycles, clipped to the acquisition, when
 /// it falls short; a window that already holds the stencil is kept as is.
-fn gain_window(mapping: &CycleToRTMapping<MS1CycleIndex>, rt: ResolvedRt) -> (ResolvedRt, usize) {
+fn gain_window(mapping: &CycleToRTMapping<MS1CycleIndex>, rt: ResolvedRt) -> GainWindow {
     assert!(mapping.len() > 0);
     let apex_rt = rt.center().expect("calibrant query has an observed center");
     let apex = mapping
@@ -983,7 +995,10 @@ fn gain_window(mapping: &CycleToRTMapping<MS1CycleIndex>, rt: ResolvedRt) -> (Re
         start <= first && last < start + cycles
     };
     if holds_stencil(rt) {
-        return (rt, apex);
+        return GainWindow {
+            rt,
+            apex_cycle: apex,
+        };
     }
     let seconds = |cycle: usize| {
         let cycle = u32::try_from(cycle).expect("cycle index fits u32");
@@ -1005,7 +1020,10 @@ fn gain_window(mapping: &CycleToRTMapping<MS1CycleIndex>, rt: ResolvedRt) -> (Re
         holds_stencil(widened),
         "apex={apex} first={first} last={last}"
     );
-    (widened, apex)
+    GainWindow {
+        rt: widened,
+        apex_cycle: apex,
+    }
 }
 
 fn median_poisson_gain(samples: &mut [f64]) -> Option<f64> {
@@ -1394,21 +1412,30 @@ mod tests {
         };
         // Slow cycle: widened to exactly apex +- 2 cycles.
         let slow = spike_index(3640);
-        let (window, apex) = gain_window(&slow.rt, five_second_window(&slow, 36.4));
+        let GainWindow {
+            rt: window,
+            apex_cycle: apex,
+        } = gain_window(&slow.rt, five_second_window(&slow, 36.4));
         assert_eq!(apex, SPIKE_CYCLE);
         assert_eq!(cycles(&slow, window), (8, 5));
 
         // Fast cycle: +-5 s already holds the stencil and is kept unchanged.
         let fast = spike_index(1000);
         let rt = five_second_window(&fast, 10.0);
-        let (window, apex) = gain_window(&fast.rt, rt);
+        let GainWindow {
+            rt: window,
+            apex_cycle: apex,
+        } = gain_window(&fast.rt, rt);
         assert_eq!(apex, SPIKE_CYCLE);
         assert_eq!(window.bounds(), rt.bounds());
         assert_eq!(cycles(&fast, window), (5, 11));
 
         // Near the acquisition start the window is clipped, never shifted, so
         // the apex keeps its own cycle and the stencil reports no sample.
-        let (window, apex) = gain_window(&slow.rt, five_second_window(&slow, 3.64));
+        let GainWindow {
+            rt: window,
+            apex_cycle: apex,
+        } = gain_window(&slow.rt, five_second_window(&slow, 3.64));
         assert_eq!(apex, 1);
         assert_eq!(cycles(&slow, window), (0, 4));
     }
