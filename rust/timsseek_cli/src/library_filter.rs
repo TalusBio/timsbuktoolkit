@@ -1,7 +1,7 @@
 //! Which library rows a run reads, from the raw inputs' isolation schemes.
 //!
 //! Before the library is read, the first raw input's fragmented range is
-//! probed from metadata ([`tims_stage::probe_fragmented_range`]), padded by the
+//! probed ([`tims_stage::Resolved::fragmented_range`]), padded by the
 //! configured quad tolerance, and pushed into the library reader as a
 //! [`PrecursorFilter`]. Each later input is probed before its index is loaded:
 //! if the filter already covers it, the library is reused; otherwise the
@@ -41,27 +41,54 @@ impl Padding {
     }
 }
 
-/// The acquisition's fragmented range, or `None` (logged) when it cannot be
-/// read without loading the index. Never an error: the run goes on unfiltered.
-pub(crate) fn probe_input(
-    uri: &str,
-    backend: &dyn tims_stage::StagingBackend,
-) -> Option<TupleRange<f64>> {
+/// An input probed for its fragmented range before its index loads.
+pub(crate) struct Probed {
+    /// The fragmented range, or `None` (logged) when it cannot be read without
+    /// loading the index.
+    pub(crate) range: Option<TupleRange<f64>>,
+    /// The resolved input, holding whatever the probe staged; load it with
+    /// [`timsquery::load_resolved`] so nothing is fetched twice. `None` when
+    /// the URI did not resolve: the index load reports that.
+    pub(crate) input: Option<tims_stage::Resolved>,
+}
+
+/// Resolve `uri` and read its fragmented range. Never an error: a failure
+/// leaves the range unknown and the run goes on unfiltered.
+pub(crate) fn probe_input(uri: &str, backend: &dyn tims_stage::StagingBackend) -> Probed {
     let step = timsseek::scoring::timings::TimedStep::begin("Reading isolation windows");
-    match tims_stage::probe_fragmented_range(uri, backend) {
+    let mut input = match tims_stage::resolve(&tims_stage::canonical_uri(uri)) {
+        Ok(input) => input,
+        Err(error) => {
+            step.finish_with(format_args!("unavailable"));
+            log_unfiltered(uri, &error);
+            return Probed {
+                range: None,
+                input: None,
+            };
+        }
+    };
+    let range = match input.fragmented_range(backend) {
         Ok(range) => {
             step.finish_with(format_args!("{:.3}-{:.3} m/z", range.start(), range.end()));
             Some(range)
         }
         Err(error) => {
             step.finish_with(format_args!("unavailable"));
-            info!(
-                "No metadata-only isolation scheme for {uri} ({error}); the library is read \
-                 without a precursor filter"
-            );
+            log_unfiltered(uri, &error);
             None
         }
+    };
+    Probed {
+        range,
+        input: Some(input),
     }
+}
+
+fn log_unfiltered(uri: &str, error: &dyn std::fmt::Display) {
+    info!(
+        "No metadata-only isolation scheme for {uri} ({error}); the library is read without a \
+         precursor filter"
+    );
 }
 
 /// The filter the library is first read with: the first input's range,

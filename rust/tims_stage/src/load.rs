@@ -1,42 +1,52 @@
-//! The single raw-index composition: URI → `IndexedTimstofPeaks`.
+//! The single raw-input composition: a resolved raw artifact, its reader, and
+//! the files staged for it.
 //!
-//! `load_raw` is the one place raw dispatch happens. It sniffs the URI via the
-//! reader registry, asks the chosen reader for its [`Manifest`] (the files it
-//! needs), materializes those -- in place for local inputs, or by fetching
-//! exactly the declared files for remote ones -- and calls `read`. Transport
-//! never guesses vendor shape: it fetches what the reader declared, by name.
+//! [`RawInput`] is the one place raw dispatch happens. It picks the reader by
+//! sniffing the URI, asks the reader what it needs -- its [`Manifest`] for an
+//! index, its [`RangeInputs`] for the fragmented range -- and stages exactly
+//! that out of the [`RawSource`] with [`stage`]. Transport never guesses vendor
+//! shape, and no step branches on the format.
+//!
+//! When the range read needs the whole artifact (mzML), that staging is kept
+//! on the input and the index load reuses it, so the file is fetched once.
 //!
 //! Lives in `tims_stage` (one crate above `timscentroid`, where the registry
 //! lives) so it can compose `pick` + `manifest` + `read` with the fetch engine
 //! without a dependency cycle.
 
-use std::ffi::OsString;
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use http::Uri;
 use timscentroid::reader::{
-    Manifest,
+    RangeInputs,
+    RawReader,
     ReadError,
     ReaderRegistry,
-    ResolvedSource,
-    local_uri,
 };
+use timscentroid::utils::TupleRange;
 use timscentroid::{
     IndexedTimstofPeaks,
     IndexingCentroidingConfig,
-    StorageProvider,
 };
 
 use crate::backend::StagingBackend;
-use crate::common::{
-    make_bar,
-    transport_err,
-};
 use crate::error::StageError;
-use crate::uri::{
-    is_remote_uri,
-    split_uri,
+use crate::probe::ProbeError;
+use crate::source::{
+    RawSource,
+    StagedBundle,
+    stage,
 };
+use crate::uri::{
+    LocKind,
+    NameKind,
+    parse_uri_shape,
+};
+
+/// The built-in readers, built once. Readers are stateless, so one registry
+/// serves every input and a picked reader is `'static`.
+static READERS: LazyLock<ReaderRegistry> = LazyLock::new(ReaderRegistry::with_builtins);
 
 /// A built index plus provenance: which reader built it, and whether that reader
 /// caches to `.idx` (so callers can decide whether to persist a sidecar).
@@ -54,216 +64,247 @@ pub enum LoadRawError {
     Stage(#[from] StageError),
 }
 
-/// Build an index from a raw URI (local path or `s3://…`), dispatching through
-/// the reader registry. Remote inputs stage exactly the reader's declared
-/// manifest into a tempdir (kept alive across the read); local inputs are read
-/// in place.
+/// Build an index from a raw URI (local path, `s3://…`, or a `.tar` of a
+/// `.d`), dispatching through the reader registry.
+///
+/// # Errors
+/// A URI that names no raw artifact, an unclaimed format, or a staging or
+/// read failure.
 pub fn load_raw(
     uri: &str,
     backend: &dyn StagingBackend,
     cfg: &IndexingCentroidingConfig,
 ) -> Result<RawRead, LoadRawError> {
-    let registry = ReaderRegistry::with_builtins();
+    RawInput::from_uri(uri)?.read(backend, cfg)
+}
 
-    if is_remote_uri(uri) {
-        let parsed = uri.parse::<Uri>().map_err(|source| ReadError::UriParse {
+/// A raw artifact: its URI, where its files come from, and the whole-artifact
+/// staging a range read already did, if any.
+#[derive(Debug)]
+pub struct RawInput {
+    uri: String,
+    source: RawSource,
+    /// The reader's full [`Manifest`](timscentroid::reader::Manifest), staged
+    /// by a range read that needed all of it. [`Self::read`] reuses it.
+    artifact: Option<StagedBundle>,
+}
+
+impl RawInput {
+    /// Classify `uri` by shape: a local or remote artifact, or a tar of one.
+    /// A local path is made absolute here, so relative inputs work everywhere.
+    pub(crate) fn from_uri(uri: &str) -> Result<Self, StageError> {
+        let uri = uri.trim_end_matches('/');
+        let shape = parse_uri_shape(uri)?;
+        let source = match (shape.loc, shape.name) {
+            (LocKind::Local, NameKind::Raw) => RawSource::Local {
+                path: absolute(uri)?,
+            },
+            (LocKind::Local, NameKind::Tar) => RawSource::LocalTar {
+                path: absolute(uri)?,
+            },
+            (LocKind::Remote, NameKind::Raw) => RawSource::Remote {
+                uri: uri.to_string(),
+            },
+            (LocKind::Remote, NameKind::Tar) => RawSource::RemoteTar {
+                uri: uri.to_string(),
+            },
+            (LocKind::Local | LocKind::Remote, NameKind::Idx) => {
+                return Err(StageError::ShapeMismatch(format!(
+                    "{uri} is a saved index, not a raw input"
+                )));
+            }
+        };
+        Ok(Self {
             uri: uri.to_string(),
             source,
-        })?;
-        // No reader returns `Maybe` yet, so the magic-byte peek is never needed;
-        // remote byte-sniffing (a range-GET here) is future work.
-        let reader = registry.pick(&parsed, || None)?;
-        let manifest = reader.manifest(&parsed);
-        // `staged` owns the tempdir and must outlive the read below.
-        let staged = stage_manifest(backend, &manifest)?;
+            artifact: None,
+        })
+    }
+
+    /// The URI this input was resolved from.
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// Where this input's files come from.
+    pub fn source(&self) -> &RawSource {
+        &self.source
+    }
+
+    /// The acquisition's fragmented m/z range, staging only what the reader's
+    /// [`RangeInputs`] declares. Whole-artifact staging is kept for
+    /// [`Self::read`]; metadata staging is dropped here.
+    ///
+    /// # Errors
+    /// An unclaimed format, a staging failure, a failed read, or a reader with
+    /// no metadata path ([`ProbeError::Unsupported`]).
+    pub fn fragmented_range(
+        &mut self,
+        backend: &dyn StagingBackend,
+    ) -> Result<TupleRange<f64>, ProbeError> {
+        let (reader, entry) = self.reader()?;
+        let range = match reader.range_inputs(&entry) {
+            RangeInputs::Metadata(manifest) => {
+                let staged = stage(backend, &self.source, &manifest)?;
+                reader.read_fragmented_range(staged.source())?
+                // `staged` drops here, and its tempdir with it.
+            }
+            RangeInputs::Artifact => {
+                if self.artifact.is_none() {
+                    let manifest = reader.manifest(&entry);
+                    self.artifact = Some(stage(backend, &self.source, &manifest)?);
+                }
+                let staged = self.artifact.as_ref().expect("staged just above");
+                reader.read_fragmented_range(staged.source())?
+            }
+        };
+        range
+            .ok_or_else(|| ProbeError::Unsupported(format!("{} input {}", reader.name(), self.uri)))
+    }
+
+    /// Build the index, reusing a whole-artifact staging from
+    /// [`Self::fragmented_range`] when there is one.
+    ///
+    /// # Errors
+    /// An unclaimed format, a staging failure, or a failed read.
+    ///
+    /// # Panics
+    /// If the reused staging holds a different manifest than the reader now
+    /// declares (a programmer error: both come from the same reader and URI).
+    pub fn read(
+        self,
+        backend: &dyn StagingBackend,
+        cfg: &IndexingCentroidingConfig,
+    ) -> Result<RawRead, LoadRawError> {
+        let (reader, entry) = self.reader()?;
+        let Self {
+            uri,
+            source,
+            artifact,
+        } = self;
+        let manifest = reader.manifest(&entry);
+        let staged = match artifact {
+            Some(staged) => {
+                assert_eq!(staged.manifest(), &manifest, "uri={uri}");
+                staged
+            }
+            None => stage(backend, &source, &manifest)?,
+        };
         let index = reader.read(staged.source(), cfg)?;
-        return Ok(RawRead {
+        Ok(RawRead {
             index,
             reader_name: reader.name(),
             caches_to_idx: reader.caches_to_idx(),
-        });
+        })
     }
 
-    // Local: canonicalize first so RELATIVE paths resolve -- `local_uri`
-    // (sniff) and `local_in_place` (read) both require an absolute path. This
-    // is the single place all entry points funnel through, so relative inputs
-    // work uniformly (`read_index`, `load_index_auto`, the pyo3 binding, …).
-    let abs = std::fs::canonicalize(uri)
-        .map_err(|e| ReadError::Build(format!("cannot resolve local raw path {uri:?}: {e}")))?;
-    let parsed = local_uri(&abs)?;
-    let reader = registry.pick(&parsed, || None)?;
-    let src = ResolvedSource::local_in_place(&abs)?;
-    let index = reader.read(&src, cfg)?;
-    Ok(RawRead {
-        index,
-        reader_name: reader.name(),
-        caches_to_idx: reader.caches_to_idx(),
-    })
-}
-
-/// A staged remote bundle: a tempdir holding the materialized manifest.
-#[derive(Debug)]
-pub struct StagedBundle {
-    _tempdir: tempfile::TempDir,
-    src: ResolvedSource,
-}
-
-impl StagedBundle {
-    pub fn source(&self) -> &ResolvedSource {
-        &self.src
+    /// The reader that claims this input, and the entry URI it reads.
+    fn reader(&self) -> Result<(&'static dyn RawReader, Uri), ReadError> {
+        let entry = self.source.entry()?;
+        // No reader returns `Maybe` yet, so the magic-byte peek is never
+        // needed; remote byte-sniffing (a range-GET here) is future work.
+        let reader = READERS.pick(&entry, || None)?;
+        Ok((reader, entry))
     }
 }
 
-/// Fetch a reader's declared manifest into one tempdir, preserving each file's
-/// layout relative to the entry's parent, so the reader opens `entry` and finds
-/// its siblings/children alongside. `required` errors if absent; `optional` is
-/// best-effort.
-pub fn stage_manifest(
-    backend: &dyn StagingBackend,
-    manifest: &Manifest,
-) -> Result<StagedBundle, StageError> {
-    let step = timscentroid::TimedStep::begin("Staging manifest");
+/// The synthetic DIA mzML `timscentroid`'s own mzML tests use.
+#[cfg(test)]
+#[path = "../../timscentroid/tests/support/synthetic_mzml.rs"]
+mod synthetic_mzml;
 
-    // Layout is derived from URI PATHS (transport-agnostic), independent of how
-    // `split_uri` factors local vs remote into (location, key). The entry's
-    // parent is the layout root: a `.d` reconstructs as
-    // `<tempdir>/sample.d/analysis.tdf`, a single file as `<tempdir>/foo.mzML`.
-    let entry_path = manifest.entry.path();
-    let (parent_path, entry_name) = match entry_path.rsplit_once('/') {
-        Some((p, name)) => (p, name),
-        None => ("", entry_path),
-    };
-    if entry_name.is_empty() {
-        return Err(StageError::ShapeMismatch(format!(
-            "manifest entry has no file name: {entry_path:?}"
-        )));
-    }
-
-    let tempdir = backend.new_run_tempdir()?;
-    std::fs::File::create(tempdir.path().join(".lock")).map_err(StageError::Io)?;
-
-    for member in &manifest.required {
-        fetch_member(member, parent_path, tempdir.path(), true)?;
-    }
-    for member in &manifest.optional {
-        fetch_member(member, parent_path, tempdir.path(), false)?;
-    }
-
-    step.finish();
-    let src = ResolvedSource::new(tempdir.path().to_path_buf(), OsString::from(entry_name));
-    Ok(StagedBundle {
-        _tempdir: tempdir,
-        src,
-    })
-}
-
-fn fetch_member(
-    member: &Uri,
-    parent_path: &str,
-    tempdir: &Path,
-    required: bool,
-) -> Result<(), StageError> {
-    // Destination = member path relative to the entry's parent. The member must
-    // live under that parent and must not escape the tempdir (cheap
-    // defense-in-depth; manifests are reader-built/trusted).
-    let rel = member
-        .path()
-        .strip_prefix(parent_path)
-        // Require a component boundary so `/data/run` doesn't match `/data/run123`.
-        .filter(|r| parent_path.is_empty() || r.starts_with('/'))
-        .map(|s| s.trim_start_matches('/'))
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            StageError::ShapeMismatch(format!(
-                "manifest member {:?} is not under the entry parent {parent_path:?}",
-                member.path()
-            ))
-        })?;
-    if rel.split('/').any(|c| c == "..") {
-        return Err(StageError::ShapeMismatch(format!(
-            "unsafe manifest member path: {rel:?}"
-        )));
-    }
-    let dest = tempdir.join(rel);
-
-    // Fetch from the member's own store + key (`split_uri` factors transport).
-    let member_uri = member.to_string();
-    let (loc, key) = split_uri(&member_uri)?;
-    let provider = StorageProvider::open(loc).map_err(transport_err(&member_uri))?;
-
-    if !required && !matches!(provider.exists(&key), Ok(true)) {
-        return Ok(()); // best-effort optional: skip if absent
-    }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(StageError::Io)?;
-    }
-    let bar = make_bar(0, rel);
-    provider
-        .get_to_file(&key, &dest, &bar)
-        .map_err(transport_err(&member_uri))?;
-    bar.finish_and_clear();
-    Ok(())
+fn absolute(path: &str) -> Result<PathBuf, StageError> {
+    std::fs::canonicalize(path)
+        .map_err(|e| StageError::InvalidUri(format!("cannot resolve local path {path:?}: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        synthetic_mzml,
+        *,
+    };
     use crate::backend::{
         PerRunTempdir,
         StagingConfig,
     };
-    use timscentroid::reader::Manifest;
 
-    fn u(p: &std::path::Path) -> Uri {
-        // Raw path URI (tempdir paths are space-free, so no percent-encoding).
-        p.to_str().unwrap().parse::<Uri>().unwrap()
+    fn backend() -> PerRunTempdir {
+        PerRunTempdir::new(StagingConfig {
+            stale_sweep_age_hours: 0,
+            ..Default::default()
+        })
+        .unwrap()
     }
 
-    fn dotd_manifest(dotd: &std::path::Path) -> Manifest {
-        Manifest {
-            entry: u(dotd),
-            required: vec![
-                u(&dotd.join("analysis.tdf")),
-                u(&dotd.join("analysis.tdf_bin")),
-            ],
-            optional: vec![],
+    /// An object-store input, played by a local directory: `Remote` fetches
+    /// each member by URI through the same storage provider either way.
+    fn remote(path: &std::path::Path) -> RawInput {
+        let uri = path.to_str().unwrap().to_string();
+        RawInput {
+            uri: uri.clone(),
+            source: RawSource::Remote { uri },
+            artifact: None,
         }
     }
 
+    /// The probe of a remote `.d` fetches `analysis.tdf` alone. This source has
+    /// no `analysis.tdf_bin`, so fetching it would fail the staging; instead
+    /// the staging succeeds and the tdf (not SQLite) fails the read.
     #[test]
-    fn stage_manifest_materializes_required_by_layout() {
-        let src = tempfile::tempdir().unwrap();
-        let dotd = src.path().join("sample.d");
+    fn a_remote_dotd_probe_fetches_only_analysis_tdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotd = dir.path().join("run.d");
         std::fs::create_dir(&dotd).unwrap();
-        std::fs::write(dotd.join("analysis.tdf"), b"tdf").unwrap();
-        std::fs::write(dotd.join("analysis.tdf_bin"), b"bin").unwrap();
+        std::fs::write(dotd.join("analysis.tdf"), b"not sqlite").unwrap();
 
-        let backend = PerRunTempdir::new(StagingConfig::default()).unwrap();
-        let staged = stage_manifest(&backend, &dotd_manifest(&dotd)).unwrap();
-        let entry = staged.source().entry_path();
+        let mut input = remote(&dotd);
+        let err = input.fragmented_range(&backend()).unwrap_err();
+        assert!(matches!(err, ProbeError::Read(_)), "{err:?}");
+        assert!(input.artifact.is_none());
 
-        // Reconstructed as `<tempdir>/sample.d/{analysis.tdf,analysis.tdf_bin}`.
-        assert_eq!(entry.file_name().unwrap(), "sample.d");
-        assert_eq!(std::fs::read(entry.join("analysis.tdf")).unwrap(), b"tdf");
-        assert_eq!(
-            std::fs::read(entry.join("analysis.tdf_bin")).unwrap(),
-            b"bin"
-        );
+        let err = remote(&dotd)
+            .read(&backend(), &IndexingCentroidingConfig::default())
+            .err()
+            .unwrap();
+        assert!(matches!(err, LoadRawError::Stage(_)), "{err:?}");
+    }
+
+    /// A remote mzML is staged once: the probe stages the whole file and the
+    /// index load reads that copy. The source is deleted between the two, so
+    /// a second fetch would fail.
+    #[test]
+    fn a_remote_mzml_is_staged_once_for_the_probe_and_the_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mzml = dir.path().join("run.mzML");
+        std::fs::write(&mzml, synthetic_mzml::synthetic_dia_mzml()).unwrap();
+
+        let mut input = remote(&mzml);
+        let range = input.fragmented_range(&backend()).unwrap();
+        assert_eq!(range.as_tuple(), (400.0, 404.0));
+        assert!(input.artifact.is_some());
+        std::fs::remove_file(&mzml).unwrap();
+
+        // The range read again reuses the staging too.
+        assert_eq!(input.fragmented_range(&backend()).unwrap(), range);
+        let read = input
+            .read(&backend(), &IndexingCentroidingConfig::default())
+            .unwrap();
+        assert_eq!(read.reader_name, "mzdata");
+        assert_eq!(read.index.fragmented_range(), range);
     }
 
     #[test]
-    fn stage_manifest_errors_on_missing_required() {
-        let src = tempfile::tempdir().unwrap();
-        let dotd = src.path().join("sample.d");
-        std::fs::create_dir(&dotd).unwrap();
-        std::fs::write(dotd.join("analysis.tdf"), b"tdf").unwrap();
-        // analysis.tdf_bin intentionally absent -- must error, not silently skip.
+    fn a_saved_index_is_not_a_raw_input() {
+        let err = RawInput::from_uri("s3://bkt/run.d.idx").unwrap_err();
+        assert!(matches!(err, StageError::ShapeMismatch(_)), "{err:?}");
+    }
 
-        let backend = PerRunTempdir::new(StagingConfig::default()).unwrap();
-        let err = stage_manifest(&backend, &dotd_manifest(&dotd)).unwrap_err();
-        assert!(
-            matches!(err, StageError::Transport { .. } | StageError::Io(_)),
-            "expected a fetch error for the missing required member, got {err:?}"
-        );
+    #[test]
+    fn a_missing_local_path_does_not_resolve() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.mzML");
+        let err = RawInput::from_uri(missing.to_str().unwrap()).unwrap_err();
+        assert!(matches!(err, StageError::InvalidUri(_)), "{err:?}");
     }
 }

@@ -2,9 +2,13 @@ use std::io::Write;
 use tempfile::TempDir;
 use tims_stage::{
     PerRunTempdir,
-    SourceSpec,
-    StagingBackend,
+    RawSource,
     StagingConfig,
+    stage,
+};
+use timscentroid::reader::{
+    BrukerTdfReader,
+    RawReader,
 };
 
 fn write_ustar_header(buf: &mut Vec<u8>, name: &str, size: u64, typeflag: u8) {
@@ -24,6 +28,13 @@ fn write_ustar_header(buf: &mut Vec<u8>, name: &str, size: u64, typeflag: u8) {
 fn pad(buf: &mut Vec<u8>) {
     let p = (512 - buf.len() % 512) % 512;
     buf.extend(std::iter::repeat_n(0u8, p));
+}
+
+/// Stage everything the Bruker reader reads out of a local tar.
+fn stage_whole_tar(backend: &PerRunTempdir, tar: std::path::PathBuf) -> tims_stage::StagedBundle {
+    let source = RawSource::LocalTar { path: tar };
+    let manifest = BrukerTdfReader.manifest(&source.entry().unwrap());
+    stage(backend, &source, &manifest).unwrap()
 }
 
 #[test]
@@ -51,17 +62,14 @@ fn stage_local_tar_materializes_sample_d_wrapper() {
         .unwrap();
 
     let backend = PerRunTempdir::new(StagingConfig::default()).unwrap();
-    let spec = SourceSpec::LocalTar { path: tar_path };
-    let staged = backend.stage(&spec).unwrap();
+    let staged = stage_whole_tar(&backend, tar_path);
+    let dotd = staged.source().entry_path();
 
-    assert!(staged.as_ref().join("analysis.tdf").is_file());
-    assert!(staged.as_ref().join("analysis.tdf_bin").is_file());
+    assert!(dotd.join("analysis.tdf").is_file());
+    assert!(dotd.join("analysis.tdf_bin").is_file());
+    assert_eq!(std::fs::read(dotd.join("analysis.tdf")).unwrap(), tdf_body);
     assert_eq!(
-        std::fs::read(staged.as_ref().join("analysis.tdf")).unwrap(),
-        tdf_body
-    );
-    assert_eq!(
-        std::fs::read(staged.as_ref().join("analysis.tdf_bin")).unwrap(),
+        std::fs::read(dotd.join("analysis.tdf_bin")).unwrap(),
         tdf_bin_body
     );
 }
@@ -84,11 +92,10 @@ fn stage_local_tar_tempdir_vanishes_on_drop() {
         .unwrap();
 
     let backend = PerRunTempdir::new(StagingConfig::default()).unwrap();
-    let spec = SourceSpec::LocalTar { path: tar_path };
     let tempdir_path_copy;
     {
-        let staged = backend.stage(&spec).unwrap();
-        tempdir_path_copy = staged.as_ref().parent().unwrap().to_path_buf();
+        let staged = stage_whole_tar(&backend, tar_path);
+        tempdir_path_copy = staged.source().entry_path().parent().unwrap().to_path_buf();
         assert!(tempdir_path_copy.is_dir());
     }
     assert!(
