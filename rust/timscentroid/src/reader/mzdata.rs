@@ -167,7 +167,7 @@ struct MzmlLayout {
 /// `IndexedTimstofPeaks::from_timstof_file`.
 ///
 /// Two passes, so that only one peak group is ever held in build form:
-/// 1. [`scan_layout`] reads spectrum metadata only (no binary arrays decoded)
+/// 1. `scan_layout` reads spectrum metadata only (no binary arrays decoded)
 ///    and assigns every spectrum to MS1 or an isolation window, with its cycle.
 /// 2. Each group's spectra are then re-read through the file's spectrum index,
 ///    decoded into a scratch buffer reused across groups, and sorted into an
