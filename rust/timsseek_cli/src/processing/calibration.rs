@@ -1,5 +1,9 @@
 use indicatif::ProgressIterator;
-use timscentroid::rt_mapping::RTIndex;
+use timscentroid::rt_mapping::{
+    CycleToRTMapping,
+    MS1CycleIndex,
+    RTIndex,
+};
 use timsquery::models::FlatIdx;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
 use timsquery::models::tolerance::RtTolerance;
@@ -32,7 +36,10 @@ use timsseek::rt_calibration::{
     RidgeSummary,
     ridge_half_width_interp,
 };
-use timsseek::scoring::blocks::poisson::CalibrantGainScratch;
+use timsseek::scoring::blocks::poisson::{
+    CalibrantGainScratch,
+    GAIN_STENCIL_HALF_CYCLES,
+};
 use timsseek::scoring::offsets::MzMobilityOffsets;
 use timsseek::scoring::pipeline::Scorer;
 use timsseek::scoring::timings::{
@@ -904,20 +911,22 @@ fn measure_poisson_gain<I: ScorerQueriable>(
     accepted: &[(FlatIdx, ResolvedRt)],
     tolerance: &PeakTolerance,
 ) -> Option<f64> {
-    let &(first_row, first_rt) = accepted.first()?;
+    let &(first_row, _) = accepted.first()?;
     let step = TimedStep::begin_deferred("  Poisson gain");
     let mapping = index.ms1_cycle_mapping();
     assert!(u32::try_from(mapping.len()).is_ok());
-    let max_cycles = accepted
+    let mut windows: Vec<(ResolvedRt, usize)> = Vec::with_capacity(accepted.len());
+    windows.extend(accepted.iter().map(|&(_, rt)| gain_window(mapping, rt)));
+    let max_cycles = windows
         .iter()
-        .map(|&(_, rt)| ChromatogramCollector::<IonAnnot, f32>::query_cycles(rt, mapping).1)
+        .map(|&(rt, _)| ChromatogramCollector::<IonAnnot, f32>::query_cycles(rt, mapping).1)
         .max()
         .expect("accepted calibrants are nonempty");
     assert!((1..=mapping.len()).contains(&max_cycles));
 
     let first_item = library.item_at(first_row);
     let mut chromatograms = ChromatogramCollector::<IonAnnot, f32>::new_with_capacity(
-        &ExtractionQuery::new(&first_item, first_rt),
+        &ExtractionQuery::new(&first_item, windows[0].0),
         mapping,
         MAX_PRECURSORS,
         MAX_FRAGMENTS,
@@ -926,30 +935,77 @@ fn measure_poisson_gain<I: ScorerQueriable>(
     .expect("validated calibrant geometry");
     let mut scratch = CalibrantGainScratch::new();
     let mut samples = Vec::with_capacity(accepted.len());
-    for &(row, rt) in accepted {
+    for (&(row, _), &(rt, apex)) in accepted.iter().zip(&windows) {
         let item = library.item_at(row);
         let query = ExtractionQuery::new(&item, rt);
         chromatograms
             .try_reset_with(&query, mapping)
             .expect("validated calibrant geometry");
-        debug_assert!(chromatograms.num_cycles() <= max_cycles);
+        assert!(chromatograms.num_cycles() <= max_cycles);
         index.add_query(&mut chromatograms, tolerance);
-        let apex_rt = rt.center().expect("calibrant query has an observed center");
-        let apex = mapping
-            .ms_to_closest_index((apex_rt.0 * 1000.0).round() as u32)
-            .index();
-        if let Some(gain) = apex
+        let apex_local = apex
             .checked_sub(chromatograms.cycle_offset())
-            .and_then(|apex| scratch.measure(&chromatograms.fragments, apex))
-        {
+            .expect("gain window starts at or before the apex");
+        if let Some(gain) = scratch.measure(&chromatograms.fragments, apex_local) {
             samples.push(gain);
         }
     }
     assert!(samples.len() <= accepted.len());
+    let n_samples = samples.len();
     let gain = median_poisson_gain(&mut samples);
-    step.finish_with(format_args!("{} gain samples", samples.len()));
-    info!(?gain, n = samples.len(), "Poisson intensity gain");
+    step.finish_with(format_args!("{n_samples} gain samples"));
+    match gain {
+        Some(gain) => info!(gain, n = n_samples, "Poisson intensity gain"),
+        None => warn!(
+            n = n_samples,
+            calibrants = accepted.len(),
+            "Poisson intensity gain unmeasured; ms2_poisson_* features will be NaN"
+        ),
+    }
     gain
+}
+
+/// The calibrant RT window for the gain, and the apex cycle. A window in
+/// seconds can hold fewer cycles than the gain stencil reads (+-5 s is three
+/// 3.64 s cycles), which leaves every calibrant without a sample. Widen it to
+/// `apex +- GAIN_STENCIL_HALF_CYCLES` cycles, clipped to the acquisition, when
+/// it falls short; a window that already holds the stencil is kept as is.
+fn gain_window(mapping: &CycleToRTMapping<MS1CycleIndex>, rt: ResolvedRt) -> (ResolvedRt, usize) {
+    assert!(mapping.len() > 0);
+    let apex_rt = rt.center().expect("calibrant query has an observed center");
+    let apex = mapping
+        .ms_to_closest_index((apex_rt.0 * 1000.0).round() as u32)
+        .index();
+    let first = apex.saturating_sub(GAIN_STENCIL_HALF_CYCLES);
+    let last = (apex + GAIN_STENCIL_HALF_CYCLES).min(mapping.len() - 1);
+    let holds_stencil = |window: ResolvedRt| {
+        let (start, cycles) = ChromatogramCollector::<IonAnnot, f32>::query_cycles(window, mapping);
+        start <= first && last < start + cycles
+    };
+    if holds_stencil(rt) {
+        return (rt, apex);
+    }
+    let seconds = |cycle: usize| {
+        let cycle = u32::try_from(cycle).expect("cycle index fits u32");
+        let millis = mapping
+            .rt_milis_for_index(&MS1CycleIndex::new(cycle))
+            .expect("cycle inside the mapping");
+        millis as f32 / 1000.0
+    };
+    let bounds = rt.bounds();
+    let left_seconds = (apex_rt.0 - bounds.start().0).max(apex_rt.0 - seconds(first));
+    let right_seconds = (bounds.end().0 - apex_rt.0).max(seconds(last) - apex_rt.0);
+    let widened = ResolvedRt::from_mapping(
+        RtSelection::Centered(apex_rt),
+        &RtTolerance::Minutes((left_seconds.max(0.0) / 60.0, right_seconds.max(0.0) / 60.0)),
+        mapping,
+    )
+    .expect("calibrant apex inside acquisition");
+    assert!(
+        holds_stencil(widened),
+        "apex={apex} first={first} last={last}"
+    );
+    (widened, apex)
 }
 
 fn median_poisson_gain(samples: &mut [f64]) -> Option<f64> {
@@ -1263,26 +1319,105 @@ mod tests {
         }
     }
 
+    /// A spike at cycle 10 on a flat background. The 5-cycle stencil centred
+    /// on it reads [100, 100, 200, 100, 100]: fourth difference 600, weight
+    /// 10600. A window off by one cycle gives 160000 / 8600 instead.
+    const SPIKE_CYCLE: usize = 10;
+    const SPIKE_GAIN: f64 = 600.0 * 600.0 / 10600.0;
+
+    fn spike_index(cycle_ms: u32) -> TestIndex {
+        TestIndex {
+            rt: timscentroid::rt_mapping::CycleToRTMapping::new(
+                (0..20).map(|cycle| cycle * cycle_ms).collect(),
+            ),
+            queries: Default::default(),
+            mobility_kind: timscentroid::MobilityKind::Ook0,
+            fragment_trace: Some(|_, cycle| if cycle == SPIKE_CYCLE { 200.0 } else { 100.0 }),
+        }
+    }
+
+    /// The calibration query window: +-5 s around `apex_seconds`.
+    fn five_second_window(index: &TestIndex, apex_seconds: f32) -> ResolvedRt {
+        ResolvedRt::from_mapping(
+            RtSelection::Centered(timsseek::rt_calibration::ObservedRTSeconds(apex_seconds)),
+            &RtTolerance::Minutes((5.0 / 60.0, 5.0 / 60.0)),
+            &index.rt,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn poisson_gain_reads_the_window_centred_on_the_calibrant_apex() {
+        let index = spike_index(1000);
+        let lib = single_fragment_library();
+        let row = lib.geometry().flats().next().unwrap();
+        // +-5 s around the apex: the extraction starts at cycle 5, so the
+        // apex must be shifted into collector-local coordinates.
+        let rt = five_second_window(&index, 10.0);
+        let tolerance = PeakTolerance::default();
+
+        let accepted = vec![(row, rt); 16];
+        let gain = measure_poisson_gain(&index, &lib, &accepted, &tolerance).unwrap();
+        assert!((gain - SPIKE_GAIN).abs() < 1e-9, "{gain}");
+        // One calibrant short of the minimum: no gain.
+        assert_eq!(
+            measure_poisson_gain(&index, &lib, &accepted[..15], &tolerance),
+            None
+        );
+    }
+
+    #[test]
+    fn poisson_gain_survives_a_slow_cycle() {
+        // 3.64 s cycles, as on an Orbitrap DIA method. The +-5 s calibration
+        // window holds three cycles, short of the five-cycle stencil.
+        const CYCLE_MS: u32 = 3640;
+        let index = spike_index(CYCLE_MS);
+        let apex_seconds = 10.0 * CYCLE_MS as f32 / 1000.0;
+        let rt = five_second_window(&index, apex_seconds);
+        assert_eq!(
+            ChromatogramCollector::<IonAnnot, f32>::query_cycles(rt, &index.rt),
+            (9, 3)
+        );
+        let lib = single_fragment_library();
+        let row = lib.geometry().flats().next().unwrap();
+        let tolerance = PeakTolerance::default();
+
+        let accepted = vec![(row, rt); 16];
+        let gain = measure_poisson_gain(&index, &lib, &accepted, &tolerance).unwrap();
+        assert!((gain - SPIKE_GAIN).abs() < 1e-9, "{gain}");
+    }
+
+    #[test]
+    fn gain_window_is_floored_at_the_stencil() {
+        let cycles = |index: &TestIndex, window: ResolvedRt| {
+            ChromatogramCollector::<IonAnnot, f32>::query_cycles(window, &index.rt)
+        };
+        // Slow cycle: widened to exactly apex +- 2 cycles.
+        let slow = spike_index(3640);
+        let (window, apex) = gain_window(&slow.rt, five_second_window(&slow, 36.4));
+        assert_eq!(apex, SPIKE_CYCLE);
+        assert_eq!(cycles(&slow, window), (8, 5));
+
+        // Fast cycle: +-5 s already holds the stencil and is kept unchanged.
+        let fast = spike_index(1000);
+        let rt = five_second_window(&fast, 10.0);
+        let (window, apex) = gain_window(&fast.rt, rt);
+        assert_eq!(apex, SPIKE_CYCLE);
+        assert_eq!(window.bounds(), rt.bounds());
+        assert_eq!(cycles(&fast, window), (5, 11));
+
+        // Near the acquisition start the window is clipped, never shifted, so
+        // the apex keeps its own cycle and the stencil reports no sample.
+        let (window, apex) = gain_window(&slow.rt, five_second_window(&slow, 3.64));
+        assert_eq!(apex, 1);
+        assert_eq!(cycles(&slow, window), (0, 4));
+    }
+
+    fn single_fragment_library() -> ReferenceLibrary {
         use timsquery::models::{
             Row,
             TargetCapabilities,
             TargetColumnsBuilder,
-        };
-        use timsseek::rt_calibration::ObservedRTSeconds;
-
-        // A spike at cycle 10 (10 s). The 5-cycle window centred on it is
-        // [100, 100, 200, 100, 100]: fourth difference 600, weight 10600.
-        // A window off by one cycle gives 160000 / 8600 instead.
-        const APEX: usize = 10;
-        let index = TestIndex {
-            rt: timscentroid::rt_mapping::CycleToRTMapping::new(
-                (0..20).map(|cycle| cycle * 1000).collect(),
-            ),
-            queries: Default::default(),
-            mobility_kind: timscentroid::MobilityKind::Ook0,
-            fragment_trace: Some(|_, cycle| if cycle == APEX { 200.0 } else { 100.0 }),
         };
         let mut builder =
             TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
@@ -1294,33 +1429,13 @@ mod tests {
             frags: &fragments,
             ..Default::default()
         });
-        let lib = ReferenceLibrary::try_from(timsquery::serde::TargetTable::Mzpaf {
+        ReferenceLibrary::try_from(timsquery::serde::TargetTable::Mzpaf {
             geom: builder
                 .seal(timsquery::models::capabilities::DecoyPolicy::Never)
                 .unwrap(),
             frag_intens: Some(vec![1.0]),
         })
-        .unwrap();
-        let row = lib.geometry().flats().next().unwrap();
-        // +-5 s around the apex: the extraction starts at cycle 5, so the
-        // apex must be shifted into collector-local coordinates.
-        let rt = ResolvedRt::resolve(
-            RtSelection::Centered(ObservedRTSeconds(10.0)),
-            &RtTolerance::Minutes((5.0 / 60.0, 5.0 / 60.0)),
-            timsquery::utils::TupleRange::try_new(ObservedRTSeconds(0.0), ObservedRTSeconds(19.0))
-                .unwrap(),
-        )
-        .unwrap();
-        let tolerance = PeakTolerance::default();
-
-        let accepted = vec![(row, rt); 16];
-        let gain = measure_poisson_gain(&index, &lib, &accepted, &tolerance).unwrap();
-        assert!((gain - 600.0 * 600.0 / 10600.0).abs() < 1e-9, "{gain}");
-        // One calibrant short of the minimum: no gain.
-        assert_eq!(
-            measure_poisson_gain(&index, &lib, &accepted[..15], &tolerance),
-            None
-        );
+        .unwrap()
     }
 
     #[test]
