@@ -38,14 +38,12 @@ serde_json = { workspace = true }
 toml = "0.8"
 rayon = { workspace = true }
 indicatif = { workspace = true }
+mimalloc = { workspace = true }
 timsrust = { workspace = true }
 
 [[bin]]
 name = "timsseek"
 path = "src/main.rs"
-
-[target.'cfg(any(target_os = "windows", target_env = "musl"))'.dependencies]
-mimalloc = { workspace = true }
 
 [features]
 default = ["parallel", "aws", "mzdata"]

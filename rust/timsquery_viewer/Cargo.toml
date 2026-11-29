@@ -10,6 +10,7 @@ name = "timsquery_viewer"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc = { workspace = true }
 timsquery = { path = "../timsquery" }
 timscentroid = { path = "../timscentroid" }
 timsseek = { path = "../timsseek" }
@@ -42,5 +43,3 @@ default = ["mzdata"]
 mzdata = ["timsquery/mzdata"]
 instrumentation = ["timsseek/instrumentation"]
 
-[target.'cfg(any(target_os = "windows", target_env = "musl"))'.dependencies]
-mimalloc = { workspace = true }
