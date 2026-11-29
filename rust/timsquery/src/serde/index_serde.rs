@@ -866,22 +866,35 @@ pub fn load_index(
     save_sidecar: bool,
     centroid_cfg: IndexingCentroidingConfig,
 ) -> Result<(IndexedTimstofPeaks, IndexSource), LoadIndexError> {
-    let canon = canonical_uri(uri);
-    match resolve(&canon)? {
+    let resolved = resolve(&canonical_uri(uri))?;
+    load_resolved(resolved, backend, save_sidecar, centroid_cfg)
+}
+
+/// [`load_index`] for an input already resolved, e.g. one probed for its
+/// fragmented range first ([`Resolved::fragmented_range`]): whatever that
+/// probe staged is read, not fetched again.
+pub fn load_resolved(
+    resolved: Resolved,
+    backend: &dyn StagingBackend,
+    save_sidecar: bool,
+    centroid_cfg: IndexingCentroidingConfig,
+) -> Result<(IndexedTimstofPeaks, IndexSource), LoadIndexError> {
+    match resolved {
         Resolved::Idx { loc } => {
             let idx = IndexedTimstofPeaks::load_from_storage(loc).map_err(LoadIndexError::Load)?;
             Ok((idx, IndexSource::CachedIdx))
         }
-        Resolved::Raw { uri } => {
-            // The one raw path: sniff → manifest → (remote: stage declared
-            // files | local: in place) → read.
+        Resolved::Raw(input) => {
+            // The one raw path: sniff → manifest → stage the declared files
+            // (in place, object store or tar) → read.
+            let uri = input.uri().to_string();
             let RawRead {
                 index,
                 reader_name,
                 caches_to_idx,
-            } = load_raw(&uri, backend, &centroid_cfg)?;
+            } = input.read(backend, &centroid_cfg)?;
             if save_sidecar && caches_to_idx {
-                write_sidecar(&canon, &index)?;
+                write_sidecar(&uri, &index)?;
             }
             Ok((
                 index,
@@ -889,29 +902,6 @@ pub fn load_index(
                     reader: reader_name,
                 },
             ))
-        }
-        Resolved::Tar { spec } => {
-            // Extract the tar container to a local `.d`, then read it via the
-            // same raw core.
-            let staged = backend.stage(&spec).map_err(LoadIndexError::Stage)?;
-            let staged_path = staged.as_ref().to_str().ok_or_else(|| {
-                LoadIndexError::Build(format!("non-UTF-8 staged path: {:?}", staged.as_ref()))
-            })?;
-            let RawRead {
-                index,
-                reader_name,
-                caches_to_idx,
-            } = load_raw(staged_path, backend, &centroid_cfg)?;
-            if save_sidecar && caches_to_idx {
-                write_sidecar(&canon, &index)?;
-            }
-            Ok((
-                index,
-                IndexSource::BuiltFromRaw {
-                    reader: reader_name,
-                },
-            ))
-            // staged drops here (RAII) -- tempdir removed.
         }
     }
 }
@@ -920,8 +910,6 @@ pub fn load_index(
 pub enum LoadIndexError {
     #[error(transparent)]
     Stage(#[from] StageError),
-    #[error("index build from local .d failed: {0}")]
-    Build(String),
     #[error("index load from storage failed: {0:?}")]
     Load(SerializationError),
     #[error("sidecar save failed: {0:?}")]

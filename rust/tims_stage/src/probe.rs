@@ -1,39 +1,25 @@
 //! The acquisition's fragmented m/z range, read before its index is loaded.
 //!
-//! Resolves a URI the way [`crate::load_raw`] and `timsquery::load_index` do,
-//! then reads only metadata: `metadata.json` of a saved `.idx`, the DIA window
-//! table in `analysis.tdf` (in place, or the one file pulled out of a `.d.tar`),
-//! or the spectrum headers of an mzML. A caller uses it to trim a library
-//! before either the library or the index is in memory.
+//! A [`Resolved`] input answers it from what is cheapest to reach:
+//! `metadata.json` of a saved `.idx`, or the files the raw reader declares in
+//! its [`RangeInputs`](timscentroid::reader::RangeInputs), staged out of
+//! wherever the artifact lives. A caller uses it to trim a library before
+//! either the library or the index is in memory, then loads the same
+//! `Resolved` input, which reuses any whole-artifact staging the probe did.
 
 use timscentroid::IndexedTimstofPeaks;
-use timscentroid::reader::{
-    BrukerTdfReader,
-    RawReader,
-    ReadError,
-    ReaderRegistry,
-    ResolvedSource,
-    local_uri,
-};
+use timscentroid::reader::ReadError;
 use timscentroid::serialization::SerializationError;
 use timscentroid::utils::TupleRange;
 
 use crate::backend::StagingBackend;
 use crate::error::StageError;
-use crate::resolve::{
-    Resolved,
-    resolve,
-};
-use crate::uri::{
-    canonical_uri,
-    is_remote_uri,
-};
+use crate::resolve::Resolved;
 
 /// Why no range could be read without loading the index.
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
-    /// The input has no metadata a probe can reach without fetching all of it,
-    /// or its reader does not offer the capability.
+    /// The input's reader does not offer a metadata-only read.
     #[error("no metadata-only read for {0}")]
     Unsupported(String),
     #[error(transparent)]
@@ -42,69 +28,51 @@ pub enum ProbeError {
     Read(#[from] ReadError),
     #[error("index metadata: {0}")]
     Index(SerializationError),
-    #[error("saved index {0} has no MS2 window group")]
-    NoWindows(String),
+    #[error("saved index has no MS2 window group")]
+    NoWindows,
 }
 
-/// The fragmented m/z range of the acquisition at `uri`: the hull
-/// [`IndexedTimstofPeaks::fragmented_range`] reports once the index is loaded,
-/// or a superset of it.
-///
-/// # Errors
-/// [`ProbeError::Unsupported`] for a remote raw file (staging it would fetch
-/// the whole acquisition); otherwise whatever resolving, staging or reading the
-/// metadata failed with.
-pub fn probe_fragmented_range(
-    uri: &str,
-    backend: &dyn StagingBackend,
-) -> Result<TupleRange<f64>, ProbeError> {
-    let canon = canonical_uri(uri);
-    let range = match resolve(&canon)? {
-        Resolved::Idx { loc } => IndexedTimstofPeaks::read_fragmented_range(loc)
-            .map_err(ProbeError::Index)?
-            .ok_or_else(|| ProbeError::NoWindows(canon.clone()))?,
-        Resolved::Raw { uri } => {
-            if is_remote_uri(&uri) {
-                return Err(ProbeError::Unsupported(format!("remote raw input {uri}")));
-            }
-            probe_local_raw(&uri)?
-        }
-        Resolved::Tar { spec } => {
-            let staged = crate::tar::stage_tar_metadata(backend.new_run_tempdir()?, &spec)?;
-            let src = ResolvedSource::local_in_place(staged.as_ref())?;
-            BrukerTdfReader
-                .read_fragmented_range(&src)?
-                .ok_or_else(|| ProbeError::Unsupported(format!("tarred .d {canon}")))?
-            // `staged` drops here: the tempdir holding analysis.tdf goes with it.
-        }
-    };
-    assert!(
-        range.start() <= range.end(),
-        "start={} end={}",
-        range.start(),
-        range.end()
-    );
-    Ok(range)
-}
-
-/// A local raw artifact, dispatched through the reader registry exactly as
-/// [`crate::load_raw`] dispatches it.
-fn probe_local_raw(uri: &str) -> Result<TupleRange<f64>, ProbeError> {
-    assert!(!is_remote_uri(uri), "uri={uri}");
-    let abs = std::fs::canonicalize(uri)
-        .map_err(|e| ReadError::Build(format!("cannot resolve local raw path {uri:?}: {e}")))?;
-    let parsed = local_uri(&abs)?;
-    let registry = ReaderRegistry::with_builtins();
-    let reader = registry.pick(&parsed, || None)?;
-    let src = ResolvedSource::local_in_place(&abs)?;
-    reader
-        .read_fragmented_range(&src)?
-        .ok_or_else(|| ProbeError::Unsupported(format!("{} input {uri}", reader.name())))
+impl Resolved {
+    /// The fragmented m/z range of the acquisition: the hull
+    /// [`IndexedTimstofPeaks::fragmented_range`] reports once the index is
+    /// loaded, or a superset of it.
+    ///
+    /// # Errors
+    /// Whatever staging or reading the metadata failed with.
+    pub fn fragmented_range(
+        &mut self,
+        backend: &dyn StagingBackend,
+    ) -> Result<TupleRange<f64>, ProbeError> {
+        let range = match self {
+            Resolved::Idx { loc } => IndexedTimstofPeaks::read_fragmented_range(loc.clone())
+                .map_err(ProbeError::Index)?
+                .ok_or(ProbeError::NoWindows)?,
+            Resolved::Raw(input) => input.fragmented_range(backend)?,
+        };
+        assert!(
+            range.start() <= range.end(),
+            "start={} end={}",
+            range.start(),
+            range.end()
+        );
+        Ok(range)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use timscentroid::reader::{
+        BrukerTdfReader,
+        RangeInputs,
+        RawReader,
+    };
+
     use super::*;
+    use crate::resolve::resolve;
+    use crate::source::{
+        RawSource,
+        stage,
+    };
     use crate::{
         PerRunTempdir,
         StagingConfig,
@@ -138,14 +106,16 @@ mod tests {
         )
         .unwrap();
 
-        let range = probe_fragmented_range(idx.to_str().unwrap(), &backend()).unwrap();
+        let mut resolved = resolve(idx.to_str().unwrap()).unwrap();
+        let range = resolved.fragmented_range(&backend()).unwrap();
         assert_eq!(range, expected);
         assert!(range.start() < range.end());
     }
 
-    /// A `.d` inside a tar is probed from `analysis.tdf` alone; the tar's
-    /// `analysis.tdf_bin` is never copied out. A tdf that is not SQLite fails the
-    /// read, which is the caller's cue to load unfiltered.
+    /// A `.d` inside a tar is probed from `analysis.tdf` alone: the range
+    /// manifest copies the tdf out and leaves an empty stand-in for the tar's
+    /// `analysis.tdf_bin`. A tdf that is not SQLite fails the read, which is
+    /// the caller's cue to load unfiltered.
     #[test]
     fn a_tarred_dotd_stages_only_its_metadata() {
         let dir = tempfile::tempdir().unwrap();
@@ -158,9 +128,15 @@ mod tests {
             ]),
         )
         .unwrap();
-        let spec = crate::resolve::SourceSpec::LocalTar { path: tar.clone() };
-        let staged = crate::tar::stage_tar_metadata(tempfile::tempdir().unwrap(), &spec).unwrap();
-        let dotd: &std::path::Path = staged.as_ref();
+
+        let source = RawSource::LocalTar { path: tar.clone() };
+        let entry = source.entry().unwrap();
+        let RangeInputs::Metadata(manifest) = BrukerTdfReader.range_inputs(&entry) else {
+            panic!("bruker reads its range from metadata");
+        };
+        let staged = stage(&backend(), &source, &manifest).unwrap();
+        let dotd = staged.source().entry_path();
+        assert_eq!(dotd.file_name().unwrap(), "run.d");
         assert_eq!(
             std::fs::read(dotd.join("analysis.tdf")).unwrap(),
             b"not sqlite"
@@ -172,20 +148,8 @@ mod tests {
             0
         );
 
-        let err = probe_fragmented_range(tar.to_str().unwrap(), &backend()).unwrap_err();
+        let mut resolved = resolve(tar.to_str().unwrap()).unwrap();
+        let err = resolved.fragmented_range(&backend()).unwrap_err();
         assert!(matches!(err, ProbeError::Read(_)), "{err:?}");
-    }
-
-    #[test]
-    fn a_remote_raw_file_is_not_fetched_to_probe_it() {
-        let err = probe_fragmented_range("s3://bucket/run.mzML", &backend()).unwrap_err();
-        assert!(matches!(err, ProbeError::Unsupported(_)), "{err:?}");
-    }
-
-    #[test]
-    fn a_missing_local_file_is_an_error_not_a_range() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("absent.mzML");
-        assert!(probe_fragmented_range(missing.to_str().unwrap(), &backend()).is_err());
     }
 }

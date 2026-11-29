@@ -70,6 +70,7 @@ pub use ion::IonAnnot;
 pub use crate::serde::index_serde::{
     LoadIndexError,
     load_index,
+    load_resolved,
 };
 
 pub use crate::models::retention_time::{

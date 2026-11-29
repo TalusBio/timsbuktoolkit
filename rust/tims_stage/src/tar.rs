@@ -1,14 +1,15 @@
-use crate::backend::{
-    PerRunTempdir,
-    StagedDotD,
-};
+//! Tarred `.d` transport: walk a ustar archive by header and copy named
+//! members out, from a local file or by range reads from an object store.
+
 use crate::common::{
-    REQUIRED_DOTD_FILES as REQUIRED,
     make_bar,
     transport_err,
 };
 use crate::error::StageError;
-use crate::resolve::SourceSpec;
+use crate::source::{
+    Member,
+    MemberKind,
+};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::io::{
@@ -230,18 +231,22 @@ fn basename_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Walk headers until all required basenames are located, or EOA is reached.
-/// Returns a map `basename -> (payload_offset, payload_size)`.
+/// Walk headers until every `wanted` basename is located, or EOA is reached.
+/// Returns a map `basename -> (payload_offset, payload_size)` of the ones
+/// found; the caller decides which absences are errors.
 ///
 /// Typeflag handling:
-///   - `'0'` / `0`  : regular file -- record if basename is required.
+///   - `'0'` / `0`  : regular file -- record if its basename is wanted.
 ///   - `'x'` / `'g'`: pax extended header -- skip payload.
 ///   - `'L'` / `'K'`: GNU long-name record -- hard error.
 ///   - anything else: unknown -- skip payload, don't record.
 ///
 /// Permissive-by-default; the corpus-inventory step will tell us which
 /// branches can be pruned later.
-fn walk_tar_index(reader: &mut dyn TarReader) -> Result<BTreeMap<String, (u64, u64)>, StageError> {
+fn walk_tar_index(
+    reader: &mut dyn TarReader,
+    wanted: &[&str],
+) -> Result<BTreeMap<String, (u64, u64)>, StageError> {
     let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let total = reader.total_len();
     let mut offset: u64 = 0;
@@ -262,9 +267,9 @@ fn walk_tar_index(reader: &mut dyn TarReader) -> Result<BTreeMap<String, (u64, u
         let padded = h.size.div_ceil(BLOCK as u64) * BLOCK as u64;
         match h.typeflag {
             b'0' | 0 => {
-                let bn = basename_of(&h.name).to_string();
-                if REQUIRED.contains(&bn.as_str()) {
-                    out.insert(bn, (payload_offset, h.size));
+                let bn = basename_of(&h.name);
+                if wanted.contains(&bn) {
+                    out.insert(bn.to_string(), (payload_offset, h.size));
                 }
             }
             b'x' | b'g' => { /* pax extended header -- skip payload */ }
@@ -272,105 +277,61 @@ fn walk_tar_index(reader: &mut dyn TarReader) -> Result<BTreeMap<String, (u64, u
             _ => { /* unknown typeflag -- skip payload */ }
         }
         offset = payload_offset + padded;
-        if REQUIRED.iter().all(|r| out.contains_key(*r)) {
+        if wanted.iter().all(|name| out.contains_key(*name)) {
             break;
         }
     }
-    let missing: Vec<String> = REQUIRED
-        .iter()
-        .filter(|r| !out.contains_key(**r))
-        .map(|s| s.to_string())
+    assert!(out.len() <= wanted.len());
+    Ok(out)
+}
+
+// -------- staging --------
+
+/// Copy `members` out of a tarred `.d` into `dir`, each to its layout path.
+///
+/// Members are matched to tar entries by basename, so a flat tar, a
+/// `sample.d/` wrapper and a `run.d/` wrapper all work. The tar is walked by
+/// header (range reads on S3), so a member left out of `members` -- the
+/// multi-GB `analysis.tdf_bin` when only metadata is wanted -- is never read.
+pub(crate) fn copy_members<'m>(
+    reader: &mut dyn TarReader,
+    members: impl Iterator<Item = &'m Member<'m>> + Clone,
+    dir: &Path,
+) -> Result<(), StageError> {
+    let wanted: Vec<&str> = members
+        .clone()
+        .map(|member| basename_of(&member.relative))
+        .collect();
+    let index = walk_tar_index(reader, &wanted)?;
+    let missing: Vec<String> = members
+        .clone()
+        .filter(|member| match member.kind {
+            MemberKind::Required => !index.contains_key(basename_of(&member.relative)),
+            MemberKind::Optional => false,
+            MemberKind::Placeholder => unreachable!("placeholders are never copied"),
+        })
+        .map(|member| member.relative.clone())
         .collect();
     if !missing.is_empty() {
         return Err(StageError::MissingRequiredFiles {
             missing,
-            found: out.keys().cloned().collect(),
+            found: index.keys().cloned().collect(),
         });
     }
-    Ok(out)
-}
-
-// -------- stage helpers --------
-
-pub(crate) fn stage_s3_tar(
-    backend: &PerRunTempdir,
-    spec: &SourceSpec,
-) -> Result<StagedDotD, StageError> {
-    let SourceSpec::S3Tar { loc, key } = spec else {
-        unreachable!()
-    };
-    let step = timscentroid::TimedStep::begin("Staging .d (tar)");
-    let mut reader = S3TarReader::new(loc, key)?;
-    let index = walk_tar_index(&mut reader)?;
-    let staged = materialize(backend, &mut reader, &index)?;
-    step.finish();
-    Ok(staged)
-}
-
-pub(crate) fn stage_local_tar(
-    backend: &PerRunTempdir,
-    spec: &SourceSpec,
-) -> Result<StagedDotD, StageError> {
-    let SourceSpec::LocalTar { path } = spec else {
-        unreachable!()
-    };
-    let step = timscentroid::TimedStep::begin("Staging .d (local tar)");
-    let mut reader = LocalTarReader::new(path)?;
-    let index = walk_tar_index(&mut reader)?;
-    let staged = materialize(backend, &mut reader, &index)?;
-    step.finish();
-    Ok(staged)
-}
-
-/// Stage only `analysis.tdf` out of a tarred `.d`, for metadata reads.
-///
-/// The tar is walked by header (range reads, local or S3), so the multi-GB
-/// `analysis.tdf_bin` is never copied. An empty `analysis.tdf_bin` stands in
-/// for it, because timsrust opens a `.d` only when both files exist; a reader
-/// of the SQLite tables never touches it. Do not build an index from the
-/// result.
-pub(crate) fn stage_tar_metadata(
-    tempdir: tempfile::TempDir,
-    spec: &SourceSpec,
-) -> Result<StagedDotD, StageError> {
-    let mut reader: Box<dyn TarReader> = match spec {
-        SourceSpec::S3Tar { loc, key } => Box::new(S3TarReader::new(loc, key)?),
-        SourceSpec::LocalTar { path } => Box::new(LocalTarReader::new(path)?),
-    };
-    let index = walk_tar_index(reader.as_mut())?;
-    let dotd = tempdir.path().join("sample.d");
-    std::fs::create_dir_all(&dotd).map_err(StageError::Io)?;
-    std::fs::File::create(tempdir.path().join(".lock")).map_err(StageError::Io)?;
-    let (offset, size) = *index
-        .get(TDF_METADATA)
-        .expect("walk_tar_index guarantees every required file");
-    let bar = make_bar(size, TDF_METADATA);
-    reader.copy_range_to_file(offset, size, &dotd.join(TDF_METADATA), &bar)?;
-    bar.finish_and_clear();
-    std::fs::File::create(dotd.join(TDF_BINARY)).map_err(StageError::Io)?;
-    Ok(StagedDotD::owned(tempdir, dotd))
-}
-
-const TDF_METADATA: &str = "analysis.tdf";
-const TDF_BINARY: &str = "analysis.tdf_bin";
-const _: () = assert!(REQUIRED.len() == 2);
-
-fn materialize(
-    backend: &PerRunTempdir,
-    reader: &mut dyn TarReader,
-    index: &BTreeMap<String, (u64, u64)>,
-) -> Result<StagedDotD, StageError> {
-    let tempdir = backend.new_tempdir()?;
-    let dotd = tempdir.path().join("sample.d");
-    std::fs::create_dir_all(&dotd).map_err(StageError::Io)?;
-    std::fs::File::create(tempdir.path().join(".lock")).map_err(StageError::Io)?;
-    for bn in REQUIRED {
-        let (offset, size) = *index.get(*bn).expect("preflight guarantees presence");
-        let bar = make_bar(size, bn);
-        reader.copy_range_to_file(offset, size, &dotd.join(bn), &bar)?;
+    for member in members {
+        let Some(&(offset, size)) = index.get(basename_of(&member.relative)) else {
+            assert_eq!(member.kind, MemberKind::Optional, "{}", member.relative);
+            continue;
+        };
+        let dest = dir.join(&member.relative);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(StageError::Io)?;
+        }
+        let bar = make_bar(size, &member.relative);
+        reader.copy_range_to_file(offset, size, &dest, &bar)?;
         bar.finish_and_clear();
     }
-    Ok(StagedDotD::owned(tempdir, dotd))
+    Ok(())
 }
 
 // -------- walker unit tests --------
@@ -414,6 +375,8 @@ mod walker_tests {
     use super::test_support::minimal_tar;
     use super::*;
 
+    const DOTD: &[&str] = &["analysis.tdf", "analysis.tdf_bin"];
+
     struct InMemTar {
         data: Vec<u8>,
     }
@@ -455,7 +418,7 @@ mod walker_tests {
             ("analysis.tdf_bin", vec![2u8; 4096], b'0'),
         ]);
         let mut r = InMemTar { data };
-        let idx = walk_tar_index(&mut r).unwrap();
+        let idx = walk_tar_index(&mut r, DOTD).unwrap();
         assert!(idx.contains_key("analysis.tdf"));
         assert!(idx.contains_key("analysis.tdf_bin"));
     }
@@ -467,7 +430,7 @@ mod walker_tests {
             ("sample.d/analysis.tdf_bin", vec![2u8; 4096], b'0'),
         ]);
         let mut r = InMemTar { data };
-        let idx = walk_tar_index(&mut r).unwrap();
+        let idx = walk_tar_index(&mut r, DOTD).unwrap();
         assert_eq!(idx.len(), 2);
     }
 
@@ -479,7 +442,7 @@ mod walker_tests {
             ("analysis.tdf_bin", vec![2u8; 4096], b'0'),
         ]);
         let mut r = InMemTar { data };
-        let idx = walk_tar_index(&mut r).unwrap();
+        let idx = walk_tar_index(&mut r, DOTD).unwrap();
         assert_eq!(idx.len(), 2);
     }
 
@@ -491,15 +454,18 @@ mod walker_tests {
             ("analysis.tdf_bin", vec![2u8; 4096], b'0'),
         ]);
         let mut r = InMemTar { data };
-        let err = walk_tar_index(&mut r).unwrap_err();
+        let err = walk_tar_index(&mut r, DOTD).unwrap_err();
         assert!(matches!(err, StageError::UnsupportedTarFeature));
     }
 
     #[test]
-    fn walker_errors_on_missing_basenames() {
-        let data = minimal_tar(&[("some_other_file", vec![1u8; 10], b'0')]);
+    fn walker_reports_only_the_wanted_basenames_it_found() {
+        let data = minimal_tar(&[
+            ("some_other_file", vec![1u8; 10], b'0'),
+            ("analysis.tdf", vec![1u8; 10], b'0'),
+        ]);
         let mut r = InMemTar { data };
-        let err = walk_tar_index(&mut r).unwrap_err();
-        assert!(matches!(err, StageError::MissingRequiredFiles { .. }));
+        let idx = walk_tar_index(&mut r, DOTD).unwrap();
+        assert_eq!(idx.keys().collect::<Vec<_>>(), vec!["analysis.tdf"]);
     }
 }

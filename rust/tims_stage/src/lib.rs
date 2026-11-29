@@ -13,13 +13,13 @@ pub mod load;
 pub mod open;
 pub mod probe;
 pub mod resolve;
+pub mod source;
 pub mod tar;
 pub mod upload;
 pub mod uri;
 
 pub use backend::{
     PerRunTempdir,
-    StagedDotD,
     StagingBackend,
     StagingConfig,
 };
@@ -27,9 +27,9 @@ pub use download::download_to_file;
 pub use error::StageError;
 pub use load::{
     LoadRawError,
+    RawInput,
     RawRead,
     load_raw,
-    stage_manifest,
 };
 pub use open::{
     DEFAULT_IN_MEMORY_CAP,
@@ -37,14 +37,15 @@ pub use open::{
     open_reader_with_cap,
     uri_exists,
 };
-pub use probe::{
-    ProbeError,
-    probe_fragmented_range,
-};
+pub use probe::ProbeError;
 pub use resolve::{
     Resolved,
-    SourceSpec,
     resolve,
+};
+pub use source::{
+    RawSource,
+    StagedBundle,
+    stage,
 };
 pub use upload::{
     DEFAULT_UPLOAD_CAP,

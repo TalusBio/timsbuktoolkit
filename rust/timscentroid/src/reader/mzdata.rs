@@ -22,6 +22,7 @@ use tracing::warn;
 
 use super::{
     Manifest,
+    RangeInputs,
     RawReader,
     ReadError,
     ResolvedSource,
@@ -85,7 +86,14 @@ impl RawReader for MzdataReader {
             entry: uri.clone(),
             required: vec![uri.clone()],
             optional: vec![],
+            placeholders: vec![],
         }
+    }
+
+    /// mzML interleaves spectrum headers with their peak arrays, so the
+    /// headers cannot be fetched apart from the peaks.
+    fn range_inputs(&self, _uri: &Uri) -> RangeInputs {
+        RangeInputs::Artifact
     }
 
     fn caches_to_idx(&self) -> bool {

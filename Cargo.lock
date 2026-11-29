@@ -7847,6 +7847,7 @@ dependencies = [
 name = "tims_stage"
 version = "0.35.1"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "filetime",
  "http 1.4.0",

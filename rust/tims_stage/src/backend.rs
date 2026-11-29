@@ -1,19 +1,15 @@
-//! StagingBackend trait, PerRunTempdir implementation, StagedDotD handle,
-//! plus a startup sweep for stale tempdirs.
+//! StagingBackend trait, PerRunTempdir implementation, plus a startup sweep
+//! for stale tempdirs.
 
 use crate::error::StageError;
-use crate::resolve::SourceSpec;
 use std::path::{
     Path,
     PathBuf,
 };
 
 pub trait StagingBackend {
-    /// Stage a tar container to a local `.d` tempdir.
-    fn stage(&self, spec: &SourceSpec) -> Result<StagedDotD, StageError>;
-
     /// A fresh namespaced tempdir for manifest-driven staging (see
-    /// [`crate::load::stage_manifest`]).
+    /// [`crate::source::stage`]).
     fn new_run_tempdir(&self) -> Result<tempfile::TempDir, StageError>;
 }
 
@@ -37,36 +33,8 @@ impl Default for StagingConfig {
     }
 }
 
-/// RAII handle over a per-run tempdir + its inner `sample.d/` path.
-///
-/// Callers MUST keep `StagedDotD` alive for as long as they use the path --
-/// the tempdir is deleted on drop, and `AsRef<Path>` does not extend the
-/// borrow beyond the handle's lifetime. Do NOT store `&Path` derived from
-/// `as_ref()` past the end of the scope that holds the handle.
-pub struct StagedDotD {
-    /// The tempdir owning `dotd`. `None` when the source is a local `.d`
-    /// that we borrow in place (no tempdir to drop).
-    _tempdir: Option<tempfile::TempDir>,
-    dotd: PathBuf,
-}
-
-impl StagedDotD {
-    pub(crate) fn owned(tempdir: tempfile::TempDir, dotd: PathBuf) -> Self {
-        Self {
-            _tempdir: Some(tempdir),
-            dotd,
-        }
-    }
-}
-
-impl AsRef<Path> for StagedDotD {
-    fn as_ref(&self) -> &Path {
-        &self.dotd
-    }
-}
-
 /// MVP-only staging backend: per-run tempdir, deleted when the
-/// `StagedDotD` drops. The Phase 9 startup sweep (added later) will reclaim
+/// staged bundle drops. The Phase 9 startup sweep (added later) will reclaim
 /// any tempdirs leaked by abnormal termination.
 pub struct PerRunTempdir {
     cfg: StagingConfig,
@@ -101,13 +69,6 @@ impl PerRunTempdir {
 }
 
 impl StagingBackend for PerRunTempdir {
-    fn stage(&self, spec: &SourceSpec) -> Result<StagedDotD, StageError> {
-        match spec {
-            SourceSpec::S3Tar { .. } => crate::tar::stage_s3_tar(self, spec),
-            SourceSpec::LocalTar { .. } => crate::tar::stage_local_tar(self, spec),
-        }
-    }
-
     fn new_run_tempdir(&self) -> Result<tempfile::TempDir, StageError> {
         self.new_tempdir()
     }

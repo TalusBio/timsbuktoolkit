@@ -10,6 +10,7 @@ use timsquery::utils::TupleRange;
 use timsquery::{
     IndexedTimstofPeaks,
     load_index,
+    load_resolved,
 };
 use timsseek::scoring::Scorer;
 use timsseek::scoring::timings::TimedStep;
@@ -243,9 +244,12 @@ struct SearchRun<'a> {
 }
 
 impl SearchRun<'_> {
+    /// Search one raw input. `probed` is the input as the library filter
+    /// resolved it, when it did: loading it reuses what that probe staged.
     fn process_file(
         &self,
         raw_uri: &str,
+        probed: Option<tims_stage::Resolved>,
     ) -> std::result::Result<timsseek::scoring::PipelineReport, errors::CliError> {
         let file_name = std::path::Path::new(raw_uri)
             .file_name()
@@ -255,17 +259,17 @@ impl SearchRun<'_> {
         info!("Processing raw input: {}", raw_uri);
 
         let step = TimedStep::begin("Loading index");
-        let (index, index_source) = load_index(
-            raw_uri,
-            self.backend,
-            self.save_sidecar,
-            self.config
-                .indexing
-                .as_ref()
-                .map(|c| c.resolve())
-                .unwrap_or_default(),
-        )
-        .map_err(|e| errors::CliError::Io {
+        let centroiding = self
+            .config
+            .indexing
+            .as_ref()
+            .map(|c| c.resolve())
+            .unwrap_or_default();
+        let loaded = match probed {
+            Some(resolved) => load_resolved(resolved, self.backend, self.save_sidecar, centroiding),
+            None => load_index(raw_uri, self.backend, self.save_sidecar, centroiding),
+        };
+        let (index, index_source) = loaded.map_err(|e| errors::CliError::Io {
             source: format!("load_index({raw_uri}): {e}"),
             path: Some(raw_uri.to_string()),
         })?;
@@ -545,12 +549,18 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     // built in memory without a load policy. The first input decides the
     // filter; later inputs are checked against it in the loop below.
     let padding = library_filter::Padding::from_quad_tolerance(&config.analysis.tolerance.quad);
-    let precursor = match (&validated.library, validated.raw_inputs.first()) {
+    // The probed first input is loaded as resolved, so a file the probe had
+    // to stage whole (a remote mzML) is not fetched again.
+    let (precursor, mut first_input) = match (&validated.library, validated.raw_inputs.first()) {
         (LibrarySource::File(_) | LibrarySource::Build { .. }, Some(first)) => {
-            library_filter::initial_filter(library_filter::probe_input(first, &backend), padding)
+            let probed = library_filter::probe_input(first, &backend);
+            (
+                library_filter::initial_filter(probed.range, padding),
+                probed.input,
+            )
         }
         (LibrarySource::File(_) | LibrarySource::Build { .. }, None)
-        | (LibrarySource::Fasta(_), _) => PrecursorFilter::Unrestricted,
+        | (LibrarySource::Fasta(_), _) => (PrecursorFilter::Unrestricted, None),
     };
     let mut load_policy = timsseek::LoadPolicy {
         decoys: config.analysis.decoy_strategy,
@@ -675,17 +685,20 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         // The first input set the filter. A later one is probed before its
         // index loads, and the library is read again only when the filter
         // misses part of its range. An unfiltered library serves every input.
-        let reload = match (idx, load_policy.precursor, speclib_path.as_deref()) {
-            (0, _, _) | (_, PrecursorFilter::Unrestricted, _) | (_, _, None) => None,
+        // A probed input is loaded as resolved, reusing what the probe staged.
+        let (reload, probed_input) = match (idx, load_policy.precursor, speclib_path.as_deref()) {
+            (0, _, _) => (None, first_input.take()),
+            (_, PrecursorFilter::Unrestricted, _) | (_, _, None) => (None, None),
             (_, current @ PrecursorFilter::Within(_), Some(path)) => {
                 let probed = library_filter::probe_input(raw_uri, &backend);
-                match library_filter::coverage(current, probed, padding) {
+                let reload = match library_filter::coverage(current, probed.range, padding) {
                     library_filter::Coverage::Covered => {
                         info!("Library precursor filter covers {raw_uri}; reusing the library");
                         None
                     }
                     library_filter::Coverage::Reload(wider) => Some((path, wider)),
-                }
+                };
+                (reload, probed.input)
             }
         };
         if let Some((path, wider)) = reload {
@@ -732,7 +745,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         let file_start = std::time::Instant::now();
         let sample_dest = sink.dest_uri_for(&sample_name);
 
-        match search_run.process_file(raw_uri) {
+        match search_run.process_file(raw_uri, probed_input) {
             Ok(report) => {
                 if let Err(e) = sink.finalize_sample(&sample_name) {
                     error!("Failed to finalize sample {}: {}", sample_name, e);
