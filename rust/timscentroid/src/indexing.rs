@@ -589,7 +589,7 @@ impl<T: RTIndex> PeakColumns<T> {
         }
     }
 
-    /// Column bytes per peak: f32 mz + f32 intensity + sizeof<T> cycle index,
+    /// Column bytes per peak: f32 mz + f32 intensity + `size_of::<T>()` cycle index,
     /// plus a u16 mobility for [`MobilityLayout::PerPeak`].
     pub fn bytes_per_peak(&self) -> usize {
         let mobility = match self.mobility_layout() {
