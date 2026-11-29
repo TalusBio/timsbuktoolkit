@@ -553,7 +553,6 @@ fn phase3_score<I: ScorerQueriable>(
         total_peptides, "Phase 3 results bound: library entries in the fragmented range"
     );
     let mut results = Vec::with_capacity(results_bound);
-    let mut results_capacity = results.capacity();
     let mut skips = SkipCounts::default();
 
     let mut batch_scorer = pipeline.batch_scorer(
@@ -578,27 +577,15 @@ fn phase3_score<I: ScorerQueriable>(
         );
         *timings += batch_timings;
         skips += batch_skips;
-        if results_capacity - results.len() < batch_results.len() {
-            // The bound undercounted: the gate counted above and the gate
-            // Phase 3 applied disagree. That is a bug, so fail in debug; in
-            // release, grow once and keep going rather than lose the run.
-            debug_assert!(
-                false,
-                "Phase 3 results bound too small: bound={results_bound} len={} batch={}",
-                results.len(),
-                batch_results.len()
-            );
-            warn!(
-                "Phase 3 results bound too small (bound={results_bound}, len={}, batch={}); \
-                 growing the results buffer",
-                results.len(),
-                batch_results.len()
-            );
-            results.reserve(batch_results.len());
-            results_capacity = results.capacity();
-        }
+        // The bound comes from the same gate Phase 3 skips on, so it cannot
+        // undercount; if it does, the two have diverged and that is a bug.
+        assert!(
+            results.capacity() - results.len() >= batch_results.len(),
+            "Phase 3 results bound too small: bound={results_bound} len={} batch={}",
+            results.len(),
+            batch_results.len()
+        );
         results.extend(batch_results);
-        assert_eq!(results.capacity(), results_capacity, "results reallocated");
     }
     // Return the skipped rows' slack. glibc shrinks a large block in place (mremap).
     results.shrink_to_fit();
