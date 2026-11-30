@@ -6,13 +6,15 @@
 //!
 //! The file is a sequence of variable-length sections written back-to-back
 //! (little-endian, no padding, no section table); it must be parsed strictly in
-//! order, so there is no random access across sections.
+//! order, so there is no random access across sections. The file is read in
+//! bounded range reads (a `ByteSource`: a local file or S3 object through
+//! `StorageProvider`), never mapped or read whole.
 //!
 //! The reader is three layers:
 //!   1. Decode (`Cursor`, `Fragment`, `Peptide`): typed, zero-copy views
-//!      over byte ranges of the in-memory file. No domain knowledge.
-//!   2. Emit (`SpecLib` + `EntryIter`): a pull parser that walks the
-//!      variable-length envelope and yields one `EntryView` per precursor.
+//!      over byte ranges of one fetched chunk. No domain knowledge.
+//!   2. Emit (`SpecLib`): fetches the file chunk by chunk, walks the
+//!      variable-length envelope, and decodes one `EntryView` per precursor.
 //!   3. Map (`map_entry`): `EntryView` -> rows pushed directly into a
 //!      columnar `TargetColumns<IonAnnot>` (plus a parallel reference-intensity
 //!      sidecar). This is where the ion-type table, dedup, and drop stats live.
@@ -22,7 +24,7 @@
 //! variable part (its fragment block) sits at the end after a version-gated
 //! fixed header (so scalar fields are O(1) offset reads). The `Entry` envelope
 //! has interior variable-length data (an optional embedded decoy peptide, then a
-//! length-prefixed name) and so is consumed sequentially by the iterator rather
+//! length-prefixed name) and so is consumed sequentially by the scan rather
 //! than exposed as a random-access view.
 
 use super::library_file::{
@@ -47,7 +49,13 @@ use crate::models::{
 };
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
+use timscentroid::serialization::SerializationError;
+use timscentroid::{
+    StorageLocation,
+    StorageProvider,
+};
 use tracing::{
     info,
     warn,
@@ -77,17 +85,24 @@ fn le_f32(buf: &[u8], offset: usize) -> f32 {
     f32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
 }
 
-/// Little-endian cursor over the whole file in memory. Each accessor advances the
+/// Little-endian cursor over one in-memory buffer (a header prefix or a chunk). Each accessor advances the
 /// position and bounds-checks against the buffer end (a short read is a truncated
 /// library, reported as [`TargetReadingError::SpeclibParse`]).
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Set when a read ran past the end of `data`: the error came from a
+    /// buffer too short to hold the record, not from the bytes in it.
+    short: bool,
 }
 
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            short: false,
+        }
     }
 
     /// Borrow the next `n` bytes and advance.
@@ -99,11 +114,14 @@ impl<'a> Cursor<'a> {
                 self.pos = end;
                 Ok(slice)
             }
-            None => Err(TargetReadingError::SpeclibParse(format!(
-                "unexpected end of file: wanted {n} bytes at offset {} of {}",
-                self.pos,
-                self.data.len()
-            ))),
+            None => {
+                self.short = true;
+                Err(TargetReadingError::SpeclibParse(format!(
+                    "unexpected end of file: wanted {n} bytes at offset {} of {}",
+                    self.pos,
+                    self.data.len()
+                )))
+            }
         }
     }
 
@@ -114,10 +132,6 @@ impl<'a> Cursor<'a> {
 
     fn mark(&self) -> usize {
         self.pos
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
     }
 
     fn read_i32(&mut self) -> Result<i32, TargetReadingError> {
@@ -156,10 +170,6 @@ impl<'a> Cursor<'a> {
     fn skip_vec_i32(&mut self) -> Result<(), TargetReadingError> {
         let n = self.read_count()?;
         self.skip_bytes(n * 4)
-    }
-
-    fn at_eof(&self) -> bool {
-        self.pos >= self.data.len()
     }
 }
 
@@ -364,216 +374,638 @@ fn skip_entry(c: &mut Cursor, version: i32) -> Result<(), TargetReadingError> {
 
 // --- Layer 2: emit --------------------------------------------------------
 
-/// Backing storage for the file bytes: an owned buffer (from a `Read` stream) or
-/// a memory map (from a path). Decode views borrow `&[u8]` from either, so the
-/// rest of the reader is agnostic to which.
-enum Backing {
-    Owned(Vec<u8>),
-    Mapped(memmap2::Mmap),
+/// Bytes per range read of the file. Large enough that one chunk holds
+/// hundreds of thousands of entries (so the parallel decode has work for every
+/// core) and few round trips reach S3; small enough that the two chunks in
+/// flight (the one decoding, the one fetching) stay far below the output arena.
+pub(crate) const CHUNK_BYTES_DEFAULT: usize = 64 * 1024 * 1024;
+
+/// Largest single entry accepted. A real entry is a few KiB (12 bytes per
+/// fragment), so one past this bound is a corrupt count prefix: rejected
+/// before the carry buffer grows toward the whole file.
+const ENTRY_BYTES_MAX: usize = 256 * 1024 * 1024;
+
+/// Header range doublings tried before giving up. Each round doubles the
+/// fetched prefix, so 64 rounds cover any `u64` file size.
+const HEADER_FETCH_ROUNDS_MAX: u32 = 64;
+
+/// Room reserved in the carry past one chunk for the partial entry carried
+/// over, so a typical round does not reallocate it.
+const CARRY_SLACK_BYTES: usize = 1024 * 1024;
+
+const _: () = assert!(MIN_ENTRY_BYTES <= CHUNK_BYTES_DEFAULT);
+const _: () = assert!(CHUNK_BYTES_DEFAULT <= ENTRY_BYTES_MAX);
+
+/// How the reader slices the file into range reads.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChunkConfig {
+    chunk_bytes: usize,
+    entry_bytes_max: usize,
 }
 
-impl Backing {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Backing::Owned(v) => v,
-            Backing::Mapped(m) => m,
+impl ChunkConfig {
+    pub(crate) const DEFAULT: ChunkConfig = ChunkConfig {
+        chunk_bytes: CHUNK_BYTES_DEFAULT,
+        entry_bytes_max: ENTRY_BYTES_MAX,
+    };
+
+    /// Tests shrink the chunk to a few bytes, so entries straddle chunk
+    /// boundaries and some exceed a whole chunk.
+    #[cfg(test)]
+    fn new(chunk_bytes: usize, entry_bytes_max: usize) -> Self {
+        assert!(chunk_bytes > 0, "a zero-byte chunk never advances");
+        assert!(
+            entry_bytes_max >= MIN_ENTRY_BYTES,
+            "entry_bytes_max={entry_bytes_max}"
+        );
+        Self {
+            chunk_bytes,
+            entry_bytes_max,
         }
     }
 }
 
-/// A parsed `.speclib` held in memory. The header and PG `ids` are parsed
-/// eagerly on open; entries are parsed and mapped by [`SpecLib::parse_parallel`]
-/// (serial offset scan, then parallel per-entry map).
-pub(crate) struct SpecLib {
-    data: Backing,
+/// A random-access byte source the reader pulls range reads from.
+pub(crate) trait ByteSource: Sync {
+    fn size_bytes(&self) -> u64;
+
+    /// Append exactly the bytes in `range` to `target`. A short read is an
+    /// error, never a shorter append.
+    fn fetch_into(&self, range: Range<u64>, target: &mut Vec<u8>)
+    -> Result<(), TargetReadingError>;
+}
+
+/// An in-memory library (a whole stream read up front).
+impl ByteSource for Vec<u8> {
+    fn size_bytes(&self) -> u64 {
+        bytes_u64(self.len())
+    }
+
+    fn fetch_into(
+        &self,
+        range: Range<u64>,
+        target: &mut Vec<u8>,
+    ) -> Result<(), TargetReadingError> {
+        assert!(range.start <= range.end, "range={range:?}");
+        if range.end <= self.size_bytes() {
+            let start = usize::try_from(range.start).expect("in-memory offset fits usize");
+            let end = usize::try_from(range.end).expect("in-memory offset fits usize");
+            target.extend_from_slice(&self[start..end]);
+            Ok(())
+        } else {
+            Err(TargetReadingError::IoError(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("range {range:?} past the end of {} bytes", self.len()),
+            )))
+        }
+    }
+}
+
+/// A library behind a [`StorageProvider`] (a local directory or an `s3://`
+/// prefix). Every read is a bounded range read, so nothing maps or buffers the
+/// whole object. A file truncated mid-load fails the read; it cannot fault the
+/// process the way a shrinking memory map would.
+pub(crate) struct StorageSource {
+    provider: StorageProvider,
+    key: String,
+    size_bytes: u64,
+}
+
+impl StorageSource {
+    /// The object `key` under `provider`, sized by one HEAD.
+    pub(crate) fn new(provider: StorageProvider, key: &str) -> Result<Self, TargetReadingError> {
+        let meta = provider.head(key).map_err(storage_error)?;
+        Ok(Self {
+            provider,
+            key: key.to_string(),
+            size_bytes: meta.size,
+        })
+    }
+}
+
+impl ByteSource for StorageSource {
+    fn size_bytes(&self) -> u64 {
+        self.size_bytes
+    }
+
+    fn fetch_into(
+        &self,
+        range: Range<u64>,
+        target: &mut Vec<u8>,
+    ) -> Result<(), TargetReadingError> {
+        assert!(range.start <= range.end, "range={range:?}");
+        assert!(
+            range.end <= self.size_bytes,
+            "range={range:?} size={}",
+            self.size_bytes
+        );
+        let expected = range.end - range.start;
+        let chunk = self
+            .provider
+            .range_get(&self.key, range)
+            .map_err(storage_error)?;
+        // `range_get` rejects a short read; a long one would desync the parse.
+        assert_eq!(bytes_u64(chunk.len()), expected);
+        target.extend_from_slice(&chunk);
+        Ok(())
+    }
+}
+
+/// A local file as a [`StorageSource`]: its directory is the provider, its
+/// file name the key.
+fn local_source(path: &Path) -> Result<StorageSource, TargetReadingError> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let key = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            TargetReadingError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no UTF-8 file name", path.display()),
+            ))
+        })?;
+    let provider =
+        StorageProvider::open(StorageLocation::from_path(directory)).map_err(storage_error)?;
+    StorageSource::new(provider, key)
+}
+
+fn storage_error(error: SerializationError) -> TargetReadingError {
+    TargetReadingError::Storage(error)
+}
+
+fn bytes_u64(count: usize) -> u64 {
+    u64::try_from(count).expect("usize fits u64")
+}
+
+/// A `.speclib` whose header (sections 0-6) is parsed. Entries are fetched,
+/// scanned and decoded chunk by chunk by [`SpecLib::parse_parallel`].
+pub(crate) struct SpecLib<S: ByteSource> {
+    source: S,
+    config: ChunkConfig,
     version: i32,
     pg_ids: Vec<String>,
-    /// Byte offset of the entries count prefix (section 7).
-    entries_start: usize,
+    n_entries: usize,
+    /// File offset of the first entry, just past the section 7 count prefix.
+    entries_start: u64,
+    /// Bytes `[entries_start, fetched_end)`, fetched along with the header.
+    carry: Vec<u8>,
+    fetched_end: u64,
+}
+
+/// The fields of sections 0-7 the entries need.
+struct Header {
+    version: i32,
+    pg_ids: Vec<String>,
     n_entries: usize,
 }
 
-impl SpecLib {
-    /// Read a whole stream into an owned buffer, then parse the header. Kept for
-    /// streams and tests; the path-based file reader prefers [`SpecLib::open_mmap`].
+impl SpecLib<Vec<u8>> {
+    /// Read a whole stream into memory, then parse the header. Kept for
+    /// streams and tests; files go through `StorageSource`.
     pub(crate) fn open<R: Read>(mut reader: R) -> Result<Self, TargetReadingError> {
         let mut data = Vec::new();
         reader
             .read_to_end(&mut data)
             .map_err(TargetReadingError::IoError)?;
-        Self::from_backing(Backing::Owned(data))
+        Self::open_source(data, ChunkConfig::DEFAULT)
+    }
+}
+
+impl<S: ByteSource> SpecLib<S> {
+    /// Parse the header from a prefix of `source`. The prefix starts at one
+    /// chunk and doubles until the header fits: it is usually a few KiB, but
+    /// the PG ids section has no size bound.
+    pub(crate) fn open_source(source: S, config: ChunkConfig) -> Result<Self, TargetReadingError> {
+        let size_bytes = source.size_bytes();
+        let mut target_end = bytes_u64(config.chunk_bytes).min(size_bytes);
+        let mut fetched: Vec<u8> =
+            Vec::with_capacity(usize::try_from(target_end).expect("a chunk fits usize"));
+        let mut fetched_end: u64 = 0;
+        for _ in 0..HEADER_FETCH_ROUNDS_MAX {
+            if fetched_end < target_end {
+                source.fetch_into(fetched_end..target_end, &mut fetched)?;
+                fetched_end = target_end;
+            }
+            assert_eq!(bytes_u64(fetched.len()), fetched_end);
+            let mut c = Cursor::new(&fetched);
+            match parse_header(&mut c, size_bytes) {
+                Ok(header) => {
+                    let entries_start = c.mark();
+                    fetched.drain(..entries_start);
+                    return Ok(SpecLib {
+                        source,
+                        config,
+                        version: header.version,
+                        pg_ids: header.pg_ids,
+                        n_entries: header.n_entries,
+                        entries_start: bytes_u64(entries_start),
+                        carry: fetched,
+                        fetched_end,
+                    });
+                }
+                Err(error) => {
+                    let can_grow = c.short && fetched_end < size_bytes;
+                    if !can_grow {
+                        return Err(error);
+                    }
+                    target_end = fetched_end.saturating_mul(2).min(size_bytes);
+                }
+            }
+        }
+        panic!("header prefix did not reach the file size in {HEADER_FETCH_ROUNDS_MAX} doublings");
     }
 
-    /// Memory-map a `.speclib` file, then parse the header. Avoids a ~file-sized
-    /// resident buffer -- pages fault in on demand and are OS-reclaimable.
-    pub(crate) fn open_mmap(path: &Path) -> Result<Self, TargetReadingError> {
-        let file = File::open(path).map_err(TargetReadingError::IoError)?;
-        // SAFETY: read-only ingest. The library file is not written during load;
-        // an mmap of a file mutated/truncated concurrently would be UB.
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(TargetReadingError::IoError)?;
-        Self::from_backing(Backing::Mapped(mmap))
-    }
-
-    /// Parse everything up to (not including) the entries section from `data`.
-    fn from_backing(data: Backing) -> Result<Self, TargetReadingError> {
-        let mut c = Cursor::new(data.bytes());
-
-        // --- Section 0: header ---
-        // A leading i32 >= 0 means v0 with no version word (the value is already
-        // gen_decoys); a negative leading word is the version.
-        let first = c.read_i32()?;
-        let version = if first >= 0 {
-            0
-        } else {
-            let _gen_decoys = c.read_i32()?;
-            first
-        };
-        if version < LATEST_SUPPORTED_VERSION {
-            return Err(TargetReadingError::UnsupportedSpeclibVersion(version));
-        }
-        let _gen_charges = c.read_i32()?;
-        let _infer_proteotypicity = c.read_i32()?;
-        let _name = c.read_str()?;
-        let _fasta_names = c.read_str()?;
-
-        // --- Section 1: proteins (Isoform[]) -- walk & discard ---
-        let n_isoforms = c.read_count()?;
-        for _ in 0..n_isoforms {
-            skip_isoform(&mut c)?;
-        }
-
-        // --- Section 2: protein_ids (PG[]) -- keep only `ids` per group ---
-        let n_pg = c.read_count()?;
-        let mut pg_ids = Vec::with_capacity(bounded_capacity(n_pg, c.remaining(), MIN_ENTRY_BYTES));
-        for _ in 0..n_pg {
-            pg_ids.push(read_pg_keep_ids(&mut c)?);
-        }
-
-        // --- Sections 3-5: precursor / name / gene string dictionaries -- discard ---
-        for _ in 0..3 {
-            skip_strings(&mut c)?;
-        }
-
-        // --- Section 6: iRT range (2x f64) -- discard (per-entry iRT present) ---
-        let _irt_min = c.read_f64()?;
-        let _irt_max = c.read_f64()?;
-
-        // --- Section 7: entries -- recorded, parsed lazily ---
-        let n_entries = c.read_count()?;
-        let entries_start = c.mark();
-
-        Ok(SpecLib {
-            data,
-            version,
-            pg_ids,
-            entries_start,
-            n_entries,
-        })
-    }
-
-    /// Parse and map every entry, doing the per-entry work in parallel.
+    /// Parse and map every entry, chunk by chunk, in file order.
     ///
-    /// Phase A (serial): walk the variable-length envelope, decide each entry on
-    /// its fixed header, and record the start offset of each admitted one.
-    /// Boundary finding is inherently sequential -- an entry's position depends
-    /// on all prior entries' lengths. This is the ~1 core the format forces; it
-    /// does no decoding or mapping.
+    /// Each round: append the fetched chunk to the carry (the unparsed tail
+    /// of the previous chunk), serially scan the whole entries in it (an
+    /// entry's position depends on every prior entry's length), deciding each
+    /// on its fixed header, then decode the admitted ones in parallel while
+    /// the next chunk is fetched. A rejected entry is never decoded or kept. The
+    /// trailing partial entry stays in the carry for the next round; an entry
+    /// longer than one chunk grows the carry until it fits.
     ///
-    /// Phase B (parallel): each entry is re-parsed and mapped independently from
-    /// its offset. All per-entry work (`read_entry`, `map_entry`) is pure and
-    /// only shares immutable borrows of the buffer + PG ids, so it fans across
-    /// cores with no synchronization. Order and drop stats are preserved via an
-    /// ordered fold/reduce.
+    /// Memory: the carry (one chunk plus at most one partial entry), the chunk
+    /// in flight, and the output arena.
     ///
     /// Returns the mapped entries in file order, merged drop stats, and whether
     /// parsing landed exactly on EOF (a `false` signals a structural desync).
     pub(crate) fn parse_parallel(
-        &self,
+        self,
         precursor: PrecursorFilter,
     ) -> Result<ParsedSpeclib, TargetReadingError> {
-        use rayon::prelude::*;
-
-        // Phase A: serial offset scan, then the trailing section 8 / EOF check.
-        // Each entry is decided on its target peptide's fixed header here, so
-        // only admitted entries are queued for decoding and a dropped one is
-        // never decoded: no name, no fragments, no stats.
+        let SpecLib {
+            source,
+            config,
+            version,
+            pg_ids,
+            n_entries,
+            entries_start,
+            mut carry,
+            mut fetched_end,
+        } = self;
+        assert_eq!(entries_start + bytes_u64(carry.len()), fetched_end);
+        let size_bytes = source.size_bytes();
         let mut scope = LibraryScope::new(precursor);
-        let mut c = Cursor::new(self.data.bytes());
-        c.pos = self.entries_start;
-        let mut offsets = Vec::new();
-        for _ in 0..self.n_entries {
-            let off = c.mark();
-            skip_entry(&mut c, self.version)?;
-            let header = Peptide::header_at(self.data.bytes(), off, self.version);
-            if scope.admits_precursor(f64::from(header.mz()), Some(header.rt())) {
-                offsets.push(off);
-            }
-        }
-        if self.version <= -1 && !c.at_eof() {
-            c.skip_vec_i32()?; // section 8: elution_groups (discard)
-        }
-        let at_eof = c.at_eof();
-
-        // Phase B: parallel parse + map straight into per-worker arena shards,
-        // concatenated back into file order. `try_fold`/`try_reduce`
-        // short-circuit on the first error and, on an indexed iterator, preserve
-        // file order. Each worker owns a `(TargetColumns, frag_intens)` shard
-        // it pushes rows into; the reduce step concatenates shards with
-        // `append_arena` (which rebases every CSR offset, and carries each row's
-        // id along with it). The 4th accumulator
-        // slot is a per-worker dedup scratch buffer reused across every entry
-        // that worker maps (see `map_entry`), so the hot loop allocates only the
-        // persistent output, not a fresh dedup Vec per entry.
-        let (geom, frag_intens, stats, _scratch) = offsets
-            .par_iter()
-            .try_fold(
-                || {
-                    (
-                            TargetColumnsBuilder::with_capabilities(
-                                TargetCapabilities::default_diann(),
-                            )
-                            .with_precursor_filter(precursor),
-                            Vec::<f32>::new(),
-                            SpeclibDecodeStats::default(),
-                            Vec::new(),
-                        )
-                },
-                |(mut geom, mut frag_intens, mut stats, mut scratch),
-                 &off|
-                 -> Result<_, TargetReadingError> {
-                    let mut cur = Cursor::new(self.data.bytes());
-                    cur.pos = off;
-                    let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
-                    map_entry(view, &mut geom, &mut frag_intens, &mut stats, &mut scratch)?;
-                    Ok((geom, frag_intens, stats, scratch))
-                },
-            )
-            .try_reduce(
-                || {
-                    (
-                            TargetColumnsBuilder::with_capabilities(
-                                TargetCapabilities::default_diann(),
-                            )
-                            .with_precursor_filter(precursor),
-                            Vec::<f32>::new(),
-                            SpeclibDecodeStats::default(),
-                            Vec::new(),
-                        )
-                },
-                |(mut a_geom, mut a_int, sa, scratch), (b_geom, b_int, sb, _)| {
-                    append_arena(&mut a_geom, b_geom);
-                    a_int.extend(b_int);
-                    let mut merged = sa;
-                    merged.merge(&sb);
-                    Ok((a_geom, a_int, merged, scratch))
-                },
+        let mut output = Shard::empty(precursor);
+        let mut offsets: Vec<usize> = Vec::with_capacity(offsets_bound(
+            carry.len().max(config.chunk_bytes) + CARRY_SLACK_BYTES,
+        ));
+        // The chunk fetched while the previous one decodes. Reused, so a chunk
+        // costs no allocation after the first.
+        let unfetched = (size_bytes - fetched_end).min(bytes_u64(config.chunk_bytes));
+        let mut incoming: Vec<u8> =
+            Vec::with_capacity(usize::try_from(unfetched).expect("a chunk fits usize"));
+        let mut entries_done: usize = 0;
+        // Bounded: each round decodes at least one entry or fetches one more
+        // chunk, and both run out.
+        while entries_done < n_entries {
+            // `reserve_exact` once a chunk past the carry, not `extend`'s
+            // doubling: the carry stays near one chunk.
+            carry.reserve_exact(incoming.len() + CARRY_SLACK_BYTES);
+            carry.extend_from_slice(&incoming);
+            incoming.clear();
+            let scan = scan_entries(
+                &carry,
+                version,
+                n_entries - entries_done,
+                &mut scope,
+                &mut offsets,
             )?;
-
+            if scan.entries == 0 {
+                // The carry holds the head of one entry longer than the bytes
+                // fetched so far.
+                if fetched_end == size_bytes {
+                    return Err(scan.short.expect("an empty scan stopped at a short read"));
+                }
+                if carry.len() > config.entry_bytes_max {
+                    return Err(TargetReadingError::SpeclibParse(format!(
+                        "entry {entries_done} exceeds {} bytes (corrupt count prefix?)",
+                        config.entry_bytes_max
+                    )));
+                }
+                fetch_next(&source, &mut fetched_end, config.chunk_bytes, &mut incoming)?;
+                continue;
+            }
+            let fetch_wanted = entries_done + scan.entries < n_entries;
+            // Every entry in this chunk may have been rejected.
+            let (decoded, fetched) = rayon::join(
+                || match offsets.is_empty() {
+                    true => Ok(None),
+                    false => {
+                        decode_entries(&carry, &offsets, version, &pg_ids, precursor).map(Some)
+                    }
+                },
+                || match fetch_wanted {
+                    true => {
+                        fetch_next(&source, &mut fetched_end, config.chunk_bytes, &mut incoming)
+                    }
+                    false => Ok(()),
+                },
+            );
+            if let Some(decoded) = decoded? {
+                output.append(decoded);
+            }
+            fetched?;
+            entries_done += scan.entries;
+            carry.drain(..scan.consumed);
+        }
+        assert!(
+            incoming.is_empty(),
+            "no chunk is fetched past the last entry"
+        );
+        let at_eof = trailer_lands_on_eof(&source, &carry, fetched_end, version)?;
+        let Shard {
+            mut geom,
+            frag_intens,
+            stats,
+        } = output;
         // The scan decided every entry; the shards only recorded the filter
         // and pushed what it admitted.
-        let mut geom = geom;
         geom.inner.scope.merge(scope);
         Ok((geom, frag_intens, stats, at_eof))
+    }
+}
+
+/// Parse sections 0-6 and the section 7 count. On success the cursor sits on
+/// the first entry. `size_bytes` (the whole file, not the prefix) bounds the
+/// PG ids pre-allocation exactly as when the whole file was in memory.
+fn parse_header(c: &mut Cursor, size_bytes: u64) -> Result<Header, TargetReadingError> {
+    // --- Section 0: header ---
+    // A leading i32 >= 0 means v0 with no version word (the value is already
+    // gen_decoys); a negative leading word is the version.
+    let first = c.read_i32()?;
+    let version = if first >= 0 {
+        0
+    } else {
+        let _gen_decoys = c.read_i32()?;
+        first
+    };
+    if version < LATEST_SUPPORTED_VERSION {
+        return Err(TargetReadingError::UnsupportedSpeclibVersion(version));
+    }
+    let _gen_charges = c.read_i32()?;
+    let _infer_proteotypicity = c.read_i32()?;
+    let _name = c.read_str()?;
+    let _fasta_names = c.read_str()?;
+
+    // --- Section 1: proteins (Isoform[]) -- walk & discard ---
+    let n_isoforms = c.read_count()?;
+    for _ in 0..n_isoforms {
+        skip_isoform(c)?;
+    }
+
+    // --- Section 2: protein_ids (PG[]) -- keep only `ids` per group ---
+    let n_pg = c.read_count()?;
+    let remaining =
+        usize::try_from(size_bytes.saturating_sub(bytes_u64(c.mark()))).unwrap_or(usize::MAX);
+    let mut pg_ids = Vec::with_capacity(bounded_capacity(n_pg, remaining, MIN_ENTRY_BYTES));
+    for _ in 0..n_pg {
+        pg_ids.push(read_pg_keep_ids(c)?);
+    }
+
+    // --- Sections 3-5: precursor / name / gene string dictionaries -- discard ---
+    for _ in 0..3 {
+        skip_strings(c)?;
+    }
+
+    // --- Section 6: iRT range (2x f64) -- discard (per-entry iRT present) ---
+    let _irt_min = c.read_f64()?;
+    let _irt_max = c.read_f64()?;
+
+    // --- Section 7: entries -- the count; entries follow ---
+    let n_entries = c.read_count()?;
+    Ok(Header {
+        version,
+        pg_ids,
+        n_entries,
+    })
+}
+
+/// Upper bound on whole entries in `bytes` bytes: every entry is at least
+/// [`MIN_ENTRY_BYTES`] on disk.
+fn offsets_bound(bytes: usize) -> usize {
+    bytes / MIN_ENTRY_BYTES + 1
+}
+
+/// Where a serial scan over a buffer stopped.
+struct EntryScan {
+    /// Whole entries scanned, admitted or not.
+    entries: usize,
+    /// Bytes of whole entries scanned; the rest is the carry.
+    consumed: usize,
+    /// The short read that ended the scan, if the buffer ran out mid-entry.
+    short: Option<TargetReadingError>,
+}
+
+/// Scan the whole entries in `buffer`, at most `entries_max`, deciding each
+/// on its target peptide's fixed header ([`LibraryScope::admits_precursor`],
+/// which also records its RT), and record the start offset of each admitted
+/// one. A rejected entry is never decoded. A short read ends the scan (the
+/// tail is a partial entry); any other decode error is a corrupt file and is
+/// returned.
+fn scan_entries(
+    buffer: &[u8],
+    version: i32,
+    entries_max: usize,
+    scope: &mut LibraryScope,
+    offsets: &mut Vec<usize>,
+) -> Result<EntryScan, TargetReadingError> {
+    assert!(entries_max > 0);
+    offsets.clear();
+    let bound = offsets_bound(buffer.len()).min(entries_max);
+    offsets.reserve(bound);
+    let mut c = Cursor::new(buffer);
+    let mut consumed: usize = 0;
+    let mut entries: usize = 0;
+    let mut short = None;
+    while entries < entries_max {
+        match skip_entry(&mut c, version) {
+            Ok(()) => {
+                let header = Peptide::header_at(buffer, consumed, version);
+                if scope.admits_precursor(f64::from(header.mz()), Some(header.rt())) {
+                    offsets.push(consumed);
+                }
+                entries += 1;
+                consumed = c.mark();
+            }
+            Err(error) => {
+                if c.short {
+                    short = Some(error);
+                    break;
+                }
+                return Err(error);
+            }
+        }
+    }
+    assert!(
+        offsets.len() <= bound,
+        "offsets={} bound={bound}",
+        offsets.len()
+    );
+    assert!(offsets.len() <= entries);
+    assert!(consumed <= buffer.len());
+    Ok(EntryScan {
+        entries,
+        consumed,
+        short,
+    })
+}
+
+/// Fill the empty `incoming` with the next chunk after `fetched_end`. At the
+/// end of the file `incoming` stays empty.
+fn fetch_next<S: ByteSource>(
+    source: &S,
+    fetched_end: &mut u64,
+    chunk_bytes: usize,
+    incoming: &mut Vec<u8>,
+) -> Result<(), TargetReadingError> {
+    let size_bytes = source.size_bytes();
+    assert!(
+        *fetched_end <= size_bytes,
+        "fetched_end={fetched_end} size={size_bytes}"
+    );
+    assert!(incoming.is_empty(), "the previous chunk was consumed");
+    if *fetched_end < size_bytes {
+        let end = fetched_end
+            .saturating_add(bytes_u64(chunk_bytes))
+            .min(size_bytes);
+        source.fetch_into(*fetched_end..end, incoming)?;
+        assert_eq!(bytes_u64(incoming.len()), end - *fetched_end);
+        *fetched_end = end;
+    }
+    Ok(())
+}
+
+/// Decode the entries starting at `offsets` in `buffer` into one shard, in
+/// file order.
+///
+/// All per-entry work (`read_entry`, `map_entry`) is pure and shares only
+/// immutable borrows of the buffer and PG ids, so it fans across cores with no
+/// synchronization. `try_fold`/`try_reduce` short-circuit on the first error
+/// and, on an indexed iterator, preserve file order. Each worker owns a shard
+/// it pushes rows into; the reduce concatenates shards with `append_arena`.
+/// The fold's second slot is a per-worker dedup scratch buffer reused across
+/// every entry that worker maps (see `map_entry`).
+fn decode_entries(
+    buffer: &[u8],
+    offsets: &[usize],
+    version: i32,
+    pg_ids: &[String],
+    precursor: PrecursorFilter,
+) -> Result<Shard, TargetReadingError> {
+    use rayon::prelude::*;
+
+    assert!(!offsets.is_empty());
+    let (shard, _scratch) = offsets
+        .par_iter()
+        .try_fold(
+            || (Shard::empty(precursor), Vec::new()),
+            |(mut shard, mut scratch), &offset| -> Result<_, TargetReadingError> {
+                let mut c = Cursor::new(buffer);
+                c.pos = offset;
+                let view = read_entry(&mut c, version, pg_ids)?;
+                map_entry(
+                    view,
+                    &mut shard.geom,
+                    &mut shard.frag_intens,
+                    &mut shard.stats,
+                    &mut scratch,
+                )?;
+                Ok((shard, scratch))
+            },
+        )
+        .try_reduce(
+            || (Shard::empty(precursor), Vec::new()),
+            |(mut left, scratch), (right, _)| {
+                left.append(right);
+                Ok((left, scratch))
+            },
+        )?;
+    Ok(shard)
+}
+
+/// After the last entry: an optional section 8 (`elution_groups`: an `i32 count`
+/// then `count` i32, discarded), then EOF. Only lengths are checked, so the
+/// section body is never fetched. Returns whether the bytes end exactly there.
+fn trailer_lands_on_eof<S: ByteSource>(
+    source: &S,
+    carry: &[u8],
+    fetched_end: u64,
+    version: i32,
+) -> Result<bool, TargetReadingError> {
+    let size_bytes = source.size_bytes();
+    assert!(fetched_end <= size_bytes);
+    let remaining = bytes_u64(carry.len()) + (size_bytes - fetched_end);
+    if remaining == 0 {
+        return Ok(true);
+    }
+    if version <= -1 {
+        let mut prefix = [0u8; 4];
+        let from_carry = carry.len().min(4);
+        prefix[..from_carry].copy_from_slice(&carry[..from_carry]);
+        if from_carry < 4 {
+            let wanted = bytes_u64(4 - from_carry);
+            if size_bytes - fetched_end < wanted {
+                return Err(TargetReadingError::SpeclibParse(format!(
+                    "unexpected end of file: section 8 count needs 4 bytes, {remaining} remain"
+                )));
+            }
+            let mut tail = Vec::with_capacity(4);
+            source.fetch_into(fetched_end..fetched_end + wanted, &mut tail)?;
+            prefix[from_carry..].copy_from_slice(&tail);
+        }
+        let count = i32::from_le_bytes(prefix);
+        if count < 0 {
+            return Err(TargetReadingError::SpeclibParse(format!(
+                "negative count/length prefix: {count}"
+            )));
+        }
+        let section_bytes = 4 + u64::from(count.unsigned_abs()) * 4;
+        if section_bytes > remaining {
+            return Err(TargetReadingError::SpeclibParse(format!(
+                "unexpected end of file: section 8 wants {section_bytes} bytes, {remaining} remain"
+            )));
+        }
+        Ok(section_bytes == remaining)
+    } else {
+        // No section 8 before version -1: any trailing byte is a desync.
+        Ok(false)
+    }
+}
+
+/// One worker's (or one chunk's) decoded rows: the arena, its parallel
+/// reference-intensity sidecar, and drop stats.
+struct Shard {
+    geom: TargetColumnsBuilder<IonAnnot>,
+    frag_intens: Vec<f32>,
+    stats: SpeclibDecodeStats,
+}
+
+impl Shard {
+    fn empty(precursor: PrecursorFilter) -> Self {
+        Shard {
+            geom: TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
+                .with_precursor_filter(precursor),
+            frag_intens: Vec::new(),
+            stats: SpeclibDecodeStats::default(),
+        }
+    }
+
+    /// Concatenate `other` after `self`, keeping file order.
+    fn append(&mut self, other: Shard) {
+        let Shard {
+            geom,
+            mut frag_intens,
+            stats,
+        } = other;
+        append_arena(&mut self.geom, geom);
+        self.frag_intens.append(&mut frag_intens);
+        self.stats.merge(&stats);
+        assert_eq!(self.frag_intens.len(), self.geom.n_fragments());
     }
 }
 
@@ -964,14 +1396,41 @@ pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
     path: T,
     policy: LoadPolicy,
 ) -> Result<TargetTable, TargetReadingError> {
-    let decoys = policy.decoys;
     let path = path.as_ref();
     info!("Reading DIA-NN .speclib binary from {}", path.display());
+    let source = local_source(path)?;
+    let label = path.display().to_string();
+    read_diann_speclib_source(source, ChunkConfig::DEFAULT, &label, policy)
+}
 
-    // mmap the file (not an owned read) -- pages fault in on demand, no
-    // file-sized resident buffer.
+/// Read a DIA-NN `.speclib` stored as `key` under `provider` (an `s3://`
+/// prefix, say) in bounded range reads: nothing downloads or buffers the
+/// whole object first.
+///
+/// # Errors
+/// A failed HEAD or range read, or a library the reader rejects.
+pub fn read_diann_speclib_from_storage(
+    provider: StorageProvider,
+    key: &str,
+    policy: LoadPolicy,
+) -> Result<TargetTable, TargetReadingError> {
+    info!("Reading DIA-NN .speclib binary from storage key {key}");
+    let source = StorageSource::new(provider, key)?;
+    read_diann_speclib_source(source, ChunkConfig::DEFAULT, key, policy)
+}
+
+/// Read a `.speclib` from any [`ByteSource`] (a local file or an S3 object
+/// through [`StorageSource`]) in `config`-sized range reads. `label` names
+/// the library in errors and logs.
+pub(crate) fn read_diann_speclib_source<S: ByteSource>(
+    source: S,
+    config: ChunkConfig,
+    label: &str,
+    policy: LoadPolicy,
+) -> Result<TargetTable, TargetReadingError> {
+    let decoys = policy.decoys;
     let (geom, frag_intens, stats, at_eof) =
-        SpecLib::open_mmap(path)?.parse_parallel(policy.precursor)?;
+        SpecLib::open_source(source, config)?.parse_parallel(policy.precursor)?;
 
     if !at_eof {
         // A parse that doesn't land on EOF means the entries were misaligned
@@ -979,7 +1438,7 @@ pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
         // silently corrupt. Fail loudly rather than return garbage.
         return Err(TargetReadingError::SpeclibParse(format!(
             "parse did not land on EOF for {} -- structural desync",
-            path.display()
+            label
         )));
     }
     if decoys == DecoyPolicy::Never && stats.decoys_dropped > 0 {
@@ -987,14 +1446,13 @@ pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
             "DIA-NN .speclib {} contains {} optional decoy peptide payloads, but this decoder \
                  does not recover a separate sequence for them; decoy policy `never` cannot be \
                  honored. Use `if-missing` or `force` to derive mass-shift decoys instead",
-            path.display(),
-            stats.decoys_dropped,
+            label, stats.decoys_dropped,
         )));
     }
     if stats.any_dropped() {
         warn!(
             "DIA-NN .speclib {}: dropped fragments (neutral-loss={}, unknown-ion={}, duplicate-label={}); discarded {} embedded decoys",
-            path.display(),
+            label,
             stats.loss_dropped,
             stats.unknown_ion_dropped,
             stats.dedup_dropped,
@@ -1004,14 +1462,13 @@ pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
     if stats.exclude_flagged > 0 {
         info!(
             "DIA-NN .speclib {}: kept {} ExcludeFromAssay-flagged fragments",
-            path.display(),
-            stats.exclude_flagged,
+            label, stats.exclude_flagged,
         );
     }
     info!(
         "Parsed {} precursors from DIA-NN .speclib {}",
         geom.n_rows(),
-        path.display()
+        label
     );
 
     assert_eq!(
@@ -1272,6 +1729,98 @@ mod tests {
         );
     }
 
+    /// The filters the digest is taken under: everything, and a window that
+    /// drops rows on both sides (exercises the precursor filter path).
+    fn digest_filters() -> [(&'static str, PrecursorFilter); 2] {
+        let window = crate::utils::TupleRange::try_new(500.0, 700.0).unwrap();
+        [
+            ("unrestricted", PrecursorFilter::Unrestricted),
+            ("within-500-700", PrecursorFilter::Within(window)),
+        ]
+    }
+
+    /// SHA-256 over every per-row output a caller can observe, in row order:
+    /// scalars as raw bits, fragments with their sidecar intensities, the
+    /// sealed id and analyte, plus the drop stats and EOF flag. A change in
+    /// any decoded value or in row order changes the digest.
+    fn digest_parsed(parsed: ParsedSpeclib) -> String {
+        use sha2::{
+            Digest,
+            Sha256,
+        };
+        let (geom, frag_intens, stats, at_eof) = parsed;
+        let rows_dropped = geom.inner.scope.rows_dropped;
+        let geom = geom.seal(DecoyPolicy::Never).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(format!("{stats:?} eof={at_eof} dropped={rows_dropped}\n"));
+        for row in geom.rows() {
+            let range = geom.frag_range(row);
+            hasher.update(format!(
+                "{:?}|{:?}|{:?}|{:?}\n",
+                geom.source_id(row).map(|s| s.to_string()),
+                geom.entry_name(row),
+                geom.analyte(row).to_owned(),
+                &geom.frag_labels[range.clone()],
+            ));
+            for value in &geom.frag_mzs[range.clone()] {
+                hasher.update(value.to_bits().to_le_bytes());
+            }
+            for value in &frag_intens[range] {
+                hasher.update(value.to_bits().to_le_bytes());
+            }
+        }
+        for value in &geom.precursor_mz {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+        hasher.update(&geom.charge);
+        for value in geom.rt_values.iter().chain(&geom.mobility) {
+            hasher.update(value.to_bits().to_le_bytes());
+        }
+        hasher.update(format!("{:?}", geom.is_decoy));
+        format!("{:x}", hasher.finalize())
+    }
+
+    /// Prints the output digest of the library at `SPECLIB_DIGEST_PATH` (the
+    /// fixture when unset) under each filter, with the parse wall time. Run
+    /// before and after a reader change to prove the output did not move:
+    /// `SPECLIB_DIGEST_PATH=big.speclib cargo test -p timsquery --release --
+    /// --ignored --nocapture speclib_output_digest`. Set `SPECLIB_PARSE_ONLY`
+    /// to time the unrestricted parse alone (for peak-RSS comparisons). Set
+    /// `SPECLIB_CHUNK_BYTES` to override the chunk size.
+    #[test]
+    #[ignore = "manual: compares reader output across commits"]
+    fn speclib_output_digest() {
+        let path = std::env::var_os("SPECLIB_DIGEST_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(fixture_path);
+        for (label, filter) in digest_filters() {
+            let start = std::time::Instant::now();
+            let parsed = parse_path(&path, filter).unwrap();
+            let elapsed = start.elapsed();
+            let rows = parsed.0.n_rows();
+            if std::env::var_os("SPECLIB_PARSE_ONLY").is_some() {
+                // Measures the parse alone: no seal, no digest, one filter.
+                println!("parse {label} rows={rows} parse={elapsed:?}");
+                return;
+            }
+            println!(
+                "digest {label} rows={rows} parse={elapsed:?} sha256={}",
+                digest_parsed(parsed)
+            );
+        }
+    }
+
+    fn parse_path(
+        path: &std::path::Path,
+        filter: PrecursorFilter,
+    ) -> Result<ParsedSpeclib, TargetReadingError> {
+        let config = match std::env::var("SPECLIB_CHUNK_BYTES") {
+            Ok(bytes) => ChunkConfig::new(bytes.parse().unwrap(), ENTRY_BYTES_MAX),
+            Err(_) => ChunkConfig::DEFAULT,
+        };
+        SpecLib::open_source(local_source(path)?, config)?.parse_parallel(filter)
+    }
+
     #[test]
     fn loss_codes_are_water_and_ammonia() {
         use std::collections::BTreeMap;
@@ -1285,8 +1834,8 @@ mod tests {
         let mut hist: BTreeMap<u8, usize> = BTreeMap::new();
         let mut deltas: BTreeMap<u8, Vec<f64>> = BTreeMap::new();
 
-        let mut c = Cursor::new(lib.data.bytes());
-        c.pos = lib.entries_start;
+        let mut c = Cursor::new(&buf);
+        c.pos = usize::try_from(lib.entries_start).unwrap();
         for _ in 0..lib.n_entries {
             let entry = read_entry(&mut c, lib.version, &lib.pg_ids).unwrap();
             let frags: Vec<(u8, u8, u8, u8, f64)> = entry
@@ -1345,16 +1894,218 @@ mod tests {
         }
     }
 
-    /// A dropped entry is decided on its fixed header and never decoded: an
-    /// impossible precursor charge in it fails an unfiltered parse and never
-    /// reaches a filtered one.
+    fn fixture_bytes() -> Vec<u8> {
+        std::fs::read(fixture_path()).unwrap()
+    }
+
+    fn parse_bytes(
+        data: Vec<u8>,
+        chunk_bytes: usize,
+        filter: PrecursorFilter,
+    ) -> Result<ParsedSpeclib, TargetReadingError> {
+        SpecLib::open_source(data, ChunkConfig::new(chunk_bytes, ENTRY_BYTES_MAX))?
+            .parse_parallel(filter)
+    }
+
+    /// Byte length of every fixture entry, from one scan over the whole file.
+    fn fixture_entry_sizes() -> Vec<usize> {
+        let data = fixture_bytes();
+        let lib = SpecLib::open_source(data.clone(), ChunkConfig::DEFAULT).unwrap();
+        let entries = &data[usize::try_from(lib.entries_start).unwrap()..];
+        let mut offsets = Vec::new();
+        let mut scope = LibraryScope::new(PrecursorFilter::Unrestricted);
+        let scan = scan_entries(
+            entries,
+            lib.version,
+            lib.n_entries,
+            &mut scope,
+            &mut offsets,
+        )
+        .unwrap();
+        assert_eq!(offsets.len(), lib.n_entries);
+        offsets.push(scan.consumed);
+        offsets.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    /// Asserts that parsing the fixture in `chunk_bytes` chunks gives the
+    /// same digest as parsing it in one chunk, under every digest filter.
+    fn assert_chunked_matches_single_chunk(chunk_bytes: usize) {
+        let data = fixture_bytes();
+        for (label, filter) in digest_filters() {
+            let whole = digest_parsed(parse_bytes(data.clone(), data.len(), filter).unwrap());
+            let chunked = digest_parsed(parse_bytes(data.clone(), chunk_bytes, filter).unwrap());
+            assert_eq!(chunked, whole, "{label} chunk_bytes={chunk_bytes}");
+        }
+    }
+
+    /// Digests of the fixture as decoded by the memory-mapped reader this one
+    /// replaced (b32abc7). Streaming must not move a single output byte; an
+    /// intended output change updates these. The filtered digest was updated
+    /// when the load filter became a plain monoisotopic m/z range (#176): it
+    /// now keeps exactly the rows whose precursor m/z lies in the window.
+    #[test]
+    fn output_matches_the_mmap_reader() {
+        let expected = [
+            "e22c20d8e1f06057caf013c4daaed67e9313d915c0829320fbfc6dea8cb52040",
+            "9e8f0a55b6e6d14038bcfb105f37c829b01832e56eabccd5e36b6479189b7df6",
+        ];
+        for ((label, filter), expected) in digest_filters().into_iter().zip(expected) {
+            let parsed = parse_path(&fixture_path(), filter).unwrap();
+            assert_eq!(digest_parsed(parsed), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn entries_straddling_chunk_boundaries_decode_identically() {
+        let sizes = fixture_entry_sizes();
+        // A 300-byte chunk is near one entry, so most boundaries cut one.
+        assert!(sizes.iter().any(|&size| size < 300));
+        assert!(sizes.iter().any(|&size| size > 300));
+        for chunk_bytes in [300, 4096, CHUNK_BYTES_DEFAULT] {
+            assert_chunked_matches_single_chunk(chunk_bytes);
+        }
+    }
+
+    #[test]
+    fn entry_larger_than_a_chunk_decodes_identically() {
+        let sizes = fixture_entry_sizes();
+        // Every entry outgrows a 64-byte chunk, so each one grows the carry.
+        assert!(
+            sizes.iter().all(|&size| size > 64),
+            "{:?}",
+            sizes.iter().min()
+        );
+        // One byte per read: every header and entry read starts short.
+        for chunk_bytes in [1, 64] {
+            assert_chunked_matches_single_chunk(chunk_bytes);
+        }
+    }
+
+    #[test]
+    fn entry_past_the_size_bound_errors() {
+        let config = ChunkConfig::new(64, MIN_ENTRY_BYTES);
+        let result = SpecLib::open_source(fixture_bytes(), config)
+            .unwrap()
+            .parse_parallel(PrecursorFilter::Unrestricted);
+        assert!(
+            matches!(&result, Err(TargetReadingError::SpeclibParse(m)) if m.contains("exceeds")),
+            "{:?}",
+            result.err()
+        );
+    }
+
+    /// A file cut anywhere before its end is an error at every chunk size:
+    /// never a hang, a panic, or a quietly shorter library.
+    #[test]
+    fn truncated_file_errors() {
+        let data = fixture_bytes();
+        let lib = SpecLib::open_source(data.clone(), ChunkConfig::DEFAULT).unwrap();
+        let entries_start = usize::try_from(lib.entries_start).unwrap();
+        let cuts = [
+            0,
+            3,
+            9,
+            entries_start - 1,
+            entries_start,
+            entries_start + 1,
+            entries_start + 1000,
+            data.len() / 2,
+            data.len() - 2,
+            data.len() - 1,
+        ];
+        for cut in cuts {
+            for chunk_bytes in [1, 64, 300, CHUNK_BYTES_DEFAULT] {
+                let result = parse_bytes(
+                    data[..cut].to_vec(),
+                    chunk_bytes,
+                    PrecursorFilter::Unrestricted,
+                );
+                assert!(
+                    matches!(result, Err(TargetReadingError::SpeclibParse(_))),
+                    "cut={cut} chunk_bytes={chunk_bytes}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_bytes_fail_the_eof_check() {
+        let mut padded = std::fs::read(fixture_path()).unwrap();
+        padded.extend_from_slice(&[0; 4]);
+        for chunk_bytes in [1, 300, CHUNK_BYTES_DEFAULT] {
+            let parsed = parse_bytes(padded.clone(), chunk_bytes, PrecursorFilter::Unrestricted);
+            let (_, _, _, at_eof) = parsed.unwrap();
+            assert!(!at_eof, "chunk_bytes={chunk_bytes}");
+        }
+        // Through the file reader the desync is an error.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("desync.speclib");
+        std::fs::write(&path, &padded).unwrap();
+        let Err(error) = read_diann_speclib_library_file(&path, LoadPolicy::default()) else {
+            panic!("a desynced file must not load");
+        };
+        assert!(
+            matches!(&error, TargetReadingError::SpeclibParse(m) if m.contains("did not land on EOF")),
+            "{error:?}"
+        );
+    }
+
+    /// A file name with characters a URL path escapes (`#`, `%`, space) must
+    /// open: storage keys are taken as written, not escaped.
+    #[test]
+    fn reads_a_file_whose_name_needs_escaping() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hela lib #1 100%.speclib");
+        std::fs::copy(fixture_path(), &path).unwrap();
+        match read_diann_speclib_library_file(&path, LoadPolicy::default()).unwrap() {
+            TargetTable::Mzpaf { geom, .. } => assert_eq!(geom.n_rows(), 1064),
+            TargetTable::Str { .. } => panic!("DIA-NN .speclib must map to TargetTable::Mzpaf"),
+        }
+    }
+
+    /// The storage entry point (the one S3 uses) on a local store gives the
+    /// same output as the file reader.
+    #[test]
+    fn storage_reader_matches_file_reader() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::copy(fixture_path(), directory.path().join("lib.speclib")).unwrap();
+        let location = timscentroid::StorageLocation::from_path(directory.path());
+        let provider = StorageProvider::open(location).unwrap();
+        let source = StorageSource::new(provider.clone(), "lib.speclib").unwrap();
+        let config = ChunkConfig::new(300, ENTRY_BYTES_MAX);
+        for (label, filter) in digest_filters() {
+            let from_file = parse_path(&fixture_path(), filter).unwrap();
+            let lib = SpecLib::open_source(
+                StorageSource::new(provider.clone(), "lib.speclib").unwrap(),
+                config,
+            );
+            let from_storage = lib.unwrap().parse_parallel(filter).unwrap();
+            assert_eq!(
+                digest_parsed(from_storage),
+                digest_parsed(from_file),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            source.size_bytes(),
+            std::fs::metadata(fixture_path()).unwrap().len()
+        );
+        let policy = LoadPolicy::default();
+        match read_diann_speclib_from_storage(provider, "lib.speclib", policy).unwrap() {
+            TargetTable::Mzpaf { geom, .. } => assert_eq!(geom.n_rows(), 1064),
+            TargetTable::Str { .. } => panic!("DIA-NN .speclib must map to TargetTable::Mzpaf"),
+        }
+    }
+
+    /// A dropped entry is decided on its fixed header during the scan and never
+    /// decoded: an impossible precursor charge in it fails an unfiltered parse
+    /// and never reaches a filtered one.
     #[test]
     fn an_entry_outside_the_filter_is_never_decoded() {
         let mut buf = std::fs::read(fixture_path()).unwrap();
         let lib = SpecLib::open(std::io::Cursor::new(&buf[..])).unwrap();
-        let first = lib.entries_start;
-        let header = Peptide::header_at(lib.data.bytes(), first, lib.version);
-        let first_mz = f64::from(header.mz());
+        let first = usize::try_from(lib.entries_start).unwrap();
+        let first_mz = f64::from(Peptide::header_at(&buf, first, lib.version).mz());
         let (geom, ..) = lib.parse_parallel(PrecursorFilter::Unrestricted).unwrap();
         let mzs: Vec<f64> = (0..geom.n_rows())
             .map(|i| geom.inner.precursor_mz[i])

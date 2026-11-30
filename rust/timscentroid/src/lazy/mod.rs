@@ -228,32 +228,16 @@ impl LazyIndexedTimstofPeaks {
 
         // Create MS1 querier (normalize path for cross-platform compatibility)
         let ms1_relative_path = normalize_storage_path(&meta.ms1_peaks.relative_path);
-        let ms1_querier = Arc::new(
-            ParquetQuerier::new_async(storage.clone(), &ms1_relative_path)
-                .await
-                .map_err(|e| {
-                    SerializationError::Io(std::io::Error::other(format!(
-                        "Error creating MS1 querier: {}",
-                        e
-                    )))
-                })?,
-        );
+        let ms1_querier =
+            Arc::new(ParquetQuerier::new_async(storage.clone(), &ms1_relative_path).await?);
 
         // Create MS2 queriers for each window group
         let mut ms2_queriers = Vec::with_capacity(ms2_metadata.len());
         for (_, group_metadata) in &ms2_metadata {
             // Normalize path for cross-platform compatibility
             let relative_path = normalize_storage_path(&group_metadata.relative_path);
-            let querier = Arc::new(
-                ParquetQuerier::new_async(storage.clone(), &relative_path)
-                    .await
-                    .map_err(|e| {
-                        SerializationError::Io(std::io::Error::other(format!(
-                            "Error creating MS2 querier: {}",
-                            e
-                        )))
-                    })?,
-            );
+            let querier =
+                Arc::new(ParquetQuerier::new_async(storage.clone(), &relative_path).await?);
             ms2_queriers.push(querier);
         }
 
@@ -332,15 +316,7 @@ impl LazyIndexedTimstofPeaks {
         };
 
         // Query asynchronously
-        let record_batch = querier
-            .query_async(mz_range_range, im_range_opt)
-            .await
-            .map_err(|e| {
-                SerializationError::Io(std::io::Error::other(format!(
-                    "Error querying Parquet: {}",
-                    e
-                )))
-            })?;
+        let record_batch = querier.query_async(mz_range_range, im_range_opt).await?;
 
         // Convert RecordBatch to Vec of IndexedPeak
         let peaks: Vec<_> = record_batch

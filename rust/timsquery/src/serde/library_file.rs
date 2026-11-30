@@ -62,6 +62,8 @@ pub enum TargetReadingError {
     /// A `.speclib` structural desync / bad byte count / unexpected value, with
     /// context.
     SpeclibParse(String),
+    /// Reading the library through a storage provider failed.
+    Storage(timscentroid::serialization::SerializationError),
 }
 
 impl From<serde_json::Error> for TargetReadingError {

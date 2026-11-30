@@ -12,6 +12,9 @@ pub enum ViewerError {
     #[error("TIMS frame reader error: {0}")]
     FrameReader(#[from] FrameReaderError),
 
+    #[error("Storage error: {0}")]
+    Storage(#[source] timscentroid::serialization::SerializationError),
+
     #[error("General error: {0}")]
     General(String),
 }
@@ -31,6 +34,7 @@ impl From<timsquery::serde::TargetReadingError> for ViewerError {
                 ViewerError::General(format!(".speclib parse error: {msg}"))
             }
             timsquery::serde::TargetReadingError::Build(e) => ViewerError::General(e.to_string()),
+            timsquery::serde::TargetReadingError::Storage(e) => ViewerError::Storage(e),
             timsquery::serde::TargetReadingError::SourceId(e) => {
                 ViewerError::General(format!("source id error: {e}"))
             }

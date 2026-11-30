@@ -80,15 +80,73 @@ use std::path::{
 };
 use std::sync::Arc;
 
-/// Errors that can occur during serialization/deserialization
+/// Errors that can occur during serialization/deserialization and storage
+/// access.
+///
+/// Callers tell storage failures apart by variant, or through
+/// [`SerializationError::is_not_found`] and
+/// [`SerializationError::is_access_denied`], never by message text.
 #[derive(Debug)]
 pub enum SerializationError {
+    /// An operating-system I/O error (local files, directories).
     Io(std::io::Error),
     Parquet(parquet::errors::ParquetError),
     Arrow(arrow::error::ArrowError),
     Json(serde_json::Error),
+    /// An object store failure not tied to a caller key, or one that is not
+    /// a missing object.
     ObjectStore(object_store::Error),
     UrlParse(url::ParseError),
+    /// The object store has no object under `key`.
+    KeyNotFound {
+        key: String,
+        /// `key` with its percent-escapes (`%20`) decoded, when that differs
+        /// from `key`. Keys are used as written, so an escaped spelling names
+        /// a different object; this is probably the name the caller meant.
+        /// `None` when the key holds no escapes.
+        decoded_key: Option<String>,
+        /// Boxed to keep `SerializationError` small: it travels in many
+        /// `Result`s.
+        source: Box<object_store::Error>,
+    },
+    /// A storage key that cannot name an object. Raised before any I/O.
+    InvalidKey {
+        key: String,
+        reason: InvalidKeyReason,
+    },
+    /// A range read returned fewer bytes than requested: the range runs past
+    /// the end of the object.
+    ShortRead {
+        key: String,
+        bytes_expected: u64,
+        bytes_read: u64,
+    },
+    /// Writing an object through the buffered (multipart) writer failed.
+    BufferedWrite {
+        key: String,
+        stage: BufferedWriteStage,
+        source: std::io::Error,
+    },
+    /// An object read as text is not UTF-8.
+    NotUtf8 {
+        key: String,
+        source: std::string::FromUtf8Error,
+    },
+    /// A cloud URL without a bucket (S3, GCS) or container (Azure).
+    MissingBucket {
+        url: String,
+    },
+    /// A URL scheme this build has no object store for.
+    UnsupportedScheme {
+        scheme: String,
+    },
+    /// The AWS configuration has no credentials provider.
+    NoCredentialsProvider,
+    /// The AWS credentials provider failed to resolve credentials. Boxed so
+    /// the variant exists whether or not the `aws` feature is on.
+    Credentials {
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
     MissingColumn {
         name: String,
         available: Vec<String>,
@@ -108,6 +166,86 @@ pub enum SerializationError {
     },
 }
 
+// `SerializationError` rides in most `Result`s of this crate and its callers
+// (and inside their error enums), so keep it small: box large payloads. 80 is
+// `object_store::Error` (72) plus the tag.
+const _: () = assert!(size_of::<SerializationError>() <= 80);
+
+/// Why a storage key cannot name an object.
+#[derive(Debug)]
+pub enum InvalidKeyReason {
+    /// An empty segment (`a//b`).
+    EmptySegment,
+    /// A `.` or `..` segment.
+    DotSegment,
+    /// An ASCII control character.
+    ControlCharacter,
+    /// A file name ending in `#` and digits, which object_store's local
+    /// filesystem reserves for its staging files.
+    StagingSuffix { name: String },
+    /// The provider's URL path prefix does not decode to a valid object path.
+    InvalidPrefix {
+        source: Box<object_store::path::Error>,
+    },
+}
+
+/// The step of a buffered write that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferedWriteStage {
+    /// Handing bytes to the writer (may upload multipart parts).
+    Write,
+    /// Flushing and completing the upload.
+    Shutdown,
+}
+
+impl SerializationError {
+    /// Whether the store reported the object as missing.
+    pub fn is_not_found(&self) -> bool {
+        match self.store_error() {
+            Some(object_store::Error::NotFound { .. }) => true,
+            Some(_) | None => false,
+        }
+    }
+
+    /// Whether the store refused the request for its credentials: HTTP 403
+    /// (`PermissionDenied`) or 401 (`Unauthenticated`). object_store maps
+    /// these statuses to typed variants (`RetryError::error`), so no message
+    /// text is read. Errors S3 reports with another status (an expired
+    /// session token is a 400) are not access denials here.
+    pub fn is_access_denied(&self) -> bool {
+        match self.store_error() {
+            Some(object_store::Error::PermissionDenied { .. })
+            | Some(object_store::Error::Unauthenticated { .. }) => true,
+            Some(_) | None => false,
+        }
+    }
+
+    /// The object store error this error carries, if any.
+    fn store_error(&self) -> Option<&object_store::Error> {
+        match self {
+            Self::ObjectStore(error) => Some(error),
+            Self::KeyNotFound { source, .. } => Some(source.as_ref()),
+            Self::Io(_)
+            | Self::Parquet(_)
+            | Self::Arrow(_)
+            | Self::Json(_)
+            | Self::UrlParse(_)
+            | Self::InvalidKey { .. }
+            | Self::ShortRead { .. }
+            | Self::BufferedWrite { .. }
+            | Self::NotUtf8 { .. }
+            | Self::MissingBucket { .. }
+            | Self::UnsupportedScheme { .. }
+            | Self::NoCredentialsProvider
+            | Self::Credentials { .. }
+            | Self::MissingColumn { .. }
+            | Self::WrongColumnType { .. }
+            | Self::SchemaVersionMismatch { .. }
+            | Self::PrefixCapExceeded { .. } => None,
+        }
+    }
+}
+
 impl fmt::Display for SerializationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -117,6 +255,50 @@ impl fmt::Display for SerializationError {
             Self::Json(e) => write!(f, "JSON error: {}", e),
             Self::ObjectStore(e) => write!(f, "Object store error: {}", e),
             Self::UrlParse(e) => write!(f, "URL parse error: {}", e),
+            Self::KeyNotFound {
+                key: _,
+                decoded_key,
+                source,
+            } => {
+                write!(f, "Object store error: {source}")?;
+                match decoded_key {
+                    Some(decoded_key) => write!(
+                        f,
+                        "; the key contains percent-escapes, and keys are used as written, \
+                         not URL-decoded; if the object is named `{decoded_key}`, pass that name"
+                    ),
+                    None => Ok(()),
+                }
+            }
+            Self::InvalidKey { key, reason } => write!(f, "storage key `{key}`: {reason}"),
+            Self::ShortRead {
+                key,
+                bytes_expected,
+                bytes_read,
+            } => write!(
+                f,
+                "short read of `{key}`: expected {bytes_expected} bytes, got {bytes_read}"
+            ),
+            Self::BufferedWrite { key, stage, source } => {
+                let step = match stage {
+                    BufferedWriteStage::Write => "write",
+                    BufferedWriteStage::Shutdown => "write shutdown",
+                };
+                write!(f, "buffered {step} of `{key}` failed: {source}")
+            }
+            Self::NotUtf8 { key, source } => write!(f, "object `{key}` is not UTF-8: {source}"),
+            Self::MissingBucket { url } => {
+                write!(f, "URL `{url}` names no bucket or container")
+            }
+            Self::UnsupportedScheme { scheme } => write!(
+                f,
+                "Unsupported URL scheme: '{scheme}'. Available schemes: {}",
+                available_schemes().join(", ")
+            ),
+            Self::NoCredentialsProvider => write!(f, "no AWS credentials provider found"),
+            Self::Credentials { source } => {
+                write!(f, "failed to resolve AWS credentials: {source}")
+            }
             Self::MissingColumn { name, available } => {
                 write!(
                     f,
@@ -153,7 +335,68 @@ impl fmt::Display for SerializationError {
     }
 }
 
-impl std::error::Error for SerializationError {}
+impl std::error::Error for SerializationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            Self::Parquet(e) => Some(e),
+            Self::Arrow(e) => Some(e),
+            Self::Json(e) => Some(e),
+            Self::ObjectStore(e) => Some(e),
+            Self::UrlParse(e) => Some(e),
+            Self::KeyNotFound { source, .. } => Some(source.as_ref()),
+            Self::InvalidKey { key: _, reason } => match reason {
+                InvalidKeyReason::InvalidPrefix { source } => Some(source.as_ref()),
+                InvalidKeyReason::EmptySegment
+                | InvalidKeyReason::DotSegment
+                | InvalidKeyReason::ControlCharacter
+                | InvalidKeyReason::StagingSuffix { .. } => None,
+            },
+            Self::BufferedWrite { source, .. } => Some(source),
+            Self::NotUtf8 { source, .. } => Some(source),
+            Self::Credentials { source } => Some(source.as_ref()),
+            Self::ShortRead { .. }
+            | Self::MissingBucket { .. }
+            | Self::UnsupportedScheme { .. }
+            | Self::NoCredentialsProvider
+            | Self::MissingColumn { .. }
+            | Self::WrongColumnType { .. }
+            | Self::SchemaVersionMismatch { .. }
+            | Self::PrefixCapExceeded { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for InvalidKeyReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptySegment => write!(f, "a key may not contain an empty segment (`//`)"),
+            Self::DotSegment => write!(f, "a key may not contain a `.` or `..` segment"),
+            Self::ControlCharacter => write!(f, "a key may not contain a control character"),
+            Self::StagingSuffix { name } => write!(
+                f,
+                "the file name `{name}` ends in `#` followed by digits, which object_store's \
+                 local filesystem reserves for its temporary files; rename the file"
+            ),
+            Self::InvalidPrefix { source } => {
+                write!(f, "cannot decode the URL prefix: {source}")
+            }
+        }
+    }
+}
+
+/// URL schemes this build has an object store for.
+fn available_schemes() -> &'static [&'static str] {
+    &[
+        "file",
+        #[cfg(feature = "aws")]
+        "s3",
+        #[cfg(feature = "gcp")]
+        "gs",
+        #[cfg(feature = "azure")]
+        "az/azure",
+    ]
+}
 
 impl From<std::io::Error> for SerializationError {
     fn from(e: std::io::Error) -> Self {
