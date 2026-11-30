@@ -52,7 +52,6 @@ use tracing::{
 pub enum TargetReadingError {
     IoError(std::io::Error),
     SerdeJsonError(serde_json::Error),
-    ElutionGroupInputError(ElutionGroupInputError),
     UnableToParseElutionGroups,
     /// Caller-supplied ids that cannot serve as a result key.
     SourceId(SourceIdError),
@@ -78,11 +77,6 @@ impl From<TargetBuildError> for TargetReadingError {
 impl From<SourceIdError> for TargetReadingError {
     fn from(err: SourceIdError) -> Self {
         TargetReadingError::SourceId(err)
-    }
-}
-impl From<ElutionGroupInputError> for TargetReadingError {
-    fn from(err: ElutionGroupInputError) -> Self {
-        TargetReadingError::ElutionGroupInputError(err)
     }
 }
 
