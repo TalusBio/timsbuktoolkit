@@ -340,7 +340,7 @@ impl PyTimsIndex {
     /// Convert a cycle index to retention time in milliseconds.
     ///
     /// Raises IndexError if the index is out of bounds.
-    fn cycle_index_to_rt_ms(&self, index: u32) -> PyResult<u32> {
+    fn cycle_index_to_rt_ms(&self, index: i64) -> PyResult<u32> {
         use timscentroid::rt_mapping::MS1CycleIndex;
         let out_of_bounds = || {
             PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
@@ -349,7 +349,12 @@ impl PyTimsIndex {
                 self.handle.ms1_cycle_mapping().len(),
             ))
         };
-        let idx = MS1CycleIndex::try_new(index).ok_or_else(out_of_bounds)?;
+        // Taken as i64 so a negative or oversized index is an IndexError, not a
+        // conversion OverflowError raised before this method runs.
+        let idx = u32::try_from(index)
+            .ok()
+            .and_then(MS1CycleIndex::try_new)
+            .ok_or_else(out_of_bounds)?;
         self.handle
             .ms1_cycle_mapping()
             .rt_milis_for_index(&idx)
