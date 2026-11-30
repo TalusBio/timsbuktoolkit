@@ -5,8 +5,13 @@ use crate::ion::{
     IonParsingError,
     UnknownIonCounter,
 };
-use crate::models::OwnedSourceId;
+use crate::models::{
+    LibraryScope,
+    OwnedSourceId,
+    RtCoordinate,
+};
 use arrow::array::{
+    Array,
     Float32Array,
     Float64Array,
     Int32Array,
@@ -154,6 +159,12 @@ struct DiannLibraryRow {
 }
 
 impl DiannLibraryRow {
+    /// DIA-NN retention times are biognosys-iRT (loosely minutes) or minutes;
+    /// either way they are stored in seconds.
+    fn rt_seconds(&self) -> f32 {
+        self.tr_recalibrated as f32 * 60.0
+    }
+
     /// Check if this row belongs to the same precursor as another row
     /// This is much faster than generating the string key
     fn is_same_precursor(&self, other: &DiannLibraryRow) -> bool {
@@ -270,29 +281,11 @@ struct ParsingBuffers {
     fragment_labels: Vec<IonAnnot>,
 }
 
-/// Holds all the extracted column data from a parquet file
-struct ParquetColumnData<'a> {
-    modified_sequences: &'a [String],
-    stripped_sequences: &'a [String],
-    precursor_charges: &'a [i64],
-    rts: &'a [f32],
-    ims: &'a [f32],
-    precursor_mzs: &'a [f32],
-    product_mzs: &'a [f32],
-    relative_intensities: &'a [f32],
-    fragment_types: &'a [String],
-    fragment_charges: &'a [i64],
-    fragment_numbers: &'a [i64],
-    fragment_loss_types: &'a [String],
-    protein_groups: &'a [String],
-    decoys: &'a [i64],
-    /// DIA-NN 2.2 names the precursor in `Precursor.Id`. `None` when the file
-    /// has no such column, which is the minted-id fallback.
-    precursor_ids: Option<&'a [String]>,
-}
-
+/// A group is decided on its first row; only an admitted group's rows are
+/// kept.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, DiannReadingError> {
     let file_handle = std::fs::File::open(file.as_ref())?;
 
@@ -313,38 +306,50 @@ pub fn read_targets<T: AsRef<Path>>(
         Naming::Absent
     };
 
-    // Optimization: Stream rows and group adjacent ones instead of loading everything into memory
+    // Stream rows and group adjacent ones instead of loading everything into memory
     let mut elution_groups = Vec::new();
-    let mut current_group: Vec<DiannLibraryRow> = Vec::with_capacity(20);
     // Reuse buffer for fragment labels to avoid allocation per group
     let mut buffers = ParsingBuffers {
         fragment_labels: Vec::with_capacity(20),
     };
-
     let mut group_id = 0;
+    // The open group: its first row and, when admitted, all its rows.
+    let mut open: Option<(DiannLibraryRow, Option<Vec<DiannLibraryRow>>)> = None;
+    let mut close = |open: (DiannLibraryRow, Option<Vec<DiannLibraryRow>>),
+                     group_id: u64|
+     -> Result<(), DiannReadingError> {
+        if let (_, Some(rows)) = open {
+            elution_groups.push(parse_precursor_group(
+                group_id,
+                naming,
+                &rows,
+                &mut buffers,
+            )?);
+        }
+        Ok(())
+    };
 
     for result in rdr.deserialize() {
         let row: DiannLibraryRow = result?;
-
-        if let Some(last_row) = current_group.first()
-            && !row.is_same_precursor(last_row)
+        if open
+            .as_ref()
+            .is_some_and(|(first, _)| !row.is_same_precursor(first))
         {
-            // New group found, parse the collected group
-            let eg = parse_precursor_group(group_id, naming, &current_group, &mut buffers)?;
-            elution_groups.push(eg);
-
-            // Start new group
+            close(open.take().expect("checked above"), group_id)?;
             group_id += 1;
-            current_group.clear();
         }
-
-        current_group.push(row);
+        match &mut open {
+            Some((_, Some(rows))) => rows.push(row),
+            Some((_, None)) => {}
+            None => {
+                let rt = RtCoordinate::seconds(row.rt_seconds());
+                let admitted = scope.admits_precursor(row.precursor_mz, Some(rt));
+                open = Some((row.clone(), admitted.then(|| vec![row])));
+            }
+        }
     }
-
-    // Process the last group
-    if !current_group.is_empty() {
-        let eg = parse_precursor_group(group_id, naming, &current_group, &mut buffers)?;
-        elution_groups.push(eg);
+    if let Some(open) = open {
+        close(open, group_id)?;
     }
 
     info!("Parsed {} elution groups", elution_groups.len());
@@ -411,9 +416,7 @@ fn parse_precursor_group(
     let first_row = &rows[0];
     let mobility = first_row.ion_mobility as f32;
 
-    // In diann retention times are usually in either biognosys-iRT times (which is loosely minutes)
-    // or actual minutes - either way we convert to seconds here
-    let rt_seconds = first_row.tr_recalibrated as f32 * 60.0;
+    let rt_seconds = first_row.rt_seconds();
     let precursor_mz = first_row.precursor_mz;
     let precursor_charge: u8 =
         first_row
@@ -521,10 +524,14 @@ fn parse_precursor_group(
 }
 
 /// Read a DIA-NN spectral library from a parquet file (DiaNN 2.2+ format)
+///
+/// Batches are streamed and only the current precursor group is carried
+/// across them. A group is decided on its first row; only an admitted group's
+/// transitions are kept.
 pub fn read_parquet_library_file<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, DiannReadingError> {
-    use arrow::record_batch::RecordBatch;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     let file_handle = std::fs::File::open(file.as_ref())?;
@@ -532,6 +539,13 @@ pub fn read_parquet_library_file<T: AsRef<Path>>(
     let builder = ParquetRecordBatchReaderBuilder::try_new(file_handle).map_err(|e| {
         DiannReadingError::Parquet(format!("Failed to create parquet reader: {}", e))
     })?;
+    // Optional: absent from libraries written by other tools (the Carafe
+    // fixture has no such column), which then fall back to minted ids.
+    let naming = if builder.schema().column_with_name("Precursor.Id").is_some() {
+        Naming::Present
+    } else {
+        Naming::Absent
+    };
 
     let reader = builder.build().map_err(|e| {
         DiannReadingError::Parquet(format!("Failed to build parquet reader: {}", e))
@@ -542,190 +556,54 @@ pub fn read_parquet_library_file<T: AsRef<Path>>(
         file.as_ref().display()
     );
 
-    // Read all batches
-    let mut all_batches: Vec<RecordBatch> = Vec::new();
-    for batch_result in reader {
-        let batch = batch_result
-            .map_err(|e| DiannReadingError::Parquet(format!("Failed to read batch: {}", e)))?;
-        all_batches.push(batch);
-    }
-
-    if all_batches.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Helper function to extract columns from batches
-    fn get_string_column(
-        batches: &[RecordBatch],
-        column_name: &str,
-    ) -> Result<Vec<String>, DiannReadingError> {
-        let mut result = Vec::new();
-        for batch in batches {
-            let column = batch.column_by_name(column_name).ok_or_else(|| {
-                DiannReadingError::Arrow(format!("Column {} not found", column_name))
-            })?;
-
-            // Try LargeStringArray first (common in parquet files)
-            if let Some(large_string_array) = column.as_any().downcast_ref::<LargeStringArray>() {
-                result.extend(
-                    large_string_array
-                        .iter()
-                        .map(|s| s.unwrap_or("").to_string()),
-                );
-            } else if let Some(string_array) = column.as_any().downcast_ref::<StringArray>() {
-                result.extend(string_array.iter().map(|s| s.unwrap_or("").to_string()));
-            } else {
-                return Err(DiannReadingError::Arrow(format!(
-                    "Column {} is not a string array",
-                    column_name
-                )));
-            }
-        }
-        Ok(result)
-    }
-
-    fn get_float_column(
-        batches: &[RecordBatch],
-        column_name: &str,
-    ) -> Result<Vec<f32>, DiannReadingError> {
-        let mut result = Vec::new();
-        for batch in batches {
-            let column = batch.column_by_name(column_name).ok_or_else(|| {
-                DiannReadingError::Arrow(format!("Column {} not found", column_name))
-            })?;
-            // Carafe/pandas emit float32; DIA-NN sometimes float64. Accept both.
-            if let Some(float_array) = column.as_any().downcast_ref::<Float32Array>() {
-                result.extend(float_array.iter().map(|v| v.unwrap_or(0.0)));
-            } else if let Some(float_array) = column.as_any().downcast_ref::<Float64Array>() {
-                result.extend(float_array.iter().map(|v| v.unwrap_or(0.0) as f32));
-            } else {
-                return Err(DiannReadingError::Arrow(format!(
-                    "Column {} is not a float array",
-                    column_name
-                )));
-            }
-        }
-        Ok(result)
-    }
-
-    fn get_int_column(
-        batches: &[RecordBatch],
-        column_name: &str,
-    ) -> Result<Vec<i64>, DiannReadingError> {
-        let mut result = Vec::new();
-        for batch in batches {
-            let column = batch.column_by_name(column_name).ok_or_else(|| {
-                DiannReadingError::Arrow(format!("Column {} not found", column_name))
-            })?;
-            // Carafe/pandas emit int32; DIA-NN sometimes int64. Accept both.
-            if let Some(int_array) = column.as_any().downcast_ref::<Int64Array>() {
-                result.extend(int_array.iter().map(|v| v.unwrap_or(0)));
-            } else if let Some(int_array) = column.as_any().downcast_ref::<Int32Array>() {
-                result.extend(int_array.iter().map(|v| v.unwrap_or(0) as i64));
-            } else {
-                return Err(DiannReadingError::Arrow(format!(
-                    "Column {} is not an int array",
-                    column_name
-                )));
-            }
-        }
-        Ok(result)
-    }
-
-    // Extract all columns
-    let modified_sequences = get_string_column(&all_batches, "Modified.Sequence")?;
-    let stripped_sequences = get_string_column(&all_batches, "Stripped.Sequence")?;
-    let precursor_charges = get_int_column(&all_batches, "Precursor.Charge")?;
-    let rts = get_float_column(&all_batches, "RT")?;
-    let ims = get_float_column(&all_batches, "IM")?;
-    let precursor_mzs = get_float_column(&all_batches, "Precursor.Mz")?;
-    let product_mzs = get_float_column(&all_batches, "Product.Mz")?;
-    let relative_intensities = get_float_column(&all_batches, "Relative.Intensity")?;
-    let fragment_types = get_string_column(&all_batches, "Fragment.Type")?;
-    let fragment_charges = get_int_column(&all_batches, "Fragment.Charge")?;
-    let fragment_numbers = get_int_column(&all_batches, "Fragment.Series.Number")?;
-    let fragment_loss_types = get_string_column(&all_batches, "Fragment.Loss.Type")?;
-    let protein_groups = get_string_column(&all_batches, "Protein.Group")?;
-    // Optional: absent from libraries written by other tools (the Carafe
-    // fixture has no such column), which then fall back to minted ids.
-    let precursor_ids = get_string_column(&all_batches, "Precursor.Id").ok();
-    let naming = if precursor_ids.is_some() {
-        Naming::Present
-    } else {
-        Naming::Absent
-    };
-    let decoys = get_int_column(&all_batches, "Decoy")?;
-
-    let num_rows = modified_sequences.len();
-
-    // Create column data struct
-    let columns = ParquetColumnData {
-        modified_sequences: &modified_sequences,
-        stripped_sequences: &stripped_sequences,
-        precursor_charges: &precursor_charges,
-        rts: &rts,
-        ims: &ims,
-        precursor_mzs: &precursor_mzs,
-        product_mzs: &product_mzs,
-        relative_intensities: &relative_intensities,
-        fragment_types: &fragment_types,
-        fragment_charges: &fragment_charges,
-        fragment_numbers: &fragment_numbers,
-        fragment_loss_types: &fragment_loss_types,
-        protein_groups: &protein_groups,
-        decoys: &decoys,
-        precursor_ids: precursor_ids.as_deref(),
-    };
-
-    // Group fragments by precursor (same logic as TSV reader)
     let mut elution_groups = Vec::new();
-    let mut current_group_indices = Vec::new();
     let mut buffers = ParsingBuffers {
         fragment_labels: Vec::with_capacity(20),
     };
     let mut group_id = 0;
-
-    for i in 0..num_rows {
-        let is_new_precursor = if let Some(&last_idx) = current_group_indices.last() {
-            columns.modified_sequences[i] != columns.modified_sequences[last_idx]
-                || columns.precursor_mzs[i] != columns.precursor_mzs[last_idx]
-                || columns.precursor_charges[i] != columns.precursor_charges[last_idx]
-                || columns.rts[i] != columns.rts[last_idx]
-                || columns.ims[i] != columns.ims[last_idx]
-                || columns.protein_groups[i] != columns.protein_groups[last_idx]
-                || columns.decoys[i] != columns.decoys[last_idx]
-        } else {
-            false
-        };
-
-        if is_new_precursor {
-            // Parse the collected group
-            let eg = parse_precursor_group_from_parquet(
+    // The open group: its precursor cells and, when admitted, its transitions.
+    let mut open: Option<(ParquetPrecursor, Option<Vec<ParquetTransition>>)> = None;
+    let mut close = |open: (ParquetPrecursor, Option<Vec<ParquetTransition>>),
+                     group_id: u64|
+     -> Result<(), DiannReadingError> {
+        if let (precursor, Some(transitions)) = open {
+            elution_groups.push(parse_precursor_group_from_parquet(
                 group_id,
                 naming,
-                &current_group_indices,
-                &columns,
+                &precursor,
+                &transitions,
                 &mut buffers,
-            )?;
-            elution_groups.push(eg);
-
-            group_id += 1;
-            current_group_indices.clear();
+            )?);
         }
+        Ok(())
+    };
 
-        current_group_indices.push(i);
+    for batch_result in reader {
+        let batch = batch_result
+            .map_err(|e| DiannReadingError::Parquet(format!("Failed to read batch: {}", e)))?;
+        let columns = BatchColumns::of(&batch)?;
+        for row in 0..batch.num_rows() {
+            let precursor = columns.precursor(row);
+            if open
+                .as_ref()
+                .is_some_and(|(open, _)| !open.is_same_precursor(&precursor))
+            {
+                close(open.take().expect("checked above"), group_id)?;
+                group_id += 1;
+            }
+            let (_, transitions) = open.get_or_insert_with(|| {
+                // RT is in minutes in parquet format, convert to seconds
+                let rt = RtCoordinate::seconds(precursor.rt * 60.0);
+                let admitted = scope.admits_precursor(f64::from(precursor.mz), Some(rt));
+                (precursor, admitted.then(Vec::new))
+            });
+            if let Some(transitions) = transitions {
+                transitions.push(columns.transition(row));
+            }
+        }
     }
-
-    // Process the last group
-    if !current_group_indices.is_empty() {
-        let eg = parse_precursor_group_from_parquet(
-            group_id,
-            naming,
-            &current_group_indices,
-            &columns,
-            &mut buffers,
-        )?;
-        elution_groups.push(eg);
+    if let Some(open) = open {
+        close(open, group_id)?;
     }
 
     info!(
@@ -735,55 +613,267 @@ pub fn read_parquet_library_file<T: AsRef<Path>>(
     Ok(elution_groups)
 }
 
+/// The cells of a Parquet row that name its precursor.
+struct ParquetPrecursor {
+    modified_sequence: String,
+    stripped_sequence: String,
+    charge: i64,
+    rt: f32,
+    im: f32,
+    mz: f32,
+    protein_group: String,
+    decoy: i64,
+    /// DIA-NN 2.2 names the precursor in `Precursor.Id`. `None` when the file
+    /// has no such column, which is the minted-id fallback.
+    id: Option<String>,
+}
+
+impl ParquetPrecursor {
+    fn is_same_precursor(&self, other: &Self) -> bool {
+        self.modified_sequence == other.modified_sequence
+            && self.mz == other.mz
+            && self.charge == other.charge
+            && self.rt == other.rt
+            && self.im == other.im
+            && self.protein_group == other.protein_group
+            && self.decoy == other.decoy
+    }
+}
+
+/// The cells of a Parquet row that describe one transition.
+struct ParquetTransition {
+    product_mz: f32,
+    relative_intensity: f32,
+    fragment_type: String,
+    fragment_charge: i64,
+    fragment_number: i64,
+    loss_type: String,
+}
+
+/// A float column; Carafe/pandas emit float32, DIA-NN sometimes float64.
+enum FloatColumn<'a> {
+    F32(&'a Float32Array),
+    F64(&'a Float64Array),
+}
+
+/// An int column; Carafe/pandas emit int32, DIA-NN sometimes int64.
+enum IntColumn<'a> {
+    I32(&'a Int32Array),
+    I64(&'a Int64Array),
+}
+
+/// A string column, large (common in parquet files) or plain.
+enum StringColumn<'a> {
+    Large(&'a LargeStringArray),
+    Plain(&'a StringArray),
+}
+
+fn column<'a>(
+    batch: &'a arrow::record_batch::RecordBatch,
+    name: &str,
+) -> Result<&'a dyn Array, DiannReadingError> {
+    batch
+        .column_by_name(name)
+        .map(|column| column.as_ref())
+        .ok_or_else(|| DiannReadingError::Arrow(format!("Column {} not found", name)))
+}
+
+impl<'a> FloatColumn<'a> {
+    fn of(
+        batch: &'a arrow::record_batch::RecordBatch,
+        name: &str,
+    ) -> Result<Self, DiannReadingError> {
+        let column = column(batch, name)?.as_any();
+        if let Some(array) = column.downcast_ref::<Float32Array>() {
+            Ok(Self::F32(array))
+        } else if let Some(array) = column.downcast_ref::<Float64Array>() {
+            Ok(Self::F64(array))
+        } else {
+            Err(DiannReadingError::Arrow(format!(
+                "Column {} is not a float array",
+                name
+            )))
+        }
+    }
+
+    /// Null reads as zero.
+    fn get(&self, row: usize) -> f32 {
+        match self {
+            Self::F32(array) if array.is_valid(row) => array.value(row),
+            Self::F64(array) if array.is_valid(row) => array.value(row) as f32,
+            _ => 0.0,
+        }
+    }
+}
+
+impl<'a> IntColumn<'a> {
+    fn of(
+        batch: &'a arrow::record_batch::RecordBatch,
+        name: &str,
+    ) -> Result<Self, DiannReadingError> {
+        let column = column(batch, name)?.as_any();
+        if let Some(array) = column.downcast_ref::<Int64Array>() {
+            Ok(Self::I64(array))
+        } else if let Some(array) = column.downcast_ref::<Int32Array>() {
+            Ok(Self::I32(array))
+        } else {
+            Err(DiannReadingError::Arrow(format!(
+                "Column {} is not an int array",
+                name
+            )))
+        }
+    }
+
+    /// Null reads as zero.
+    fn get(&self, row: usize) -> i64 {
+        match self {
+            Self::I32(array) if array.is_valid(row) => i64::from(array.value(row)),
+            Self::I64(array) if array.is_valid(row) => array.value(row),
+            _ => 0,
+        }
+    }
+}
+
+impl<'a> StringColumn<'a> {
+    fn of(
+        batch: &'a arrow::record_batch::RecordBatch,
+        name: &str,
+    ) -> Result<Self, DiannReadingError> {
+        let column = column(batch, name)?.as_any();
+        if let Some(array) = column.downcast_ref::<LargeStringArray>() {
+            Ok(Self::Large(array))
+        } else if let Some(array) = column.downcast_ref::<StringArray>() {
+            Ok(Self::Plain(array))
+        } else {
+            Err(DiannReadingError::Arrow(format!(
+                "Column {} is not a string array",
+                name
+            )))
+        }
+    }
+
+    /// Null reads as empty.
+    fn get(&self, row: usize) -> &'a str {
+        match self {
+            Self::Large(array) if array.is_valid(row) => array.value(row),
+            Self::Plain(array) if array.is_valid(row) => array.value(row),
+            _ => "",
+        }
+    }
+}
+
+/// One record batch's columns, read row by row without copying them out.
+struct BatchColumns<'a> {
+    modified_sequences: StringColumn<'a>,
+    stripped_sequences: StringColumn<'a>,
+    precursor_charges: IntColumn<'a>,
+    rts: FloatColumn<'a>,
+    ims: FloatColumn<'a>,
+    precursor_mzs: FloatColumn<'a>,
+    product_mzs: FloatColumn<'a>,
+    relative_intensities: FloatColumn<'a>,
+    fragment_types: StringColumn<'a>,
+    fragment_charges: IntColumn<'a>,
+    fragment_numbers: IntColumn<'a>,
+    fragment_loss_types: StringColumn<'a>,
+    protein_groups: StringColumn<'a>,
+    decoys: IntColumn<'a>,
+    precursor_ids: Option<StringColumn<'a>>,
+}
+
+impl<'a> BatchColumns<'a> {
+    fn of(batch: &'a arrow::record_batch::RecordBatch) -> Result<Self, DiannReadingError> {
+        Ok(Self {
+            modified_sequences: StringColumn::of(batch, "Modified.Sequence")?,
+            stripped_sequences: StringColumn::of(batch, "Stripped.Sequence")?,
+            precursor_charges: IntColumn::of(batch, "Precursor.Charge")?,
+            rts: FloatColumn::of(batch, "RT")?,
+            ims: FloatColumn::of(batch, "IM")?,
+            precursor_mzs: FloatColumn::of(batch, "Precursor.Mz")?,
+            product_mzs: FloatColumn::of(batch, "Product.Mz")?,
+            relative_intensities: FloatColumn::of(batch, "Relative.Intensity")?,
+            fragment_types: StringColumn::of(batch, "Fragment.Type")?,
+            fragment_charges: IntColumn::of(batch, "Fragment.Charge")?,
+            fragment_numbers: IntColumn::of(batch, "Fragment.Series.Number")?,
+            fragment_loss_types: StringColumn::of(batch, "Fragment.Loss.Type")?,
+            protein_groups: StringColumn::of(batch, "Protein.Group")?,
+            decoys: IntColumn::of(batch, "Decoy")?,
+            precursor_ids: StringColumn::of(batch, "Precursor.Id").ok(),
+        })
+    }
+
+    fn precursor(&self, row: usize) -> ParquetPrecursor {
+        ParquetPrecursor {
+            modified_sequence: self.modified_sequences.get(row).to_owned(),
+            stripped_sequence: self.stripped_sequences.get(row).to_owned(),
+            charge: self.precursor_charges.get(row),
+            rt: self.rts.get(row),
+            im: self.ims.get(row),
+            mz: self.precursor_mzs.get(row),
+            protein_group: self.protein_groups.get(row).to_owned(),
+            decoy: self.decoys.get(row),
+            id: self
+                .precursor_ids
+                .as_ref()
+                .map(|ids| ids.get(row).to_owned()),
+        }
+    }
+
+    fn transition(&self, row: usize) -> ParquetTransition {
+        ParquetTransition {
+            product_mz: self.product_mzs.get(row),
+            relative_intensity: self.relative_intensities.get(row),
+            fragment_type: self.fragment_types.get(row).to_owned(),
+            fragment_charge: self.fragment_charges.get(row),
+            fragment_number: self.fragment_numbers.get(row),
+            loss_type: self.fragment_loss_types.get(row).to_owned(),
+        }
+    }
+}
+
 fn parse_precursor_group_from_parquet(
     id: u64,
     naming: Naming,
-    indices: &[usize],
-    columns: &ParquetColumnData,
+    precursor: &ParquetPrecursor,
+    transitions: &[ParquetTransition],
     buffers: &mut ParsingBuffers,
 ) -> Result<(OwnedTarget<IonAnnot>, PrecursorExtras), DiannPrecursorParsingError> {
-    if indices.is_empty() {
-        error!("Empty precursor group encountered on {id}");
-        return Err(DiannPrecursorParsingError::Other);
-    }
-
-    let first_idx = indices[0];
-    let mobility = columns.ims[first_idx];
-
+    let mobility = precursor.im;
     // RT is in minutes in parquet format, convert to seconds
-    let rt_seconds = columns.rts[first_idx] * 60.0;
-    let precursor_mz = columns.precursor_mzs[first_idx] as f64;
-    let precursor_charge: u8 = columns.precursor_charges[first_idx].try_into().map_err(
-        |e: std::num::TryFromIntError| {
-            error!("Failed to convert PrecursorCharge to u8: {:?}", e);
-            DiannPrecursorParsingError::IonOverCapacity
-        },
-    )?;
+    let rt_seconds = precursor.rt * 60.0;
+    let precursor_mz = f64::from(precursor.mz);
+    let precursor_charge: u8 =
+        precursor
+            .charge
+            .try_into()
+            .map_err(|e: std::num::TryFromIntError| {
+                error!("Failed to convert PrecursorCharge to u8: {:?}", e);
+                DiannPrecursorParsingError::IonOverCapacity
+            })?;
 
     // Extract fragment information
-    let mut fragment_mzs = Vec::with_capacity(indices.len());
+    let mut fragment_mzs = Vec::with_capacity(transitions.len());
     buffers.fragment_labels.clear();
-    let mut rel_intensities = Vec::with_capacity(indices.len());
+    let mut rel_intensities = Vec::with_capacity(transitions.len());
     let mut unknown_ions = UnknownIonCounter::default();
 
-    for (i, &idx) in indices.iter().enumerate() {
-        let fragment_mz = columns.product_mzs[idx] as f64;
+    for (i, transition) in transitions.iter().enumerate() {
+        let fragment_mz = f64::from(transition.product_mz);
         let frag_charge: u8 =
-            columns.fragment_charges[idx]
+            transition
+                .fragment_charge
                 .try_into()
                 .map_err(|e: std::num::TryFromIntError| {
                     error!("Failed to convert FragmentCharge to u8: {:?}", e);
                     DiannPrecursorParsingError::IonOverCapacity
                 })?;
-        let rel_intensity = columns.relative_intensities[idx];
+        let rel_intensity = transition.relative_intensity;
 
         // Check for loss type - warn if not "noloss" or "unknown"
-        if columns.fragment_loss_types[idx] != "noloss"
-            && columns.fragment_loss_types[idx] != "unknown"
-        {
+        if transition.loss_type != "noloss" && transition.loss_type != "unknown" {
             warn!(
                 "Unsupported fragment loss type '{}' at row {}; falling back to calling it an unknown ion",
-                columns.fragment_loss_types[idx], i
+                transition.loss_type, i
             );
 
             let ion_annot = unknown_ions
@@ -795,7 +885,7 @@ fn parse_precursor_group_from_parquet(
             continue;
         }
 
-        let frag_char = columns.fragment_types[idx].chars().next().ok_or_else(|| {
+        let frag_char = transition.fragment_type.chars().next().ok_or_else(|| {
             error!(
                 "Empty FragmentType at row {}; cannot parse ion annotation",
                 i
@@ -803,10 +893,10 @@ fn parse_precursor_group_from_parquet(
             DiannPrecursorParsingError::EmptyIonString
         })?;
 
-        let frag_num = columns.fragment_numbers[idx].try_into().map_err(|_| {
+        let frag_num = transition.fragment_number.try_into().map_err(|_| {
             error!(
                 "Invalid fragment number (I expect all of then < 255): {}",
-                columns.fragment_numbers[idx]
+                transition.fragment_number
             );
             DiannPrecursorParsingError::IonOverCapacity
         })?;
@@ -819,7 +909,7 @@ fn parse_precursor_group_from_parquet(
         rel_intensities.push((ion_annot, rel_intensity));
     }
 
-    let is_decoy = match columns.decoys[first_idx] {
+    let is_decoy = match precursor.decoy {
         0 => false,
         1 => true,
         other => {
@@ -830,22 +920,18 @@ fn parse_precursor_group_from_parquet(
 
     let precursor_extras = PrecursorExtras {
         analyte: crate::chemistry::analyte::Analyte::from_sequence_fields(
-            &columns.modified_sequences[first_idx],
-            &columns.stripped_sequences[first_idx],
+            &precursor.modified_sequence,
+            &precursor.stripped_sequence,
         )
         .map_err(DiannPrecursorParsingError::Chemistry)?,
-        entry_name: columns.precursor_ids.map(|ids| ids[first_idx].clone()),
-        protein_id: columns.protein_groups[first_idx].clone(),
+        entry_name: precursor.id.clone(),
+        protein_id: precursor.protein_group.clone(),
         is_decoy,
         relative_intensities: rel_intensities,
     };
 
     let eg = OwnedTarget::builder()
-        .id(naming.id_for(
-            id,
-            columns.precursor_ids.map(|ids| ids[first_idx].as_str()),
-            &columns.modified_sequences[first_idx],
-        )?)
+        .id(naming.id_for(id, precursor.id.as_deref(), &precursor.modified_sequence)?)
         .mobility_ook0(mobility)
         .rt_value(rt_seconds)
         .fragment_labels(buffers.fragment_labels.as_slice().into())
@@ -886,7 +972,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
 
         // Both named: the file's own names reach the targets.
         let ok = write(&with_names.replace("{second_id}", "AAAAAAALQAK2"));
-        let egs = read_targets(ok.path()).expect("a fully named library loads");
+        let egs = read_targets(ok.path(), &mut LibraryScope::default())
+            .expect("a fully named library loads");
         assert_eq!(egs.len(), 2);
         assert_eq!(egs[1].0.id(), SourceId::Text("AAAAAAALQAK2"));
 
@@ -894,7 +981,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
         let blank = write(&with_names.replace("{second_id}", ""));
         assert!(
             matches!(
-                read_targets(blank.path()),
+                read_targets(blank.path(), &mut LibraryScope::default()),
                 Err(DiannReadingError::PrecursorParsing(
                     DiannPrecursorParsingError::UnnamedPrecursor
                 ))
@@ -911,7 +998,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("tests")
             .join("diann_io_files")
             .join("sample_lib.txt");
-        let egs = read_targets(path).expect("reads");
+        let egs = read_targets(path, &mut LibraryScope::default()).expect("reads");
         assert_eq!(egs.len(), 2, "fixture should hold two precursors");
         for (i, (eg, _)) in egs.iter().enumerate() {
             assert_eq!(eg.id(), SourceId::Numeric(i as u64));
@@ -946,7 +1033,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_lib.txt");
 
-        let result = read_targets(file_path);
+        let result = read_targets(file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read library file: {:?}",
@@ -988,7 +1075,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_lib.txt");
 
-        let mut elution_groups = read_targets(file_path).expect("Failed to read library");
+        let mut elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
         elution_groups.sort_by(|a, b| a.0.rt_seconds().partial_cmp(&b.0.rt_seconds()).unwrap());
 
         // More specific assertions if we can identify groups by ID or other means:
@@ -1027,7 +1115,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_lib.txt");
 
-        let _elution_groups = read_targets(file_path).expect("Failed to read library");
+        let _elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
         // TODO ... implement the actual assertions
     }
 
@@ -1047,7 +1136,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
         );
 
         // This test mainly checks that the name aliases wotk correctly
-        let _elution_groups = read_targets(file_path).expect("Failed to read library");
+        let _elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
     }
 
     #[test]
@@ -1070,7 +1160,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_pq_speclib.parquet");
 
-        let result = read_parquet_library_file(file_path);
+        let result = read_parquet_library_file(file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read parquet library file: {:?}",
@@ -1113,7 +1203,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("carafe_pq_speclib.parquet");
 
-        let result = read_parquet_library_file(file_path);
+        let result = read_parquet_library_file(file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read Carafe parquet library file: {:?}",

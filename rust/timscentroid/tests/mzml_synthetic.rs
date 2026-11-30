@@ -71,8 +71,17 @@ fn metadata_probe_matches_the_index_hull() {
         Some((380.0, 382.0)),
         &[(300.0, 10.0)],
     );
-    let with_warm_up =
-        synthetic_dia_mzml().replacen("<spectrum ", &format!("{warm_up}<spectrum "), 1);
+    // The warm-up takes index 0, so every later spectrum shifts by one: the
+    // index is read back through the mzML offset index, which must match.
+    let mut shifted =
+        synthetic_dia_mzml().replace(r#"<spectrumList count="5">"#, r#"<spectrumList count="6">"#);
+    for index in (0..5).rev() {
+        shifted = shifted.replace(
+            &format!(r#"<spectrum index="{index}""#),
+            &format!(r#"<spectrum index="{}""#, index + 1),
+        );
+    }
+    let with_warm_up = shifted.replacen("<spectrum ", &format!("{warm_up}<spectrum "), 1);
     std::fs::write(&path, with_warm_up).unwrap();
     let probed = timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).unwrap();
     let index = from_mzml_file(&path, &cfg).unwrap();

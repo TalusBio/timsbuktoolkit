@@ -430,6 +430,15 @@ fn speclib_from_uri(
     })
 }
 
+/// How the main library is read again when a later input needs a wider
+/// precursor filter.
+enum LibraryReload<'a> {
+    /// From the local file it was first read from.
+    File(std::path::PathBuf),
+    /// By running the prediction that produced it again.
+    Predict(&'a build_library::ResolvedPrediction),
+}
+
 /// Read a library again from the local copy the run already holds, under a
 /// wider precursor filter. Remote libraries were downloaded once; this reads
 /// that download, not the remote.
@@ -545,22 +554,21 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         config.analysis.decoy_strategy
     );
     info!("Unannotated peaks: {}", config.analysis.unannotated_peaks);
-    // Only libraries read from a file are filtered: a predicted library is
-    // built in memory without a load policy. The first input decides the
-    // filter; later inputs are checked against it in the loop below.
+    // The first input decides the precursor filter every library is read
+    // through, predicted or from a file; later inputs are checked against it
+    // in the loop below.
     let padding = library_filter::Padding::from_quad_tolerance(&config.analysis.tolerance.quad);
     // The probed first input is loaded as resolved, so a file the probe had
     // to stage whole (a remote mzML) is not fetched again.
-    let (precursor, mut first_input) = match (&validated.library, validated.raw_inputs.first()) {
-        (LibrarySource::File(_) | LibrarySource::Build { .. }, Some(first)) => {
+    let (precursor, mut first_input) = match validated.raw_inputs.first() {
+        Some(first) => {
             let probed = library_filter::probe_input(first, &backend);
             (
                 library_filter::initial_filter(probed.range, padding),
                 probed.input,
             )
         }
-        (LibrarySource::File(_) | LibrarySource::Build { .. }, None)
-        | (LibrarySource::Fasta(_), _) => (PrecursorFilter::Unrestricted, None),
+        None => (PrecursorFilter::Unrestricted, None),
     };
     let mut load_policy = timsseek::LoadPolicy {
         decoys: config.analysis.decoy_strategy,
@@ -574,9 +582,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         LibrarySource::Fasta(_) => TimedStep::begin_deferred("Predicting speclib"),
         LibrarySource::Build { .. } => TimedStep::begin_deferred("Building speclib"),
     };
-    // `speclib_path` is the local file a reload reads again; `None` for a
-    // predicted library, which is never filtered and never reloaded.
-    let (mut speclib, _speclib_td, provenance, speclib_path) = match &validated.library {
+    let (mut speclib, _speclib_td, provenance, speclib_reload) = match &validated.library {
         LibrarySource::File(uri) => {
             info!("Building database from speclib URI {uri}");
             let loaded = speclib_from_uri(uri, load_policy, config.sequences.is_some())?;
@@ -591,24 +597,29 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 loaded.library,
                 loaded.tempdir,
                 None,
-                Some(loaded.local_path),
+                LibraryReload::File(loaded.local_path),
             )
         }
         LibrarySource::Fasta(_) => {
             let prediction = resolved_prediction
                 .as_ref()
                 .expect("FASTA source has resolved prediction settings");
-            let predicted =
-                build_library::predict_in_memory(prediction, config.analysis.decoy_strategy)?;
+            let predicted = build_library::predict_in_memory(
+                prediction,
+                load_policy.decoys,
+                load_policy.precursor,
+            )?;
+            let provenance = predicted.provenance.to_json();
             (
                 predicted.library,
                 None,
-                Some(predicted.provenance.to_json()),
-                None,
+                Some(provenance),
+                LibraryReload::Predict(prediction),
             )
         }
-        // Written and then read back rather than kept in the arena, so the
-        // library the next run opens is the one this run searched.
+        // Written whole and then read back through the filter rather than kept
+        // in the arena, so the file serves later runs whatever their inputs, and
+        // the library the next run opens is the one this run searched.
         LibrarySource::Build { out, fasta } => {
             build_library::run(&build_library::resolve_search_build(
                 out.clone(),
@@ -621,7 +632,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 loaded.library,
                 loaded.tempdir,
                 None,
-                Some(loaded.local_path),
+                LibraryReload::File(loaded.local_path),
             )
         }
     };
@@ -660,8 +671,6 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
 
     run_report.load_speclib_ms = load_speclib_ms;
     run_report.load_calib_lib_ms = load_calib_lib_ms;
-    run_report.speclib_entries = speclib.len();
-    run_report.calib_lib_entries = calib_lib.as_ref().map_or(0, |l| l.len());
 
     // A run with no library file is traceable only through the provenance of
     // what it predicted, so the record is rewritten once there is one to add.
@@ -683,32 +692,48 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         );
 
         // The first input set the filter. A later one is probed before its
-        // index loads, and the library is read again only when the filter
+        // index loads, and the libraries are read again only when the filter
         // misses part of its range. An unfiltered library serves every input.
         // A probed input is loaded as resolved, reusing what the probe staged.
-        let (reload, probed_input) = match (idx, load_policy.precursor, speclib_path.as_deref()) {
-            (0, _, _) => (None, first_input.take()),
-            (_, PrecursorFilter::Unrestricted, _) | (_, _, None) => (None, None),
-            (_, current @ PrecursorFilter::Within(_), Some(path)) => {
+        let (wider, probed_input) = match (idx, load_policy.precursor) {
+            (0, _) => (None, first_input.take()),
+            (_, PrecursorFilter::Unrestricted) => (None, None),
+            (_, current @ PrecursorFilter::Within(_)) => {
                 let probed = library_filter::probe_input(raw_uri, &backend);
-                let reload = match library_filter::coverage(current, probed.range, padding) {
+                let wider = match library_filter::coverage(current, probed.range, padding) {
                     library_filter::Coverage::Covered => {
                         info!("Library precursor filter covers {raw_uri}; reusing the library");
                         None
                     }
-                    library_filter::Coverage::Reload(wider) => Some((path, wider)),
+                    library_filter::Coverage::Reload(wider) => Some(wider),
                 };
-                (reload, probed.input)
+                (wider, probed.input)
             }
         };
-        if let Some((path, wider)) = reload {
+        if let Some(wider) = wider {
             info!(
                 "Library precursor filter misses part of {raw_uri}; reloading the library under \
                  {wider:?}"
             );
             load_policy.precursor = wider;
-            speclib = reload_library(path, load_policy)?;
+            // Dropped first: holding the old arena while the wider one loads
+            // would need both in memory at once.
+            drop(speclib);
+            speclib = match &speclib_reload {
+                LibraryReload::File(path) => reload_library(path, load_policy)?,
+                LibraryReload::Predict(prediction) => {
+                    let predicted = build_library::predict_in_memory(
+                        prediction,
+                        load_policy.decoys,
+                        load_policy.precursor,
+                    )?;
+                    config.library_provenance = Some(predicted.provenance.to_json());
+                    write_config_used(&config, &config_output_path)?;
+                    predicted.library
+                }
+            };
             if let Some(calib_path) = calib_lib_path.as_deref() {
+                drop(calib_lib.take());
                 calib_lib = Some(reload_library(calib_path, load_policy)?);
             }
             trace_selection = read_trace_selection(&config, &speclib)?;
@@ -811,8 +836,14 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     }
 
     // Read off the library the last input searched: a reload under a wider
-    // precursor filter can change library-wide decisions.
+    // precursor filter changes its rows and can change library-wide decisions.
     run_report.scoring_plan = Some(speclib.scoring_plan());
+    run_report.speclib_entries = speclib.len();
+    run_report.calib_lib_entries = calib_lib.as_ref().map_or(0, |l| l.len());
+    run_report.speclib_precursor_mz_range = match speclib.scope().filter {
+        PrecursorFilter::Unrestricted => None,
+        PrecursorFilter::Within(range) => Some([range.start(), range.end()]),
+    };
     run_report.calibration_scoring_plan = calib_lib.as_ref().map(|library| library.scoring_plan());
     let finalize_step = TimedStep::begin("Finalize run");
     // Must happen before serialization so the report self-describes where to

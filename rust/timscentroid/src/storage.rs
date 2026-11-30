@@ -598,6 +598,7 @@ impl StorageProvider {
     pub(crate) fn read_parquet_peaks<T: crate::rt_mapping::RTIndex>(
         &self,
         path: &str,
+        layout: crate::indexing::MobilityLayout,
     ) -> Result<crate::indexing::PeakColumns<T>, SerializationError> {
         use futures::stream::StreamExt;
         use parquet::arrow::ParquetRecordBatchStreamBuilder;
@@ -619,7 +620,7 @@ impl StorageProvider {
                 .num_rows()
                 .try_into()
                 .unwrap_or(0);
-            let mut columns = crate::indexing::PeakColumns::<T>::with_capacity(total_rows);
+            let mut columns = crate::indexing::PeakColumns::<T>::with_capacity(total_rows, layout);
 
             let mut stream = builder.build()?;
             while let Some(batch_result) = stream.next().await {

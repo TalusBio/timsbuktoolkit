@@ -21,9 +21,6 @@ impl From<timsquery::serde::TargetReadingError> for ViewerError {
         match err {
             timsquery::serde::TargetReadingError::IoError(e) => ViewerError::Io(e),
             timsquery::serde::TargetReadingError::SerdeJsonError(e) => ViewerError::Json(e),
-            timsquery::serde::TargetReadingError::ElutionGroupInputError(e) => {
-                ViewerError::General(format!("Elution group input error: {:?}", e))
-            }
             timsquery::serde::TargetReadingError::UnableToParseElutionGroups => {
                 ViewerError::General("Unable to parse elution groups".to_string())
             }

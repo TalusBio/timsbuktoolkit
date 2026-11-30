@@ -27,6 +27,8 @@ impl PyTarget {
     ///     fragment_mzs: List of fragment m/z values.
     ///     fragment_labels: List of integer labels (one per fragment, same length as fragment_mzs).
     ///     precursor_labels: Isotope offset labels (e.g. [0, 1, -1] for M0, M+1, M-1).
+    // The argument list is the Python constructor's signature.
+    #[allow(clippy::too_many_arguments)]
     #[new]
     #[pyo3(signature = (id, precursor_mz, precursor_charge, rt_seconds, mobility, fragment_mzs, fragment_labels, precursor_labels=None))]
     fn new(

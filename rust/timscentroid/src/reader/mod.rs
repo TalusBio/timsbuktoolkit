@@ -189,20 +189,14 @@ pub trait RawReader: Send + Sync {
     /// [`Self::read`] built the index, or a superset of it, without reading any
     /// peak. `src` holds the files [`Self::range_inputs`] declares.
     ///
-    /// - `Ok(Some(range))`: the reader read it cheaply.
-    /// - `Ok(None)`: this format has no cheap metadata path; the reader does not
-    ///   offer the capability. Callers carry on without the range.
-    /// - `Err`: the reader offers it but the read failed (no DIA windows, a
-    ///   corrupt table). Callers carry on without the range too; it is never a
-    ///   reason to fail a run, since [`Self::read`] reports real damage.
+    /// An `Err` means the read failed (no DIA windows, a corrupt table).
+    /// Callers carry on without the range; it is never a reason to fail a run,
+    /// since [`Self::read`] reports real damage.
     ///
     /// A superset, never a subset: a caller trims the library by it before the
     /// index exists, so a window this misses would drop entries the search
     /// would have scored.
-    fn read_fragmented_range(
-        &self,
-        src: &ResolvedSource,
-    ) -> Result<Option<TupleRange<f64>>, ReadError>;
+    fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError>;
 }
 
 /// Ordered set of backends. First `Yes` wins.
@@ -370,10 +364,7 @@ impl RawReader for BrukerTdfReader {
     /// Ion mobility is irrelevant to the m/z hull, so scan numbers stand in for
     /// 1/K0 and no calibration is read: every ring's m/z vertices are the
     /// windows' own isolation bounds whatever the mobility axis.
-    fn read_fragmented_range(
-        &self,
-        src: &ResolvedSource,
-    ) -> Result<Option<TupleRange<f64>>, ReadError> {
+    fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError> {
         let path = src.entry_path();
         let path_str = path
             .to_str()
@@ -385,10 +376,8 @@ impl RawReader for BrukerTdfReader {
             .map(|quad| QuadrupoleIsolationScheme::from_quad(quad, |scan| scan))
             .collect();
         assert_eq!(schemes.len(), quads.len());
-        let range = fragmented_range_of(&schemes).ok_or_else(|| {
-            ReadError::Build(format!("{path:?} declares no DIA isolation window"))
-        })?;
-        Ok(Some(range))
+        fragmented_range_of(&schemes)
+            .ok_or_else(|| ReadError::Build(format!("{path:?} declares no DIA isolation window")))
     }
 }
 

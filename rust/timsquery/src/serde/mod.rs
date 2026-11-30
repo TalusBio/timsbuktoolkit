@@ -13,7 +13,6 @@ mod spectronaut_io;
 pub use chromatogram_output::*;
 pub use index_serde::*;
 pub use library_file::{
-    ElutionGroupCollection,
     TargetReadingError,
     TargetTable,
     read_targets,

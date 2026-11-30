@@ -141,6 +141,50 @@ const EXPERIMENTAL_PRECURSOR_MZ: mzcv::Curie = mzcv::curie!(MS:1003208);
 const ISOLATION_WINDOW_TARGET_MZ: mzcv::Curie = mzcv::curie!(MS:1000827);
 const RELATED_SPECTRUM_KEYS: mzcv::Curie = mzcv::curie!(MS:1003259);
 
+/// Library attribute (a `MS:1003275|other attribute name` /
+/// `MS:1003276|other attribute value` pair) holding `LO:HI`, the library-RT
+/// extent of the full library a filtered file was cut from, on the axis this
+/// reader stores. [`filter_mzspeclib`] writes it; the reader starts the arena's
+/// RT extent from it, so a filtered file spans what the full one does.
+const LIBRARY_RT_RANGE: &str = "timsseek:library_rt_range";
+
+/// One recorded [`LIBRARY_RT_RANGE`] and the attribute group holding it.
+struct RecordedRtRange {
+    group: u64,
+    range: (f32, f32),
+}
+
+/// Every recorded [`LIBRARY_RT_RANGE`] in the header.
+fn recorded_rt_ranges(header: HeaderView<'_>) -> Result<Vec<RecordedRtRange>, String> {
+    header
+        .attributes()
+        .by_accession(mzcv::curie!(MS:1003275))
+        .filter(|attr| attr.raw_value() == LIBRARY_RT_RANGE)
+        .map(|attr| {
+            let group = attr
+                .group_id()
+                .ok_or_else(|| format!("{LIBRARY_RT_RANGE} has no attribute group"))?;
+            let value = attr
+                .group()
+                .and_then(|group| group.by_accession(mzcv::curie!(MS:1003276)).next())
+                .ok_or_else(|| format!("{LIBRARY_RT_RANGE} has no value"))?;
+            let range = parse_rt_range(value.raw_value()).ok_or_else(|| {
+                format!("{LIBRARY_RT_RANGE} {:?} is not LO:HI", value.raw_value())
+            })?;
+            Ok(RecordedRtRange {
+                group: group.number(),
+                range,
+            })
+        })
+        .collect()
+}
+
+fn parse_rt_range(text: &str) -> Option<(f32, f32)> {
+    let (lower, upper) = text.split_once(':')?;
+    let (lower, upper): (f32, f32) = (lower.parse().ok()?, upper.parse().ok()?);
+    (lower.is_finite() && upper.is_finite() && lower <= upper).then_some((lower, upper))
+}
+
 mod filter;
 pub use filter::{
     FilterCounts,
@@ -219,9 +263,7 @@ fn is_gzip(input: &mut impl BufRead) -> io::Result<bool> {
 
 /// Read a library into a sealed arena.
 ///
-/// Builds the arena directly rather than going through
-/// [`ElutionGroupCollection`](super::library_file::ElutionGroupCollection),
-/// because the decoy groups a library declares have no representation there.
+/// Builds the arena directly, so the decoy groups a library declares reach it.
 pub fn read_mzspeclib_library_file(
     path: &Path,
     policy: LoadPolicy,
@@ -250,6 +292,11 @@ fn read_counting_degradation(
 
     let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
         .with_precursor_filter(policy.precursor);
+    for RecordedRtRange { range, .. } in recorded_rt_ranges(parser.header())
+        .map_err(|e| TargetReadingError::SpeclibParse(format!("mzSpecLib header: {e}")))?
+    {
+        geom = geom.with_recorded_rt_range(range);
+    }
     let mut frag_intens: Vec<f32> = Vec::new();
     let mut spectrum_keys = Vec::new();
     let mut related_keys = HashSet::new();
@@ -271,7 +318,18 @@ fn read_counting_degradation(
         .read_into(&mut record)
         .map_err(|e| TargetReadingError::SpeclibParse(e.to_string()))?
     {
+        // Outside the acquisition: decided on the record, before its peaks are
+        // converted, so a dropped spectrum is never materialized, validated or
+        // counted, and its key never reaches the arena.
         let rt = record_rt(&record, &normalized_axis)?;
+        let precursor_mz = record_precursor_mz(&record)
+            .map_err(|e| {
+                TargetReadingError::SpeclibParse(format!("spectrum {:?}: {e}", record.key()))
+            })?
+            .unwrap_or(0.0);
+        if !geom.admits_precursor(precursor_mz, rt) {
+            continue;
+        }
         let spectrum = record
             .materialize()
             .map_err(|e| TargetReadingError::SpeclibParse(e.to_string()))?;
@@ -285,11 +343,6 @@ fn read_counting_degradation(
         // Dropped here, so the decoy's peaks are never pushed and its group
         // never interns.
         if !policy.decoys.accepts(row.is_decoy) {
-            continue;
-        }
-        // Outside the acquisition: never pushed, so neither its peaks nor its
-        // key reach the arena.
-        if !geom.admits_precursor(row.precursor_mz, row.charge) {
             continue;
         }
         // Counted past that filter rather than inside the extract, because the
@@ -316,7 +369,7 @@ fn read_counting_degradation(
 
         frag_intens.extend_from_slice(&row.intensities);
         geom.push_row(Row {
-            precursor_mz: row.precursor_mz,
+            precursor_mz,
             charge: row.charge,
             rt,
             mobility: row.mobility,
@@ -464,7 +517,6 @@ struct SpectrumRow {
     key: u32,
     id: String,
     entry_name: Option<String>,
-    precursor_mz: f64,
     charge: u8,
     mobility: f32,
     is_decoy: bool,
@@ -592,7 +644,6 @@ impl SpectrumRow {
             id: source_id(spectrum),
             entry_name: (!spectrum.description.id.is_empty())
                 .then(|| spectrum.description.id.clone()),
-            precursor_mz: precursor_mz(spectrum, peptidoform),
             charge: charge(spectrum, peptidoform),
             mobility: mobility(spectrum),
             is_decoy: is_decoy(spectrum)?,
@@ -640,25 +691,57 @@ fn source_id(spectrum: &Spectrum) -> String {
     }
 }
 
-/// `MS:1000744|selected ion m/z` (DIA-NN), then
-/// `MS:1003208|experimental precursor monoisotopic m/z` (Spectronaut, which
-/// mzannotate routes to the isolation window), then the analyte's own mass.
-fn precursor_mz(
-    spectrum: &Spectrum,
-    peptidoform: Option<&mzcore::sequence::PeptidoformIon>,
-) -> f64 {
-    spectrum
-        .description
-        .precursor
-        .first()
-        .and_then(|precursor| {
-            explicit_precursor_mz(
-                precursor.ions.first().map(|ion| ion.mz),
-                Some(precursor.isolation_window.target),
-            )
-        })
-        .or_else(|| analyte_precursor_mz(peptidoform))
-        .unwrap_or(0.0)
+/// A spectrum's precursor m/z, read off the unmaterialized record so a reader
+/// can decide on a row before converting its peaks: `MS:1000744|selected ion
+/// m/z` (DIA-NN), then `MS:1003208|experimental precursor monoisotopic m/z`
+/// (Spectronaut) or the isolation window target, then the analyte's own mass.
+/// `None` when the record names no m/z and carries no peptidoform to derive
+/// one from.
+fn record_precursor_mz(record: &SpectrumRecord<'_>) -> Result<Option<f64>, String> {
+    let attrs = record.attributes().map_err(|error| error.to_string())?;
+    let mut selected = None;
+    let mut isolation = None;
+    for attr in attrs.iter().filter(|attr| attr.group_id().is_none()) {
+        match attr.accession() {
+            Some(SELECTED_ION_MZ) => {
+                let value: AttributeValue = attr
+                    .raw_value()
+                    .parse()
+                    .map_err(|error| format!("selected ion m/z: {error}"))?;
+                selected = Some(
+                    value
+                        .scalar()
+                        .to_f64()
+                        .map_err(|error| format!("selected ion m/z: {error}"))?,
+                );
+            }
+            Some(EXPERIMENTAL_PRECURSOR_MZ | ISOLATION_WINDOW_TARGET_MZ) => {
+                let value: AttributeValue = attr
+                    .raw_value()
+                    .parse()
+                    .map_err(|error| format!("isolation window m/z: {error}"))?;
+                isolation = Some(
+                    value
+                        .scalar()
+                        .to_f32()
+                        .map_err(|error| format!("isolation window m/z: {error}"))?,
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(mz) = explicit_precursor_mz(selected, isolation) {
+        return Ok(Some(mz));
+    }
+    let peptidoform = match record.analytes().map_err(|error| error.to_string())? {
+        [analyte] => match &analyte.target {
+            AnalyteTarget::PeptidoformIon(ion) => Some(ion),
+            AnalyteTarget::MolecularFormula(_) | AnalyteTarget::Unknown(_) => None,
+        },
+        [] => None,
+        _ => return Err("multiple analytes".to_owned()),
+    };
+    Ok(analyte_precursor_mz(peptidoform))
 }
 
 fn explicit_precursor_mz(selected: Option<f64>, isolation: Option<f32>) -> Option<f64> {
@@ -2115,40 +2198,37 @@ mod tests {
         crate::utils::TupleRange::try_new(lower, upper).unwrap()
     }
 
-    /// Rows whose every variant is outside the range are never pushed: their
+    /// Rows whose mono is outside the widened range are never pushed: their
     /// fragments and intensities are absent, and the arena counts them.
     #[test]
     fn a_fragmented_range_drops_rows_outside_it_while_reading() {
         let (_dir, path) = precursor_library(&[(300.0, 2), (500.0, 2), (900.0, 2), (1300.0, 2)]);
-        let filter = crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0);
+        let filter = crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0, 3);
         let table = read_filtered(&path, filter);
         let (ids, geom) = ids_and_sidecar(&table);
         assert_eq!(ids, ["p1", "p2"]);
-        assert_eq!(geom.precursor_filter().filter, filter);
-        assert_eq!(geom.precursor_filter().rows_dropped, 2);
+        assert_eq!(geom.scope().filter, filter);
+        assert_eq!(geom.scope().rows_dropped, 2);
     }
 
     /// A row just past the edge is dropped by the bare range and kept once the
     /// range is padded.
     #[test]
     fn padding_keeps_rows_just_past_the_edge() {
-        // Charge 2 reaches 7.0 m/z below the mono (the minus decoy), so 1210
-        // misses 1200 but meets 1205.
-        let (_dir, path) = precursor_library(&[(1210.0, 2), (800.0, 2)]);
+        // The bare range ends at 1200 + 14.016 (the minus decoy's reach), short
+        // of 1217; padded by 5 it reaches past it.
+        let (_dir, path) = precursor_library(&[(1217.0, 2), (800.0, 2)]);
         let bare = read_filtered(
             &path,
-            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0),
+            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0, 3),
         );
         assert_eq!(ids_and_sidecar(&bare).0, ["p1"]);
         let padded = read_filtered(
             &path,
-            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 5.0, 5.0),
+            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 5.0, 5.0, 3),
         );
         assert_eq!(ids_and_sidecar(&padded).0, ["p0", "p1"]);
-        assert_eq!(
-            ids_and_sidecar(&padded).1.precursor_filter().rows_dropped,
-            0
-        );
+        assert_eq!(ids_and_sidecar(&padded).1.scope().rows_dropped, 0);
     }
 
     /// No range known (the probe failed): every row is read.
@@ -2158,7 +2238,7 @@ mod tests {
         let table = read_filtered(&path, crate::models::PrecursorFilter::Unrestricted);
         let (ids, geom) = ids_and_sidecar(&table);
         assert_eq!(ids, ["p0", "p1", "p2"]);
-        assert_eq!(geom.precursor_filter().rows_dropped, 0);
+        assert_eq!(geom.scope().rows_dropped, 0);
     }
 
     /// The load keeps a superset of what the search scores: every entry
@@ -2180,7 +2260,7 @@ mod tests {
         let unfiltered = read_filtered(&path, crate::models::PrecursorFilter::Unrestricted);
         let filtered = read_filtered(
             &path,
-            crate::models::PrecursorFilter::padded(range, 0.0, 0.0),
+            crate::models::PrecursorFilter::padded(range, 0.0, 0.0, 3),
         );
         let (_, all) = ids_and_sidecar(&unfiltered);
         let (kept, trimmed) = ids_and_sidecar(&filtered);
@@ -2204,8 +2284,67 @@ mod tests {
             }
         }
         assert!(scored > 0);
-        let dropped = trimmed.precursor_filter().rows_dropped;
-        assert!(dropped > 0, "the sweep reaches past the decoy reach");
+        let dropped = trimmed.scope().rows_dropped;
+        assert!(dropped > 0, "the sweep reaches past the charge-1 reach");
         assert_eq!(kept.len() as u64 + dropped, all.n_rows() as u64);
+    }
+
+    /// `filter_mzspeclib` records the full library's RT extent, so the
+    /// filtered file reads back with the extent of the file it was cut from,
+    /// gzipped or not, and filtering it again keeps that extent.
+    #[test]
+    fn a_filtered_file_records_the_full_library_rt_range() {
+        use std::io::Write;
+
+        let source = fixture("msspeculator_built.mzspeclib.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let gzipped = dir.path().join("built.mzspeclib.txt.gz");
+        let mut encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gzipped).unwrap(),
+            flate2::Compression::fast(),
+        );
+        encoder.write_all(&std::fs::read(&source).unwrap()).unwrap();
+        encoder.finish().unwrap();
+        let unrestricted = crate::models::PrecursorFilter::Unrestricted;
+        let full = read_filtered(&source, unrestricted);
+        let (all, full_geom) = ids_and_sidecar(&full);
+        let full_range = full_geom.scope().library_rt_range;
+        assert!(full_range.is_some());
+        let range: PrecursorMzRange = "500:600".parse().unwrap();
+
+        for input in [source.clone(), gzipped] {
+            let once = dir.path().join("once.mzspeclib.txt");
+            let twice = dir.path().join("twice.mzspeclib.txt");
+            filter_mzspeclib(&input, &once, range, |_| {}).unwrap();
+            filter_mzspeclib(&once, &twice, range, |_| {}).unwrap();
+            for output in [&once, &twice] {
+                let table = read_filtered(output, unrestricted);
+                let (kept, geom) = ids_and_sidecar(&table);
+                assert!(!kept.is_empty() && kept.len() < all.len(), "{output:?}");
+                assert_eq!(geom.scope().library_rt_range, full_range, "{output:?}");
+            }
+        }
+    }
+
+    /// A spectrum outside the filter is decided on its record, before it is
+    /// materialized: its unparseable peak fails the unfiltered load and never
+    /// reaches the filtered one.
+    #[test]
+    fn a_spectrum_outside_the_filter_is_never_materialized() {
+        let (_dir, path) = precursor_library(&[(500.0, 2), (1300.0, 2)]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (kept, dropped) = text.split_at(text.find("<Spectrum=2>").unwrap());
+        std::fs::write(
+            &path,
+            format!("{kept}{}", dropped.replace("\ty3\n", "\tnot-an-ion\n")),
+        )
+        .unwrap();
+        assert!(read_mzspeclib_library_file(&path, LoadPolicy::default()).is_err());
+
+        let only_500 = crate::models::PrecursorFilter::Within(fragmented(500.0, 500.0));
+        let table = read_filtered(&path, only_500);
+        let (ids, geom) = ids_and_sidecar(&table);
+        assert_eq!(ids, ["p0"]);
+        assert_eq!(geom.scope().rows_dropped, 1);
     }
 }

@@ -19,9 +19,6 @@ use crate::resolve::Resolved;
 /// Why no range could be read without loading the index.
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
-    /// The input's reader does not offer a metadata-only read.
-    #[error("no metadata-only read for {0}")]
-    Unsupported(String),
     #[error(transparent)]
     Stage(#[from] StageError),
     #[error(transparent)]

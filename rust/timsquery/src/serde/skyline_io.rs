@@ -5,6 +5,7 @@ use crate::ion::{
     IonParsingError,
     UnknownIonCounter,
 };
+use crate::models::LibraryScope;
 use serde::{
     Deserialize,
     Deserializer,
@@ -227,8 +228,11 @@ struct ParsingBuffers {
     fragment_labels: Vec<IonAnnot>,
 }
 
+/// A group is decided on its first row; only an admitted group's rows are
+/// kept.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SkylineReadingError> {
     let file_handle = std::fs::File::open(file.as_ref())?;
 
@@ -246,36 +250,64 @@ pub fn read_targets<T: AsRef<Path>>(
     );
 
     let mut elution_groups = Vec::new();
-    let mut current_group: Vec<SkylineLibraryRow> = Vec::with_capacity(20);
     let mut buffers = ParsingBuffers {
         fragment_labels: Vec::with_capacity(20),
     };
     let mut group_id = 0u64;
+    let mut open: Option<OpenGroup> = None;
+    // A group takes a minted id when it has a product-ion row, whether or not
+    // it was admitted, so the rows kept carry the ids an unfiltered read gives
+    // them.
+    let mut close = |open: OpenGroup, group_id: &mut u64| -> Result<(), SkylineReadingError> {
+        match open.rows {
+            Some(rows) => {
+                if let Some(eg) = parse_precursor_group(*group_id, &rows, &mut buffers)? {
+                    elution_groups.push(eg);
+                    *group_id += 1;
+                }
+            }
+            None if open.any_product => *group_id += 1,
+            None => {}
+        }
+        Ok(())
+    };
 
     for result in rdr.deserialize() {
         let row: SkylineLibraryRow = result?;
-
-        if let Some(last_row) = current_group.first()
-            && !row.is_same_precursor(last_row)
+        if open
+            .as_ref()
+            .is_some_and(|open| !row.is_same_precursor(&open.first))
         {
-            if let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)? {
-                elution_groups.push(eg);
-                group_id += 1;
-            }
-            current_group.clear();
+            close(open.take().expect("checked above"), &mut group_id)?;
         }
-
-        current_group.push(row);
+        let open = open.get_or_insert_with(|| {
+            // Skyline transition lists carry no RT, so a row widens nothing.
+            let admitted = scope.admits_precursor(row.precursor_mz, None);
+            OpenGroup {
+                first: row.clone(),
+                rows: admitted.then(Vec::new),
+                any_product: false,
+            }
+        });
+        open.any_product |= !row.is_precursor_row();
+        if let Some(rows) = &mut open.rows {
+            rows.push(row);
+        }
     }
-
-    if !current_group.is_empty()
-        && let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)?
-    {
-        elution_groups.push(eg);
+    if let Some(open) = open {
+        close(open, &mut group_id)?;
     }
 
     info!("Parsed {} elution groups", elution_groups.len());
     Ok(elution_groups)
+}
+
+/// The precursor group being read: its first row, its rows when admitted, and
+/// whether any of them is a product ion.
+struct OpenGroup {
+    first: SkylineLibraryRow,
+    rows: Option<Vec<SkylineLibraryRow>>,
+    any_product: bool,
 }
 
 fn parse_precursor_group(
@@ -458,7 +490,8 @@ mod tests {
 
     #[test]
     fn test_read_targets() {
-        let elution_groups = read_targets(fixture_path()).expect("Failed to read Skyline library");
+        let elution_groups = read_targets(fixture_path(), &mut LibraryScope::default())
+            .expect("Failed to read Skyline library");
 
         // Fixture has 14 distinct PRTC peptides
         assert_eq!(elution_groups.len(), 14, "Expected 14 elution groups");
@@ -491,7 +524,8 @@ mod tests {
 
     #[test]
     fn test_precursor_isotope_rows_are_skipped() {
-        let elution_groups = read_targets(fixture_path()).expect("Failed to read library");
+        let elution_groups = read_targets(fixture_path(), &mut LibraryScope::default())
+            .expect("Failed to read library");
 
         // SSAAPPPPPR has 3 precursor rows + 4 y fragments in the fixture
         let ssaa = elution_groups
@@ -508,7 +542,8 @@ mod tests {
     #[test]
     fn test_library_intensity_na_handling() {
         // All intensities in the fixture are #N/A -> default to 1.0
-        let elution_groups = read_targets(fixture_path()).expect("Failed to read library");
+        let elution_groups = read_targets(fixture_path(), &mut LibraryScope::default())
+            .expect("Failed to read library");
         for (_, extras) in &elution_groups {
             for (_lab, intensity) in &extras.relative_intensities {
                 assert!(
