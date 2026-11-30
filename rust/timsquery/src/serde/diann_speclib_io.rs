@@ -737,7 +737,7 @@ fn map_entry(
         axis: &crate::models::RtAxis::NormalizedIndex { scale: None },
     });
     // Outside the acquisition: return before any fragment or intensity is pushed.
-    if !geom.admits_precursor(pep.mz() as f64, charge as u8, rt) {
+    if !geom.admits_precursor(pep.mz() as f64, rt) {
         return Ok(());
     }
     let charge_suffix = charge.to_string();

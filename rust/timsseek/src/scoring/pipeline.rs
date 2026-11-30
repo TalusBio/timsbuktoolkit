@@ -631,10 +631,10 @@ impl<I: ScorerQueriable> Scorer<I> {
     /// fragmented range. Phase 3 skips the rest as
     /// [`SkipReason::PrecursorOutOfFragmentedRange`] before any extraction.
     ///
-    /// The predicate is [`timsquery::models::precursor_in_fragmented_range`],
-    /// the one a library load filters rows by. That filter keeps a superset of
-    /// what passes here (a padded range, a bound over every variant), so this
-    /// gate still runs on a filtered library and still skips its edge rows.
+    /// The predicate is [`timsquery::models::precursor_in_fragmented_range`].
+    /// A library load keeps a superset of what passes here (a padded range
+    /// widened by the charge-1 decoy and isotope reach, tested on the mono), so
+    /// this gate still runs on a filtered library and still skips its edge rows.
     pub fn precursor_in_fragmented_range(&self, query: &RefQuery<'_>) -> bool {
         timsquery::models::precursor_in_fragmented_range(
             self.fragmented_range,

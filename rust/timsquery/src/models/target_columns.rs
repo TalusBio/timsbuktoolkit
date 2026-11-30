@@ -9,7 +9,6 @@ use crate::models::capabilities::{
     DecoyResolution,
     DecoyResolutionReason,
     DecoyStrategy,
-    IsotopeStrategy,
     MASS_SHIFT_VARIANTS,
     TargetCapabilities,
 };
@@ -308,18 +307,17 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
         self
     }
 
-    /// Whether a row with this precursor passes the filter. A rejected row is
-    /// counted as dropped and its library RT still widens the library's RT
-    /// extent, so call it once per row and push only on `true`.
+    /// Whether a row with this monoisotopic precursor m/z passes the filter.
+    /// A rejected row is counted as dropped and its library RT still widens
+    /// the library's RT extent, so call it once per row and push only on
+    /// `true`.
     pub fn admits_precursor(
         &mut self,
         precursor_mz: f64,
-        charge: u8,
         rt: Option<crate::models::RtCoordinate<'_>>,
     ) -> bool {
-        let IsotopeStrategy::FromComposition { n_isotopes } = self.inner.caps.isotopes;
         let scope = &mut self.inner.scope;
-        let admitted = scope.filter.admits(precursor_mz, charge, n_isotopes);
+        let admitted = scope.filter.admits(precursor_mz);
         if !admitted {
             assert_ne!(scope.filter, PrecursorFilter::Unrestricted);
             scope.rows_dropped += 1;

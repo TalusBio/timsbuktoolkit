@@ -338,7 +338,7 @@ fn read_counting_degradation(
         }
         // Outside the acquisition: never pushed, so neither its peaks nor its
         // key reach the arena.
-        if !geom.admits_precursor(row.precursor_mz, row.charge, rt) {
+        if !geom.admits_precursor(row.precursor_mz, rt) {
             continue;
         }
         // Counted past that filter rather than inside the extract, because the
@@ -2164,12 +2164,12 @@ mod tests {
         crate::utils::TupleRange::try_new(lower, upper).unwrap()
     }
 
-    /// Rows whose every variant is outside the range are never pushed: their
+    /// Rows whose mono is outside the widened range are never pushed: their
     /// fragments and intensities are absent, and the arena counts them.
     #[test]
     fn a_fragmented_range_drops_rows_outside_it_while_reading() {
         let (_dir, path) = precursor_library(&[(300.0, 2), (500.0, 2), (900.0, 2), (1300.0, 2)]);
-        let filter = crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0);
+        let filter = crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0, 3);
         let table = read_filtered(&path, filter);
         let (ids, geom) = ids_and_sidecar(&table);
         assert_eq!(ids, ["p1", "p2"]);
@@ -2181,17 +2181,17 @@ mod tests {
     /// range is padded.
     #[test]
     fn padding_keeps_rows_just_past_the_edge() {
-        // Charge 2 reaches 7.0 m/z below the mono (the minus decoy), so 1210
-        // misses 1200 but meets 1205.
-        let (_dir, path) = precursor_library(&[(1210.0, 2), (800.0, 2)]);
+        // The bare range ends at 1200 + 14.016 (the minus decoy's reach), short
+        // of 1217; padded by 5 it reaches past it.
+        let (_dir, path) = precursor_library(&[(1217.0, 2), (800.0, 2)]);
         let bare = read_filtered(
             &path,
-            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0),
+            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0, 3),
         );
         assert_eq!(ids_and_sidecar(&bare).0, ["p1"]);
         let padded = read_filtered(
             &path,
-            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 5.0, 5.0),
+            crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 5.0, 5.0, 3),
         );
         assert_eq!(ids_and_sidecar(&padded).0, ["p0", "p1"]);
         assert_eq!(ids_and_sidecar(&padded).1.scope().rows_dropped, 0);
@@ -2226,7 +2226,7 @@ mod tests {
         let unfiltered = read_filtered(&path, crate::models::PrecursorFilter::Unrestricted);
         let filtered = read_filtered(
             &path,
-            crate::models::PrecursorFilter::padded(range, 0.0, 0.0),
+            crate::models::PrecursorFilter::padded(range, 0.0, 0.0, 3),
         );
         let (_, all) = ids_and_sidecar(&unfiltered);
         let (kept, trimmed) = ids_and_sidecar(&filtered);
@@ -2251,7 +2251,7 @@ mod tests {
         }
         assert!(scored > 0);
         let dropped = trimmed.scope().rows_dropped;
-        assert!(dropped > 0, "the sweep reaches past the decoy reach");
+        assert!(dropped > 0, "the sweep reaches past the charge-1 reach");
         assert_eq!(kept.len() as u64 + dropped, all.n_rows() as u64);
     }
 

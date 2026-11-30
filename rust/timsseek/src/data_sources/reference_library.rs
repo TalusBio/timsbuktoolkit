@@ -1057,6 +1057,7 @@ mod load_tests {
             timsquery::utils::TupleRange::try_new(mz, mz).unwrap(),
             0.0,
             0.0,
+            3,
         );
         let filtered = ReferenceLibrary::from_file(
             &path,

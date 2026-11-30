@@ -2,16 +2,29 @@
 //!
 //! Before the library is read, the first raw input's fragmented range is
 //! probed ([`tims_stage::Resolved::fragmented_range`]), padded by the
-//! configured quad tolerance, and pushed into the library reader as a
-//! [`PrecursorFilter`]. Each later input is probed before its index is loaded:
+//! configured quad tolerance, widened by the farthest a scored variant reaches
+//! from its mono ([`PrecursorFilter::padded`]), and pushed into the library
+//! reader as a [`PrecursorFilter`] on monoisotopic precursor m/z. Each later input is probed before its index is loaded:
 //! if the filter already covers it, the library is reused; otherwise the
 //! library is read again under the union ([`coverage`]). An input whose range
 //! cannot be read cheaply turns the filter off rather than failing the run.
 
-use timsquery::models::PrecursorFilter;
 use timsquery::models::tolerance::QuadTolerance;
+use timsquery::models::{
+    IsotopeStrategy,
+    PrecursorFilter,
+    TargetCapabilities,
+};
 use timsquery::utils::TupleRange;
 use tracing::info;
+
+/// The isotope count every library reader seals its arena with
+/// ([`TargetCapabilities::default_diann`]), which the filter widens by.
+fn library_isotopes() -> u8 {
+    let IsotopeStrategy::FromComposition { n_isotopes } =
+        TargetCapabilities::default_diann().isotopes;
+    n_isotopes
+}
 
 /// How far past the fragmented range a library row may reach and still be
 /// read, below and above, in m/z.
@@ -37,7 +50,7 @@ impl Padding {
     }
 
     fn filter(self, fragmented: TupleRange<f64>) -> PrecursorFilter {
-        PrecursorFilter::padded(fragmented, self.lower_mz, self.upper_mz)
+        PrecursorFilter::padded(fragmented, self.lower_mz, self.upper_mz, library_isotopes())
     }
 }
 
@@ -152,6 +165,13 @@ mod tests {
         TupleRange::try_new(lower, upper).unwrap()
     }
 
+    fn within(filter: PrecursorFilter) -> TupleRange<f64> {
+        let PrecursorFilter::Within(range) = filter else {
+            panic!("{filter:?} is not a range");
+        };
+        range
+    }
+
     fn padding() -> Padding {
         Padding::from_quad_tolerance(&QuadTolerance::Absolute((0.5, 1.0)))
     }
@@ -160,7 +180,7 @@ mod tests {
     fn the_first_input_sets_a_padded_filter_or_none() {
         assert_eq!(
             initial_filter(Some(range(400.0, 1200.0)), padding()),
-            PrecursorFilter::Within(range(399.5, 1201.0))
+            padding().filter(range(400.0, 1200.0))
         );
         assert_eq!(
             initial_filter(None, padding()),
@@ -193,7 +213,10 @@ mod tests {
         let current = initial_filter(Some(range(400.0, 1200.0)), padding());
         assert_eq!(
             coverage(current, Some(range(380.0, 1000.0)), padding()),
-            Coverage::Reload(PrecursorFilter::Within(range(379.5, 1201.0)))
+            Coverage::Reload(PrecursorFilter::Within(range(
+                within(padding().filter(range(380.0, 1000.0))).start(),
+                within(current).end(),
+            )))
         );
         assert_eq!(
             coverage(current, None, padding()),
@@ -206,7 +229,7 @@ mod tests {
         let padding = Padding::from_quad_tolerance(&QuadTolerance::Absolute((-1.0, 2.0)));
         assert_eq!(
             initial_filter(Some(range(400.0, 1200.0)), padding),
-            PrecursorFilter::Within(range(400.0, 1202.0))
+            PrecursorFilter::padded(range(400.0, 1200.0), 0.0, 2.0, library_isotopes())
         );
     }
 }

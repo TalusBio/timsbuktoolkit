@@ -228,7 +228,7 @@ impl TargetTable {
             if !policy.decoys.accepts(row.is_decoy) {
                 continue;
             }
-            if !geom.admits_precursor(eg.precursor_mz(), eg.precursor_charge(), eg.rt()) {
+            if !geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
                 continue;
             }
             // Reference intensities keyed by fragment label (see fn docs).
@@ -300,7 +300,7 @@ impl TargetTable {
                     TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
                         .with_precursor_filter(policy.precursor);
                 for eg in &egs {
-                    if !geom.admits_precursor(eg.precursor_mz(), eg.precursor_charge(), eg.rt()) {
+                    if !geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
                         continue;
                     }
                     let frags: Vec<(IonAnnot, f64)> =
@@ -334,7 +334,7 @@ impl TargetTable {
                 )
                 .with_precursor_filter(policy.precursor);
                 for eg in &egs {
-                    if !geom.admits_precursor(eg.precursor_mz(), eg.precursor_charge(), eg.rt()) {
+                    if !geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
                         continue;
                     }
                     let frags: Vec<(Arc<str>, f64)> = eg
