@@ -136,8 +136,7 @@ impl RawInput {
     /// [`Self::read`]; metadata staging is dropped here.
     ///
     /// # Errors
-    /// An unclaimed format, a staging failure, a failed read, or a reader with
-    /// no metadata path ([`ProbeError::Unsupported`]).
+    /// An unclaimed format, a staging failure, or a failed read.
     pub fn fragmented_range(
         &mut self,
         backend: &dyn StagingBackend,
@@ -158,8 +157,7 @@ impl RawInput {
                 reader.read_fragmented_range(staged.source())?
             }
         };
-        range
-            .ok_or_else(|| ProbeError::Unsupported(format!("{} input {}", reader.name(), self.uri)))
+        Ok(range)
     }
 
     /// Build the index, reusing a whole-artifact staging from

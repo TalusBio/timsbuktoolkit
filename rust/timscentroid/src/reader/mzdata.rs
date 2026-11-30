@@ -115,11 +115,8 @@ impl RawReader for MzdataReader {
     /// A metadata-only pass over every spectrum header (see
     /// [`read_mzml_fragmented_range`]). Gzipped mzML is not claimed by
     /// [`Self::sniff`] at all, so it never reaches here.
-    fn read_fragmented_range(
-        &self,
-        src: &ResolvedSource,
-    ) -> Result<Option<TupleRange<f64>>, ReadError> {
-        read_mzml_fragmented_range(&src.entry_path()).map(Some)
+    fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError> {
+        read_mzml_fragmented_range(&src.entry_path())
     }
 }
 
