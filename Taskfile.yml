@@ -84,6 +84,8 @@ tasks:
       - cargo clippy --all-targets --no-deps {{.CLI_ARGS}} -- -D warnings
       # rescore_dash is outside Cargo's default members.
       - cargo clippy -p rescore_dash --all-targets -- -D warnings
+      # timsquery_pyo3 is outside Cargo's default members too.
+      - cargo clippy -p timsquery_pyo3 --all-targets -- -D warnings
       # dashboard.rs only exists under the opt-in feature.
       - cargo clippy -p timsseek_cli --features dashboard --all-targets -- -D warnings
 
