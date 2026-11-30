@@ -1,11 +1,12 @@
-//! Opt-in dump of every Phase-1 candidate: who reached apex finding, where
-//! its apex is, and what the finder and the scorer say there. A diagnostic of
+//! Opt-in dump of every Phase-1 candidate: where its apex is and what the
+//! finder and the scorer say there, or why it got none. A diagnostic of
 //! calibrant selection; the search never reads it.
 //!
-//! Tab-separated, one header line, then one row per candidate that reached
-//! apex finding: [`IDENTITY_COLUMNS`] then
+//! Tab-separated, one header line, then one row per candidate Phase 1 scores
+//! (every slot past the precursor-range gate): [`IDENTITY_COLUMNS`] then
 //! [`Phase1Record::COLUMNS`](super::phase1_record::Phase1Record::COLUMNS).
-//! `status` is `ok` or the skip reason; a skipped row's record is NaN.
+//! `status` is `ok`, or the reason it has no apex (extraction or apex
+//! finding); such a row's record is NaN.
 
 use std::fmt::Write as _;
 use std::io::{
