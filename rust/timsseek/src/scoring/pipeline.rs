@@ -40,7 +40,10 @@ use crate::{
     timed,
 };
 use std::collections::HashMap;
-use std::hash::Hasher;
+use std::hash::{
+    Hash,
+    Hasher,
+};
 use std::sync::Mutex;
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
@@ -237,9 +240,10 @@ impl Ord for CalibrantCandidate {
 pub const CALIBRANT_HEAP_GROUPS: usize = 2;
 pub const CALIBRANT_RT_BANDS: usize = 3;
 
-/// Fixed, implementation-independent hash of a library slot's identity, behind
-/// [`ReferenceLibrary::slot_identity_hash`](crate::data_sources::reference_library::ReferenceLibrary::slot_identity_hash):
-/// the Phase-1 slot order and the calibration folds.
+/// Fixed, implementation-independent hash for assigning opaque library handles
+/// to calibration folds and for ordering Phase-1 slots
+/// ([`ReferenceLibrary::flats_in_stable_order`](crate::data_sources::reference_library::ReferenceLibrary::flats_in_stable_order)). `FlatIdx` remains responsible for exposing only its
+/// `Hash` behavior; this code neither constructs nor decodes one.
 pub(crate) struct CalibrantSplitHasher(u64);
 
 impl Default for CalibrantSplitHasher {
@@ -274,9 +278,11 @@ impl Hasher for CalibrantSplitHasher {
     }
 }
 
-/// Seeds the fold assignment apart from the Phase-1 order, so a calibrant's
-/// fold does not follow from its position in the traversal.
-const CALIBRANT_FOLD_SEED: u64 = 0x0F01_D5EE;
+fn calibrant_heap_group(index: FlatIdx) -> usize {
+    let mut hasher = CalibrantSplitHasher::default();
+    index.hash(&mut hasher);
+    (hasher.finish() as usize) % CALIBRANT_HEAP_GROUPS
+}
 
 /// Two independent calibration folds, each split into equal-width library-RT
 /// bands (observed RT when library RT is absent). This is a bounded, mergeable
@@ -326,11 +332,8 @@ impl StratifiedCalibrantHeaps {
         (((library_rt - self.rt_min) * self.band_scale) as usize).min(CALIBRANT_RT_BANDS - 1)
     }
 
-    /// Keep `candidate` if it ranks in its fold and band. The fold comes from
-    /// the candidate's identity in `library`, the library it was scored from.
-    pub fn push(&mut self, candidate: CalibrantCandidate, library: &ReferenceLibrary) {
-        let identity = library.slot_identity_hash(candidate.speclib_index, CALIBRANT_FOLD_SEED);
-        let group = (identity % CALIBRANT_HEAP_GROUPS as u64) as usize;
+    pub fn push(&mut self, candidate: CalibrantCandidate) {
+        let group = calibrant_heap_group(candidate.speclib_index);
         let band = self.band_of(if self.observed_rt_bands {
             candidate.apex_rt.0
         } else {
@@ -1389,7 +1392,7 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                                 speclib_index: flat,
                                 library_rt: q.library_rt().unwrap_or(LibraryRT(f32::NAN)),
                             };
-                            heap.push(cand, library);
+                            heap.push(cand);
                         }
                         Err(reason) => t.skips.bump(reason),
                     }
@@ -1509,11 +1512,11 @@ mod tests {
                 library_rt: LibraryRT(f32::NAN),
                 speclib_index: flat,
             };
-            direct.push(candidate.clone(), &lib);
+            direct.push(candidate.clone());
             if i % 2 == 0 {
-                left.push(candidate, &lib);
+                left.push(candidate);
             } else {
-                right.push(candidate, &lib);
+                right.push(candidate);
             }
         }
         left.merge_in_place(right);
@@ -1541,15 +1544,15 @@ mod tests {
             .collect();
         let mut direct = StratifiedCalibrantHeaps::new(2, (0.0, 30.0));
         for candidate in candidates.iter().cloned() {
-            direct.push(candidate, &lib);
+            direct.push(candidate);
         }
         let mut left = StratifiedCalibrantHeaps::new(2, (0.0, 30.0));
         let mut right = StratifiedCalibrantHeaps::new(2, (0.0, 30.0));
         for candidate in candidates[..6].iter().cloned() {
-            left.push(candidate, &lib);
+            left.push(candidate);
         }
         for candidate in candidates[6..].iter().cloned() {
-            right.push(candidate, &lib);
+            right.push(candidate);
         }
         left.merge_in_place(right);
 
