@@ -1,25 +1,128 @@
-//! Saved calibration format, version validation, and file I/O.
+//! Saved calibration format: one wire struct per version, one conversion from
+//! each into the in-memory [`SavedCalibration`], and file I/O.
+//!
+//! The `version` key decides the schema. A reader matches it to a
+//! [`CalibrationVersion`] first and only then deserializes the rest with that
+//! version's struct, so a file cannot borrow fields from another version's
+//! layout and an unknown version is a typed error. Adding a version means one
+//! wire struct, one [`CalibrationVersion`] variant, and one arm in
+//! [`SavedCalibration::from_json_value`].
 use crate::{
     CalibrationSnapshot,
+    CalibrationState,
     RtAxis,
 };
 
-/// The calibration format written by [`SavedCalibration`].
-pub const CALIBRATION_FORMAT_VERSION: &str = "v5";
+/// The calibration format written by [`SavedCalibration::write`].
+pub const CALIBRATION_FORMAT_VERSION: &str = CalibrationVersion::V6.tag();
 
-/// JSON calibration file format shared between CLI and viewer.
+/// Every calibration format a reader accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalibrationVersion {
+    /// One m/z tolerance for both levels, inside the residual block.
+    V4,
+    /// Separate MS1 and MS2 m/z tolerances. No fit record.
+    V5,
+    /// v5 plus the required `fit` record.
+    V6,
+}
+
+impl CalibrationVersion {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::V4 => "v4",
+            Self::V5 => "v5",
+            Self::V6 => "v6",
+        }
+    }
+
+    fn parse(tag: &str) -> Option<Self> {
+        match tag {
+            "v4" => Some(Self::V4),
+            "v5" => Some(Self::V5),
+            "v6" => Some(Self::V6),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CalibrationVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.tag())
+    }
+}
+
+/// Why a calibration file could not be read or written.
+#[derive(Debug)]
+pub enum CalibrationFileError {
+    Io(std::io::Error),
+    /// Not JSON, not a JSON object, or not serializable.
+    Json(serde_json::Error),
+    /// The object has no string `version` key.
+    MissingVersion,
+    /// A `version` no reader here knows.
+    UnsupportedVersion(String),
+    /// The body does not have the shape its `version` specifies.
+    Shape {
+        version: CalibrationVersion,
+        source: serde_json::Error,
+    },
+    /// The body parses but contradicts itself.
+    Inconsistent {
+        version: CalibrationVersion,
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for CalibrationFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "calibration file I/O: {error}"),
+            Self::Json(error) => write!(f, "calibration file is not a JSON object: {error}"),
+            Self::MissingVersion => f.write_str("calibration file has no string \"version\""),
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "Unsupported calibration version: {version} (expected v4, v5 or v6)"
+            ),
+            Self::Shape { version, source } => {
+                write!(
+                    f,
+                    "calibration file does not match the {version} layout: {source}"
+                )
+            }
+            Self::Inconsistent { version, reason } => {
+                write!(f, "{version} calibration file is inconsistent: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CalibrationFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Json(error) | Self::Shape { source: error, .. } => Some(error),
+            Self::MissingVersion | Self::UnsupportedVersion(_) | Self::Inconsistent { .. } => None,
+        }
+    }
+}
+
+/// A calibration file, in memory, whatever version it was read from.
 ///
 /// `calibration` is the grid's own snapshot and the authoritative record of the
 /// fit: loaders recompute the curve and the ridge widths by refitting it, so no
 /// search can use a curve that disagrees with the points that produced it.
-/// `fit` is a derived copy of that refit, for readers that only draw or audit it.
+/// `fit` is the derived copy of that refit that v6 files carry for readers that
+/// only draw or audit it; the writer derives it from the snapshot, never from a
+/// caller.
 ///
 /// `R` is the residual block a writer measures beyond the curve. This crate does
 /// not interpret it; a reader that has no use for it can leave it opaque.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug)]
 pub struct SavedCalibration<R = serde_json::Value> {
-    #[serde(deserialize_with = "deserialize_version")]
-    pub version: String,
+    /// The format this was read from; [`CalibrationVersion::V6`] for one built
+    /// by [`Self::new`].
+    pub version: CalibrationVersion,
     pub rt_range_seconds: [f64; 2],
     /// Input-axis descriptor supplied by the library consumer. The fitter maps
     /// numerical library coordinates to observed seconds without interpreting units.
@@ -30,21 +133,25 @@ pub struct SavedCalibration<R = serde_json::Value> {
     pub rt_tolerance_minutes: f32,
     /// What a search measured beyond the curve. `None` for a writer that measures
     /// no residuals -- zeros there would read as "measured, and tight".
-    ///
-    /// The path is named because a bare `default` would demand `R: Default`.
-    #[serde(default = "Option::default")]
     pub residuals: Option<R>,
     pub n_scored: usize,
-    /// The fit the writer ran on `calibration`, for readers that draw or audit
-    /// it without refitting. A derived record: loaders refit the snapshot and
-    /// never read this back, so it cannot steer a search. `None` when the writer
-    /// had no curve, and in files written before it existed.
-    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
-    pub fit: Option<SavedFit>,
+    pub fit: RecordedFit,
+}
+
+/// What a file records about the fit of its snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordedFit {
+    /// The file's version predates the fit record (v4, v5).
+    NotRecorded,
+    /// The snapshot refits to this curve and ridge.
+    Fitted(SavedFit),
+    /// The snapshot does not refit to a curve: too few points, or none.
+    NoCurve,
 }
 
 /// A fitted RT path in file form. See [`crate::CalibrationState::saved_fit`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedFit {
     /// The curve's nodes, `[library_rt, observed_rt_seconds]`, sorted by
     /// library RT. The curve interpolates linearly between them and extrapolates
@@ -59,6 +166,7 @@ pub struct SavedFit {
 
 /// One grid column's ridge measurement.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SavedRidgeColumn {
     /// The path cell's centroid on the library axis.
     pub library_rt: f64,
@@ -70,8 +178,68 @@ pub struct SavedRidgeColumn {
     pub column_weight: f64,
 }
 
+/// The v4 and v5 body: v4 differs from v5 only inside the residual block, which
+/// `R` reads. Lenient about unknown keys, as these readers always were.
+#[derive(serde::Deserialize)]
+struct FileV5<R> {
+    rt_range_seconds: [f64; 2],
+    library_rt_axis: RtAxis,
+    calibration: CalibrationSnapshot,
+    rt_tolerance_minutes: f32,
+    // The path is named because a bare `default` would demand `R: Default`.
+    #[serde(default = "Option::default")]
+    residuals: Option<R>,
+    n_scored: usize,
+}
+
+/// The v6 body. Every key is required (`residuals` may be `null`) and no other
+/// key is allowed.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(bound(deserialize = "R: serde::Deserialize<'de>"))]
+struct FileV6<R> {
+    rt_range_seconds: [f64; 2],
+    library_rt_axis: RtAxis,
+    calibration: CalibrationSnapshot,
+    rt_tolerance_minutes: f32,
+    #[serde(deserialize_with = "required_nullable")]
+    residuals: Option<R>,
+    n_scored: usize,
+    fit: FitV6,
+}
+
+/// v6's `fit`: `{"status": "fitted", "path", "ridge", "on_ridge"}`, or
+/// `{"status": "no_curve"}` when the snapshot does not refit to a curve.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum FitV6 {
+    Fitted(SavedFit),
+    NoCurve,
+}
+
+/// The wire form [`SavedCalibration::write`] emits: `version` first, then the
+/// current version's body.
+#[derive(serde::Serialize)]
+struct Tagged<'a, B> {
+    version: &'static str,
+    #[serde(flatten)]
+    body: &'a B,
+}
+
+/// `Option` fields are implicitly optional in serde; going through a
+/// `deserialize_with` makes the key required while still accepting `null`.
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer)
+}
+
 impl<R> SavedCalibration<R> {
-    /// Assemble a file record. The version is stamped here, not by callers.
+    /// Assemble a record in the current version. The fit record is derived here
+    /// by refitting `calibration`, exactly as a loader would, so it cannot
+    /// disagree with the points the file carries.
     pub fn new(
         rt_range_seconds: [f64; 2],
         calibration: CalibrationSnapshot,
@@ -79,15 +247,16 @@ impl<R> SavedCalibration<R> {
         residuals: Option<R>,
         n_scored: usize,
     ) -> Self {
+        let fit = derive_fit(&calibration);
         Self {
-            version: CALIBRATION_FORMAT_VERSION.to_string(),
+            version: CalibrationVersion::V6,
             library_rt_axis: RtAxis::Unspecified,
             rt_range_seconds,
             calibration,
             rt_tolerance_minutes,
             residuals,
             n_scored,
-            fit: None,
+            fit,
         }
     }
 
@@ -96,18 +265,43 @@ impl<R> SavedCalibration<R> {
         self
     }
 
-    pub fn with_fit(mut self, fit: Option<SavedFit>) -> Self {
-        self.fit = fit;
-        self
-    }
-
-    /// Serialize to `path` in the layout [`Self::read`] expects.
-    pub fn write(&self, path: &std::path::Path) -> Result<(), String>
+    /// Serialize in the current version, whatever version `self` was read from.
+    pub fn to_json_string(&self) -> Result<String, CalibrationFileError>
     where
         R: serde::Serialize,
     {
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, json).map_err(|e| e.to_string())
+        let fit = match &self.fit {
+            RecordedFit::Fitted(fit) => FitV6::Fitted(fit.clone()),
+            RecordedFit::NoCurve => FitV6::NoCurve,
+            // Read from a version without a fit record: derive it now.
+            RecordedFit::NotRecorded => match derive_fit(&self.calibration) {
+                RecordedFit::Fitted(fit) => FitV6::Fitted(fit),
+                RecordedFit::NoCurve | RecordedFit::NotRecorded => FitV6::NoCurve,
+            },
+        };
+        let body = FileV6 {
+            rt_range_seconds: self.rt_range_seconds,
+            library_rt_axis: self.library_rt_axis.clone(),
+            calibration: self.calibration.clone(),
+            rt_tolerance_minutes: self.rt_tolerance_minutes,
+            residuals: self.residuals.as_ref(),
+            n_scored: self.n_scored,
+            fit,
+        };
+        let tagged = Tagged {
+            version: CalibrationVersion::V6.tag(),
+            body: &body,
+        };
+        serde_json::to_string_pretty(&tagged).map_err(CalibrationFileError::Json)
+    }
+
+    /// Serialize to `path` in the layout [`Self::read`] expects.
+    pub fn write(&self, path: &std::path::Path) -> Result<(), CalibrationFileError>
+    where
+        R: serde::Serialize,
+    {
+        let json = self.to_json_string()?;
+        std::fs::write(path, json).map_err(CalibrationFileError::Io)
     }
 
     /// Parse a calibration file and check its provenance. The `Option<String>`
@@ -118,14 +312,74 @@ impl<R> SavedCalibration<R> {
     pub fn read(
         path: &std::path::Path,
         raw_rt_range: Option<[f64; 2]>,
-    ) -> Result<(Self, Option<String>), String>
+    ) -> Result<(Self, Option<String>), CalibrationFileError>
     where
         R: serde::de::DeserializeOwned,
     {
-        let json = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let saved: Self = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        let json = std::fs::read_to_string(path).map_err(CalibrationFileError::Io)?;
+        let saved = Self::from_json_str(&json)?;
         let warning = saved.provenance_warning(raw_rt_range);
         Ok((saved, warning))
+    }
+
+    pub fn from_json_str(json: &str) -> Result<Self, CalibrationFileError>
+    where
+        R: serde::de::DeserializeOwned,
+    {
+        let value = serde_json::from_str(json).map_err(CalibrationFileError::Json)?;
+        Self::from_json_value(value)
+    }
+
+    /// The one conversion from every supported version into the in-memory type.
+    pub fn from_json_value(value: serde_json::Value) -> Result<Self, CalibrationFileError>
+    where
+        R: serde::de::DeserializeOwned,
+    {
+        let serde_json::Value::Object(mut object) = value else {
+            return Err(CalibrationFileError::MissingVersion);
+        };
+        let version = match object.remove("version") {
+            Some(serde_json::Value::String(tag)) => CalibrationVersion::parse(&tag)
+                .ok_or(CalibrationFileError::UnsupportedVersion(tag))?,
+            Some(_) | None => return Err(CalibrationFileError::MissingVersion),
+        };
+        let body = serde_json::Value::Object(object);
+        let shape = |source| CalibrationFileError::Shape { version, source };
+        match version {
+            CalibrationVersion::V4 | CalibrationVersion::V5 => {
+                let file: FileV5<R> = serde_json::from_value(body).map_err(shape)?;
+                Ok(Self {
+                    version,
+                    rt_range_seconds: file.rt_range_seconds,
+                    library_rt_axis: file.library_rt_axis,
+                    calibration: file.calibration,
+                    rt_tolerance_minutes: file.rt_tolerance_minutes,
+                    residuals: file.residuals,
+                    n_scored: file.n_scored,
+                    fit: RecordedFit::NotRecorded,
+                })
+            }
+            CalibrationVersion::V6 => {
+                let file: FileV6<R> = serde_json::from_value(body).map_err(shape)?;
+                let fit = match file.fit {
+                    FitV6::Fitted(fit) => {
+                        check_fit(&fit, &file.calibration, version)?;
+                        RecordedFit::Fitted(fit)
+                    }
+                    FitV6::NoCurve => RecordedFit::NoCurve,
+                };
+                Ok(Self {
+                    version,
+                    rt_range_seconds: file.rt_range_seconds,
+                    library_rt_axis: file.library_rt_axis,
+                    calibration: file.calibration,
+                    rt_tolerance_minutes: file.rt_tolerance_minutes,
+                    residuals: file.residuals,
+                    n_scored: file.n_scored,
+                    fit,
+                })
+            }
+        }
     }
 
     /// Number of calibrant points the curve was fit on.
@@ -160,16 +414,38 @@ impl<R> SavedCalibration<R> {
     }
 }
 
-fn deserialize_version<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<String, D::Error> {
-    let version = <String as serde::Deserialize>::deserialize(deserializer)?;
-    if version != CALIBRATION_FORMAT_VERSION && version != "v4" {
-        return Err(serde::de::Error::custom(format!(
-            "Unsupported calibration version: {version} (expected v4 or {CALIBRATION_FORMAT_VERSION})"
+/// Refit `snapshot` the way a loader does and record the result.
+fn derive_fit(snapshot: &CalibrationSnapshot) -> RecordedFit {
+    let saved_fit = CalibrationState::from_snapshot(snapshot)
+        .ok()
+        .and_then(|state| state.saved_fit());
+    match saved_fit {
+        Some(fit) => RecordedFit::Fitted(fit),
+        None => RecordedFit::NoCurve,
+    }
+}
+
+/// The structural checks a reader can make without refitting.
+fn check_fit(
+    fit: &SavedFit,
+    snapshot: &CalibrationSnapshot,
+    version: CalibrationVersion,
+) -> Result<(), CalibrationFileError> {
+    let inconsistent = |reason: String| CalibrationFileError::Inconsistent { version, reason };
+    if fit.on_ridge.len() != snapshot.points.len() {
+        return Err(inconsistent(format!(
+            "fit.on_ridge has {} flags for {} calibration points",
+            fit.on_ridge.len(),
+            snapshot.points.len()
         )));
     }
-    Ok(version)
+    if fit.path.len() < 2 {
+        return Err(inconsistent(format!(
+            "a fitted path needs at least 2 nodes, got {}",
+            fit.path.len()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -187,20 +463,157 @@ mod tests {
         })
     }
 
+    /// A line of calibrants plus two far outliers, so a v6 `fit` carries both
+    /// on-ridge flags.
+    fn fitted() -> SavedCalibration {
+        let line = (0..40).map(|i| [f64::from(i) * 10.0, 30.0 + f64::from(i) * 17.0, 1.0]);
+        let points = line
+            .chain([[50.0, 600.0, 1.0], [300.0, 40.0, 1.0]])
+            .collect();
+        let snapshot = CalibrationSnapshot {
+            points,
+            grid_size: 16,
+            lookback: 4,
+        };
+        SavedCalibration::new([0.0, 1200.0], snapshot, 1.25, None, 7)
+    }
+
+    fn v6_json() -> serde_json::Value {
+        serde_json::from_str(&fitted().to_json_string().unwrap()).unwrap()
+    }
+
     #[test]
     fn typed_axis_preserves_the_v4_wire_format() {
         let json = fixture();
-        let saved: SavedCalibration = serde_json::from_value(json.clone()).unwrap();
+        let saved = SavedCalibration::<serde_json::Value>::from_json_value(json.clone()).unwrap();
+        assert_eq!(saved.version, CalibrationVersion::V4);
         assert_eq!(
             saved.library_rt_axis,
             RtAxis::NormalizedIndex {
                 scale: Some("anchors".into())
             }
         );
-        assert_eq!(
-            serde_json::to_value(saved).unwrap()["library_rt_axis"],
-            json["library_rt_axis"]
+        let written: serde_json::Value =
+            serde_json::from_str(&saved.to_json_string().unwrap()).unwrap();
+        assert_eq!(written["library_rt_axis"], json["library_rt_axis"]);
+        assert_eq!(written["version"], "v6", "rewrites in the current version");
+        assert_eq!(written["fit"]["status"], "no_curve", "no points, no curve");
+    }
+
+    #[test]
+    fn a_v5_file_loads_without_a_fit_record() {
+        let mut json = fixture();
+        json["version"] = serde_json::json!("v5");
+        let saved = SavedCalibration::<serde_json::Value>::from_json_value(json).unwrap();
+        assert_eq!(saved.version, CalibrationVersion::V5);
+        assert_eq!(saved.fit, RecordedFit::NotRecorded);
+    }
+
+    #[test]
+    fn a_v6_file_round_trips() {
+        let original = fitted();
+        let RecordedFit::Fitted(fit) = &original.fit else {
+            panic!("the fixture fits a curve: {:?}", original.fit);
+        };
+        assert_eq!(fit.on_ridge.len(), 42);
+        assert_eq!(fit.on_ridge[40..], [false, false], "outliers");
+        assert!(fit.on_ridge[..40].iter().all(|&on| on), "the line itself");
+
+        let json = original.to_json_string().unwrap();
+        let read = SavedCalibration::<serde_json::Value>::from_json_str(&json).unwrap();
+        assert_eq!(read.version, CalibrationVersion::V6);
+        assert_eq!(read.fit, original.fit);
+        assert_eq!(read.calibration.points, original.calibration.points);
+        assert_eq!(read.n_scored, original.n_scored);
+        assert_eq!(read.to_json_string().unwrap(), json, "byte-stable rewrite");
+    }
+
+    #[test]
+    fn a_v6_file_without_a_curve_says_so() {
+        let saved = SavedCalibration::<serde_json::Value>::new(
+            [0.0, 1200.0],
+            CalibrationSnapshot {
+                points: Vec::new(),
+                grid_size: 16,
+                lookback: 4,
+            },
+            1.25,
+            None,
+            0,
         );
+        assert_eq!(saved.fit, RecordedFit::NoCurve);
+        let json: serde_json::Value =
+            serde_json::from_str(&saved.to_json_string().unwrap()).unwrap();
+        assert_eq!(json["fit"], serde_json::json!({"status": "no_curve"}));
+    }
+
+    #[test]
+    fn unknown_and_missing_versions_are_typed_errors() {
+        for (version, expected) in [("v3", "v3"), ("v7", "v7"), ("6", "6")] {
+            let mut json = fixture();
+            json["version"] = serde_json::json!(version);
+            match SavedCalibration::<serde_json::Value>::from_json_value(json) {
+                Err(CalibrationFileError::UnsupportedVersion(tag)) => assert_eq!(tag, expected),
+                other => panic!("{version}: {other:?}"),
+            }
+        }
+        // Checked before any other key, so a body of another shape still names
+        // the version as the problem.
+        let error = SavedCalibration::<serde_json::Value>::from_json_str(
+            r#"{"rt_range_seconds":[0,1200],"version":"v3"}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported calibration version: v3"),
+            "{error}"
+        );
+        let mut json = fixture();
+        json.as_object_mut().unwrap().remove("version");
+        assert!(matches!(
+            SavedCalibration::<serde_json::Value>::from_json_value(json),
+            Err(CalibrationFileError::MissingVersion)
+        ));
+    }
+
+    #[test]
+    fn a_v6_file_must_have_the_v6_shape() {
+        for key in ["fit", "residuals", "n_scored"] {
+            let mut json = v6_json();
+            json.as_object_mut().unwrap().remove(key);
+            match SavedCalibration::<serde_json::Value>::from_json_value(json) {
+                Err(CalibrationFileError::Shape { version, .. }) => {
+                    assert_eq!(version, CalibrationVersion::V6, "{key}");
+                }
+                other => panic!("missing {key}: {other:?}"),
+            }
+        }
+        let mut json = v6_json();
+        json["fit"].as_object_mut().unwrap().remove("on_ridge");
+        assert!(matches!(
+            SavedCalibration::<serde_json::Value>::from_json_value(json),
+            Err(CalibrationFileError::Shape { .. })
+        ));
+        let mut json = v6_json();
+        json["unexpected"] = serde_json::json!(1);
+        assert!(matches!(
+            SavedCalibration::<serde_json::Value>::from_json_value(json),
+            Err(CalibrationFileError::Shape { .. })
+        ));
+        let mut json = v6_json();
+        json["fit"]["on_ridge"].as_array_mut().unwrap().pop();
+        assert!(matches!(
+            SavedCalibration::<serde_json::Value>::from_json_value(json),
+            Err(CalibrationFileError::Inconsistent { .. })
+        ));
+        // A v5 body labelled v6 is not a v6 file.
+        let mut json = fixture();
+        json["version"] = serde_json::json!("v6");
+        assert!(matches!(
+            SavedCalibration::<serde_json::Value>::from_json_value(json),
+            Err(CalibrationFileError::Shape { .. })
+        ));
     }
 
     #[test]
@@ -211,31 +624,10 @@ mod tests {
         ] {
             let mut json = fixture();
             json["library_rt_axis"] = axis;
-            assert!(serde_json::from_value::<SavedCalibration>(json).is_err());
+            assert!(matches!(
+                SavedCalibration::<serde_json::Value>::from_json_value(json),
+                Err(CalibrationFileError::Shape { .. })
+            ));
         }
-    }
-
-    #[test]
-    fn direct_deserialization_checks_version_even_without_v4_fields() {
-        for json in [
-            r#"{"version":"v3","rt_range_seconds":[0,1200]}"#,
-            r#"{"rt_range_seconds":[0,1200],"version":"v3"}"#,
-        ] {
-            let error = serde_json::from_str::<SavedCalibration>(json)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("Unsupported calibration version: v3 (expected v4 or v5)"),
-                "{error}"
-            );
-        }
-        let mut json = fixture();
-        json["version"] = serde_json::json!("v2");
-        assert!(
-            serde_json::from_value::<SavedCalibration>(json)
-                .unwrap_err()
-                .to_string()
-                .contains("Unsupported calibration version")
-        );
     }
 }

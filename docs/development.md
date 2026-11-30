@@ -50,19 +50,32 @@ center on detected apex RT and observed mobility.
 Results format 6 removes the unused competition-group margin columns. Format 5
 added `library_rt_axis` Parquet metadata. Unavailable library
 RT, calibrated RT and RT residuals are NaN; observed apex RT remains seconds.
-Calibration format v5 records separate MS1 and MS2 m/z tolerances, per-level
+Calibration format v6 is v5 plus a required `fit` record (below). v5 records
+separate MS1 and MS2 m/z tolerances, per-level
 peak-error distributions, and Gaussian + uniform fit diagnostics. Each ppm
 window is the fitted Gaussian center ± three standard deviations, clipped to
 the extraction window. A fit needs at least 32 in-window samples. Fits without
 a usable Gaussian component and absolute-Da windows keep the configured
 tolerance. The file records the input library axis and effective tolerance
 enums. An empty RT snapshot means no RT fit, and residuals can still contain
-m/z and mobility calibration. An optional `fit` block records the fitted RT
-path (`path`: `[library_rt, observed_rt_seconds]` nodes), the per-column ridge
-(`ridge`: centroid, `library_rt_bounds`, `half_width_seconds`, weights) and an
-`on_ridge` flag per calibrant; loaders still refit the snapshot and ignore it.
-Readers also accept v4, where the saved m/z
-tolerance applies to both levels. Explicit `rt_seconds` JSON/Python inputs remain
+m/z and mobility calibration.
+
+The `version` key selects the schema: `calibrt::SavedCalibration` reads it
+first, then parses the body with that version's struct and converts it into the
+one in-memory type. An unknown or missing version, a body that does not match
+its version, or a self-contradicting v6 body is a typed `CalibrationFileError`.
+Writers always emit v6. v6 rejects unknown keys and requires every key;
+`residuals` may be `null`. Its `fit` is derived by refitting the snapshot at
+write time, so it always matches what a loader refits; loaders refit and never
+read it. `fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
+`path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
+library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
+half_width_seconds, ridge_weight, column_weight}` per ridge column, and
+`on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
+drops calibrants by). When the snapshot does not refit to a curve (for example
+fewer than two usable points), `fit` is `{"status": "no_curve"}`. Readers also accept v5,
+without a fit record, and v4, where the saved m/z tolerance applies to both
+levels. Explicit `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are
 supplied or filled in.
 Rust source geometry exposes `LibraryRT<f32>` through `Target` and `OwnedTarget`.

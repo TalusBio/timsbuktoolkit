@@ -629,6 +629,7 @@ impl ViewerCalibrationState {
         )
         .with_library_rt_axis(self.library_rt_axis.clone())
         .write(path)
+        .map_err(|error| error.to_string())
     }
 
     /// Deserialize calibration state from a saved calibration, returning the
@@ -640,7 +641,8 @@ impl ViewerCalibrationState {
     ) -> Result<Option<String>, String> {
         use timsseek::rt_calibration::SavedCalibration;
 
-        let (saved, warning) = SavedCalibration::read(path, raw_rt_range)?;
+        let (saved, warning) =
+            SavedCalibration::read(path, raw_rt_range).map_err(|error| error.to_string())?;
 
         self.library_rt_axis = saved.library_rt_axis.clone();
 

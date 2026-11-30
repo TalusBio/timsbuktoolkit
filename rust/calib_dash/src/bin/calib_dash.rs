@@ -74,7 +74,8 @@ fn main() {
 /// nothing here reads it -- and the provenance warning is dropped: there is no raw
 /// file to check the calibration against.
 fn load_snapshot(path: &Path) -> Result<CalibrationSnapshot, String> {
-    let (saved, _) = calibrt::SavedCalibration::<serde_json::Value>::read(path, None)?;
+    let (saved, _) = calibrt::SavedCalibration::<serde_json::Value>::read(path, None)
+        .map_err(|error| error.to_string())?;
     Ok(saved.calibration)
 }
 

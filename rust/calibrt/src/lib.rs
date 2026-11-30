@@ -4,10 +4,19 @@
 
 pub mod grid;
 mod pathfinding;
+mod ridge;
 mod saved_calibration;
 pub mod types;
+pub use ridge::{
+    RidgePlacement,
+    ridge_half_width_interp,
+    ridge_placement,
+};
 pub use saved_calibration::{
     CALIBRATION_FORMAT_VERSION,
+    CalibrationFileError,
+    CalibrationVersion,
+    RecordedFit,
     SavedCalibration,
     SavedFit,
     SavedRidgeColumn,
@@ -479,20 +488,22 @@ impl CalibrationState {
         &self.ridge_widths
     }
 
-    /// The current fit in its file form: the curve's nodes and the ridge
-    /// columns, with `on_ridge` holding one flag per [`Self::fit_points`] entry
-    /// (the caller owns the off-ridge predicate). `None` without a curve.
-    ///
-    /// # Panics
-    ///
-    /// If `on_ridge` does not have one flag per fit point.
-    pub fn saved_fit(&self, on_ridge: Vec<bool>) -> Option<SavedFit> {
-        assert_eq!(
-            on_ridge.len(),
-            self.fit_points.len(),
-            "one on-ridge flag per fit point"
-        );
+    /// The current fit in its file form: the curve's nodes, the ridge columns,
+    /// and one on-ridge flag per [`Self::fit_points`] entry, placed by
+    /// [`ridge_placement`] -- the predicate Phase 2 drops calibrants by. `None`
+    /// without a curve.
+    pub fn saved_fit(&self) -> Option<SavedFit> {
         let curve = self.curve.as_ref()?;
+        let on_ridge: Vec<bool> = self
+            .fit_points
+            .iter()
+            .map(|point| {
+                match ridge_placement(curve, &self.ridge_widths, point.library, point.observed) {
+                    RidgePlacement::Inside { .. } => true,
+                    RidgePlacement::Outside | RidgePlacement::Unpredictable => false,
+                }
+            })
+            .collect();
         let fit = SavedFit {
             path: curve
                 .points()
@@ -513,6 +524,7 @@ impl CalibrationState {
             on_ridge,
         };
         assert!(fit.path.len() >= 2, "a curve has at least two nodes");
+        assert_eq!(fit.on_ridge.len(), self.fit_points.len());
         Some(fit)
     }
 
