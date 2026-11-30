@@ -22,6 +22,7 @@ use msspeculator_inference::{
     LibraryProvenance,
     ModelSource,
     PeptideLibraryOptions,
+    PrecursorMzRange,
     ProgressFn,
     StreamOptions,
     check_against,
@@ -30,6 +31,7 @@ use msspeculator_inference::{
     write_library,
     write_peptide_library,
 };
+use timsquery::models::PrecursorFilter;
 use timsseek::DecoyPolicy;
 use tracing::info;
 
@@ -332,6 +334,20 @@ pub(crate) fn default_sidecar(out: &Path) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// The range msspeculator predicts within: exactly the one the load filter
+/// built, so nothing outside it is predicted and the sink filters nothing.
+/// Monoisotopic m/z is positive, so a range reaching below zero is cut at the
+/// smallest positive value msspeculator accepts.
+fn precursor_mz_range(filter: PrecursorFilter) -> Option<PrecursorMzRange> {
+    match filter {
+        PrecursorFilter::Unrestricted => None,
+        PrecursorFilter::Within(range) => Some(
+            PrecursorMzRange::new(range.start().max(f64::MIN_POSITIVE), range.end())
+                .expect("a padded fragmented range is finite and ordered"),
+        ),
+    }
+}
+
 /// The only place a [`StreamOptions`] is built.
 ///
 /// One construction site, because a search that predicts its own library has to
@@ -341,9 +357,11 @@ fn stream_options<'a>(
     prediction: &'a ResolvedPrediction,
     model: ModelSource,
     report: &'a ProgressFn<'a>,
+    precursor_mz_range: Option<PrecursorMzRange>,
 ) -> StreamOptions<'a> {
     StreamOptions {
         model,
+        precursor_mz_range,
         progress: Some(report),
         fasta: &prediction.fasta,
         // No acquisition, activation or chromatography context: the model
@@ -383,7 +401,9 @@ fn search_library_check(
 ) -> Result<LibraryCheck, CliError> {
     let model = parse_model_source(&prediction.model)?;
     let no_progress = |_progress| {};
-    let options = stream_options(prediction, model, &no_progress);
+    // A library file is always predicted whole; only an in-memory prediction
+    // is cut to an acquisition.
+    let options = stream_options(prediction, model, &no_progress, None);
     check_library(library, None, &options).map_err(|error| CliError::Config {
         source: format!("checking how {} was built: {error:#}", library.display()),
     })
@@ -428,12 +448,14 @@ fn report_rebuild_check(library: &Path, sidecar: Option<&Path>, provenance: &Lib
 }
 
 /// Predict a library straight into the arena a search scores, writing nothing.
+/// Only precursors `precursor` admits are predicted.
 ///
 /// The same settings, the same [`StreamOptions`] and the same progress rendering
 /// [`run`] uses; all that differs is where the rows land.
 pub(crate) fn predict_in_memory(
     prediction: &ResolvedPrediction,
     decoys: DecoyPolicy,
+    precursor: PrecursorFilter,
 ) -> Result<PredictedLibrary, CliError> {
     let model = parse_model_source(&prediction.model)?;
 
@@ -446,11 +468,10 @@ pub(crate) fn predict_in_memory(
     // dropped before `stream_library` is called.
     let progress = BuildProgress::new();
     let report = progress.callback();
-    let (handle, sink) = predicted_library::sink(decoys);
-    let stats = stream_library(&stream_options(prediction, model, &report), sink).map_err(|e| {
-        CliError::LibraryBuild {
-            source: format!("predicting from {}: {e:#}", prediction.fasta.display()),
-        }
+    let (handle, sink) = predicted_library::sink(decoys, precursor);
+    let options = stream_options(prediction, model, &report, precursor_mz_range(precursor));
+    let stats = stream_library(&options, sink).map_err(|e| CliError::LibraryBuild {
+        source: format!("predicting from {}: {e:#}", prediction.fasta.display()),
     })?;
     // Before anything else writes: an open bar is a line the next line out would
     // land on the end of.
@@ -462,6 +483,14 @@ pub(crate) fn predict_in_memory(
         "{} proteins -> {} peptides -> {} precursors ({} decoys) -> {} fragments",
         stats.proteins, stats.peptides, stats.precursors, stats.decoys, stats.fragments,
     );
+    if let PrecursorFilter::Within(range) = precursor {
+        info!(
+            "{} precursors outside {:.3}-{:.3} m/z were never predicted",
+            stats.precursors_outside_mz_range,
+            range.start(),
+            range.end(),
+        );
+    }
     info!("Finalizing predicted library");
     handle.into_library(&stats)
 }
@@ -520,7 +549,7 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
         write_library(&LibraryOptions {
             out: &pending_out,
             config_out: pending_config.as_deref(),
-            stream: stream_options(&resolved.prediction, model, &report),
+            stream: stream_options(&resolved.prediction, model, &report, None),
             before_writing: Some(&report_rebuild),
         })
     }
@@ -766,8 +795,12 @@ mod tests {
         let mut prediction = resolve_prediction(fasta, &LibraryConfig::default());
         prediction.decoys = false;
 
-        let predicted = predict_in_memory(&prediction, DecoyPolicy::IfMissing)
-            .expect("builtin model predicts directly into the arena");
+        let predicted = predict_in_memory(
+            &prediction,
+            DecoyPolicy::IfMissing,
+            PrecursorFilter::Unrestricted,
+        )
+        .expect("builtin model predicts directly into the arena");
         assert!(!predicted.library.is_empty());
         assert!(
             predicted.library.geometry().rows().all(|row| predicted
@@ -807,6 +840,37 @@ mod tests {
                 .map(|difference| difference.key.as_str())
                 .collect::<Vec<_>>(),
             ["fragments.max_fragments"]
+        );
+    }
+
+    /// A search's precursor filter reaches msspeculator, so only precursors
+    /// inside it are predicted, and the arena records which filter that was.
+    #[test]
+    fn prediction_keeps_only_precursors_inside_the_filter() {
+        let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_data/tiny.fasta");
+        let mut prediction = resolve_prediction(fasta, &LibraryConfig::default());
+        prediction.decoys = false;
+        let full = predict_in_memory(
+            &prediction,
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+        )
+        .unwrap();
+        let geom = full.library.geometry();
+        let mut mzs: Vec<f64> = geom.rows().map(|row| geom.precursor_mz(row)).collect();
+        mzs.sort_by(f64::total_cmp);
+        let range = timsquery::utils::TupleRange::try_new(mzs[0], mzs[mzs.len() / 2]).unwrap();
+        let filter = PrecursorFilter::Within(range);
+
+        let filtered = predict_in_memory(&prediction, DecoyPolicy::Never, filter).unwrap();
+
+        let kept = filtered.library.geometry();
+        assert!(kept.n_rows() > 0 && kept.n_rows() < geom.n_rows());
+        assert!(kept.rows().all(|row| filter.admits(kept.precursor_mz(row))));
+        assert_eq!(filtered.library.scope().filter, filter);
+        assert!(
+            filtered.provenance.to_json()["digestion"]["precursor_mz_range"].is_object(),
+            "the provenance records the range"
         );
     }
 

@@ -36,6 +36,7 @@ use timsquery::ion::{
 };
 use timsquery::models::{
     OwnedSourceId,
+    PrecursorFilter,
     Row,
     TargetCapabilities,
     TargetColumnsBuilder,
@@ -100,8 +101,13 @@ struct Completed {
     arena: ArenaRows,
 }
 
-/// Build a sink and the handle that collects from it.
-pub(crate) fn sink(decoys: DecoyPolicy) -> (PredictedLibraryHandle, PredictedLibrarySink) {
+/// Build a sink and the handle that collects from it. Rows pass `decoys`;
+/// `precursor` is the range msspeculator already predicted within, recorded in
+/// the arena's scope rather than applied again.
+pub(crate) fn sink(
+    decoys: DecoyPolicy,
+    precursor: PrecursorFilter,
+) -> (PredictedLibraryHandle, PredictedLibrarySink) {
     let shared = Arc::new(Mutex::new(Handoff::default()));
     (
         PredictedLibraryHandle {
@@ -110,7 +116,7 @@ pub(crate) fn sink(decoys: DecoyPolicy) -> (PredictedLibraryHandle, PredictedLib
         PredictedLibrarySink {
             shared,
             state: SinkState::AwaitingHeader {
-                arena: ArenaRows::new(decoys),
+                arena: ArenaRows::new(decoys, precursor),
             },
         },
     )
@@ -324,9 +330,10 @@ struct ArenaRows {
 }
 
 impl ArenaRows {
-    fn new(decoys: DecoyPolicy) -> Self {
+    fn new(decoys: DecoyPolicy, precursor: PrecursorFilter) -> Self {
         Self {
-            geom: TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann()),
+            geom: TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
+                .with_precursor_filter(precursor),
             frag_intens: Vec::new(),
             received: 0,
             decoys,
@@ -375,11 +382,12 @@ impl ArenaRows {
         // A zero-row arena seals: ids and groups are both vacuously consistent, the
         // parse gate has nothing to reject, and the result searches to zero results
         // without ever reporting why. msspeculator only refuses an empty digest, so
-        // a FASTA whose peptides all fall outside the windows gets this far.
+        // a FASTA whose peptides all fall outside the windows, or outside the
+        // acquisition's precursor range, gets this far.
         if received == 0 {
             return Err(TargetReadingError::SpeclibParse(
-            "the prediction produced no precursors; check the charge range and the length range \
-             against the peptides the FASTA actually digests to"
+            "the prediction produced no precursors; check the charge range, the length range and \
+             the acquisition's precursor range against the peptides the FASTA digests to"
                 .to_string(),
         ));
         }
@@ -437,9 +445,13 @@ mod tests {
         );
         prediction.decoys = false;
         prediction.max_fragments = Some(4);
-        crate::build_library::predict_in_memory(&prediction, DecoyPolicy::Never)
-            .expect("fixture provenance")
-            .provenance
+        crate::build_library::predict_in_memory(
+            &prediction,
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+        )
+        .expect("fixture provenance")
+        .provenance
     });
 
     fn test_provenance(scale: Option<&'static str>) -> LibraryProvenance {
@@ -553,7 +565,7 @@ mod tests {
         decoys: DecoyPolicy,
         scale: Option<&'static str>,
     ) -> PredictedLibrary {
-        let (handle, mut collector) = sink(decoys);
+        let (handle, mut collector) = sink(decoys, PrecursorFilter::Unrestricted);
         collector
             .header(&test_provenance(scale))
             .expect("header converts");
@@ -700,7 +712,7 @@ mod tests {
     fn spectrum_pushes_into_columns_before_finish() {
         let target = Fixture::new("PEPTIDEK", "PEPTIDEK");
         let decoy = Fixture::new("PDITPEEK", "PDITPEEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Force);
+        let (handle, mut collector) = sink(DecoyPolicy::Force, PrecursorFilter::Unrestricted);
         collector.record_test_provenance();
         collector
             .spectrum(&target.row(2, false, Some(1), peaks(3)))
@@ -881,7 +893,7 @@ mod tests {
     #[test]
     fn a_stream_that_never_finished_hands_over_no_library() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never);
+        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
         collector.record_test_provenance();
         collector
             .spectrum(&fixture.row(2, false, None, peaks(3)))
@@ -1171,7 +1183,7 @@ mod tests {
     #[test]
     fn a_stream_that_published_fewer_rows_than_it_counted_hands_over_no_library() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never);
+        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
         collector.record_test_provenance();
         for charge in 2..=3 {
             collector
@@ -1194,7 +1206,7 @@ mod tests {
 
     #[test]
     fn a_prediction_that_produced_no_precursors_at_all_is_an_error_and_not_an_empty_library() {
-        let (handle, mut collector) = sink(DecoyPolicy::Never);
+        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
         collector.record_test_provenance();
         collector.finish().expect("stream finishes");
 
@@ -1210,7 +1222,7 @@ mod tests {
     #[test]
     fn a_stream_that_published_rows_without_a_header_hands_over_no_library() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never);
+        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
         let error = collector
             .spectrum(&fixture.row(2, false, None, peaks(3)))
             .expect_err("spectrum before header must fail");
@@ -1229,7 +1241,7 @@ mod tests {
     #[test]
     fn callbacks_after_finish_are_rejected() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (_handle, mut collector) = sink(DecoyPolicy::Never);
+        let (_handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
         collector.record_test_provenance();
         collector.finish().unwrap();
         assert!(format!("{}", collector.finish().unwrap_err()).contains("more than once"));
@@ -1247,7 +1259,7 @@ mod tests {
     #[test]
     fn a_peak_whose_series_is_not_an_mzpaf_letter_fails_the_row_rather_than_losing_the_peak() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never);
+        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
         collector.record_test_provenance();
         let error = collector
             .spectrum(&fixture.row(2, false, None, vec![peak("Q", 3, 1, 300.0, 1.0)]))

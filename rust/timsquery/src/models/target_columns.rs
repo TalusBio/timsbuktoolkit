@@ -288,7 +288,9 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
     }
 
     /// Push rows through `filter`: a reader asks [`Self::admits_precursor`]
-    /// before it pushes a row or any of the row's sidecar values.
+    /// before it pushes a row or any of the row's sidecar values. A source
+    /// that applied the filter upstream (a prediction cut to the range) only
+    /// records it here.
     ///
     /// # Panics
     /// When rows were already pushed: they would have bypassed the filter.
