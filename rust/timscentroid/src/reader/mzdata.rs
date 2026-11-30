@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::Path;
 
-use half::f16;
 use http::Uri;
 use mzdata::io::DetailLevel;
 use mzdata::io::mzml::MzMLReader;
@@ -39,18 +38,18 @@ use crate::geometry::{
 use crate::indexing::{
     IndexedPeakGroup,
     IndexedTimstofPeaks,
+    MobilityLayout,
     PeakColumns,
+    mobility_sentinel,
 };
 use crate::rt_mapping::{
     CycleToRTMapping,
+    MAX_CYCLE_COUNT,
     MS1CycleIndex,
     RTIndex,
     WindowCycleIndex,
 };
-use crate::utils::{
-    MobInt,
-    TupleRange,
-};
+use crate::utils::TupleRange;
 
 /// CV accessions for the ion-mobility-type scan param.
 const ACC_INVERSE_REDUCED_IM: u32 = 1002815; // 1/K0 -- searchable
@@ -59,11 +58,6 @@ const ACC_DRIFT_TIME: u32 = 1002476; // drift time (not 1/K0)
 
 /// Bucket size for peak groups, matching the TDF path.
 const BUCKET_SIZE: usize = 4096;
-
-/// The `1.0` mobility placeholder stored on every peak of a non-`Ook0` run --
-/// present only to satisfy `IndexedPeakGroup::new` (non-NaN, ≥0); never used
-/// once the mobility filter is unrestricted.
-const MOBILITY_SENTINEL: f32 = 1.0;
 
 /// Reader for open mzML. (Native Thermo `.raw` via mzdata's `thermo` feature is
 /// deferred -- it needs `MZReader::open_path`, not the mzML-only `MzMLReader`
@@ -230,11 +224,13 @@ pub fn from_mzml_file(
     }
     warn_on_overlapping_windows(&windows);
 
+    // Only a 1/K0 axis is searchable; other runs store no mobility column.
+    let layout = MobilityLayout::for_kind(&mobility_kind);
     // The spectrum index comes from the `indexedmzML` footer, or mzdata scans
     // the file for it when the footer is missing.
     let mut reader = MzMLReader::new_indexed(std::fs::File::open(path)?);
     let ms1_group = {
-        let mut scratch = PeakColumns::<MS1CycleIndex>::with_capacity(0);
+        let mut scratch = PeakColumns::<MS1CycleIndex>::with_capacity(0, layout);
         decode_spectra(&mut reader, &ms1_spectra, &mut scratch, path)?;
         if scratch.is_empty() {
             return Err(ReadError::Build(format!(
@@ -249,7 +245,7 @@ pub fn from_mzml_file(
         group
     };
 
-    let ms2_window_groups = build_window_groups(&mut reader, windows, &cycle_rts_ms, path)?;
+    let ms2_window_groups = build_window_groups(&mut reader, windows, &cycle_rts_ms, layout, path)?;
     if ms2_window_groups.is_empty() {
         warn!(
             "mzML {path:?} produced no MS2 window groups; only MS1 will be queryable \
@@ -273,6 +269,7 @@ fn build_window_groups(
     reader: &mut MzMLReader<std::fs::File>,
     windows: Vec<WindowLayout>,
     cycle_rts_ms: &[u32],
+    layout: MobilityLayout,
     path: &Path,
 ) -> Result<
     Vec<(
@@ -282,7 +279,7 @@ fn build_window_groups(
     ReadError,
 > {
     let mut ms2_window_groups = Vec::with_capacity(windows.len());
-    let mut scratch = PeakColumns::<WindowCycleIndex>::with_capacity(0);
+    let mut scratch = PeakColumns::<WindowCycleIndex>::with_capacity(0, layout);
     for window in windows {
         let WindowLayout {
             mz_start,
@@ -354,6 +351,12 @@ fn scan_layout(path: &Path) -> Result<MzmlLayout, ReadError> {
                 return Err(ReadError::Build(format!(
                     "{path:?}: MS1 scan has a non-finite start time ({rt_min}); cannot build a \
                      cycle→RT mapping"
+                )));
+            }
+            if layout.cycle_rts_ms.len() == MAX_CYCLE_COUNT {
+                return Err(ReadError::Build(format!(
+                    "{path:?} has more than {MAX_CYCLE_COUNT} MS1 cycles, the limit of the \
+                     index layout (cycle indices are stored as u16)"
                 )));
             }
             let c = cycle.map_or(0, |c| c + 1);
@@ -472,7 +475,6 @@ fn decode_spectra<T: RTIndex>(
     path: &Path,
 ) -> Result<(), ReadError> {
     scratch.clear();
-    let mobility = mobility_sentinel();
     for spectrum in spectra {
         let position = usize::try_from(spectrum.position).expect("u32 fits usize");
         let spec = reader.get_spectrum_by_index(position).ok_or_else(|| {
@@ -490,33 +492,32 @@ fn decode_spectra<T: RTIndex>(
                 spec.index()
             )));
         }
-        push_peaks(&spec, T::new(spectrum.cycle), mobility, scratch);
+        push_peaks(&spec, T::new(spectrum.cycle), scratch);
     }
     Ok(())
 }
 
-/// The mobility placeholder as a validated column value.
-fn mobility_sentinel() -> MobInt {
-    MobInt::from_f16(f16::from_f32(MOBILITY_SENTINEL)).expect("sentinel is non-negative")
-}
-
 /// Push a spectrum's centroid peaks into `out`, dropping non-finite m/z and
 /// clamping negative intensities (both would trip `IndexedPeakGroup::new`).
-fn push_peaks<T: RTIndex>(
-    spec: &impl SpectrumLike,
-    cycle_index: T,
-    mobility: MobInt,
-    out: &mut PeakColumns<T>,
-) {
+///
+/// mzML carries no per-peak mobility. A run that declares a 1/K0 axis still
+/// gets a mobility column, filled with the sentinel; every other run gets none.
+fn push_peaks<T: RTIndex>(spec: &impl SpectrumLike, cycle_index: T, out: &mut PeakColumns<T>) {
     let peaks = spec.peaks();
     out.reserve(peaks.len());
-    for p in peaks.iter() {
-        let mz = p.mz;
-        if !mz.is_finite() {
-            continue;
+    let finite = peaks.iter().filter(|p| p.mz.is_finite());
+    match out.mobility_layout() {
+        MobilityLayout::PerPeak => {
+            let mobility = mobility_sentinel();
+            for p in finite {
+                out.push(p.mz as f32, p.intensity.max(0.0), mobility, cycle_index);
+            }
         }
-        let intensity = p.intensity.max(0.0);
-        out.push(mz as f32, intensity, mobility, cycle_index);
+        MobilityLayout::Absent => {
+            for p in finite {
+                out.push_without_mobility(p.mz as f32, p.intensity.max(0.0), cycle_index);
+            }
+        }
     }
 }
 
