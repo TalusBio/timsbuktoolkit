@@ -1,7 +1,6 @@
-//! Debug dump of every Phase-1 candidate, for fitting `apex_sim`'s presets
-//! to real runs. Compiled only with the `phase1-dump` feature; a build with it
-//! writes nothing unless `TIMSSEEK_PHASE1_DUMP=<path>` is set. One raw input
-//! per run: every Phase-1 batch of the process appends to the same file.
+//! Opt-in dump of every Phase-1 candidate: who reached apex finding, where
+//! its apex is, and what the finder and the scorer say there. A diagnostic of
+//! calibrant selection; the search never reads it.
 //!
 //! Tab-separated, one header line, then one row per candidate that reached
 //! apex finding: [`IDENTITY_COLUMNS`] then
@@ -9,11 +8,12 @@
 //! `status` is `ok` or the skip reason; a skipped row's record is NaN.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::sync::{
-    Mutex,
-    OnceLock,
+use std::io::{
+    BufWriter,
+    Write as _,
 };
+use std::path::Path;
+use std::sync::Mutex;
 
 use timsquery::Target;
 
@@ -28,8 +28,6 @@ use crate::data_sources::reference_library::{
 };
 use crate::scoring::skip::SkipReason;
 
-pub const ENV_VAR: &str = "TIMSSEEK_PHASE1_DUMP";
-
 /// Candidate identity columns, before the record.
 pub const IDENTITY_COLUMNS: [&str; 6] = [
     "sequence",
@@ -40,31 +38,77 @@ pub const IDENTITY_COLUMNS: [&str; 6] = [
     "status",
 ];
 
-static SINK: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+/// The dump file of one Phase 1. Batches append whole, so rows never
+/// interleave; the first write error is kept and returned by [`Self::finish`],
+/// since Phase 1 workers have no error channel.
+pub struct Phase1Dump {
+    sink: Mutex<Sink>,
+}
 
-fn sink() -> Option<&'static Mutex<std::fs::File>> {
-    SINK.get_or_init(|| {
-        let path = std::env::var_os(ENV_VAR)?;
-        let mut file = std::fs::File::create(&path)
-            .unwrap_or_else(|error| panic!("{ENV_VAR}: cannot create {}: {error}", path.display()));
-        let header = IDENTITY_COLUMNS
+struct Sink {
+    writer: BufWriter<std::fs::File>,
+    error: Option<std::io::Error>,
+}
+
+impl Phase1Dump {
+    /// Creates `path` (which must not exist) and writes the header.
+    ///
+    /// # Errors
+    /// When the file cannot be created or written.
+    pub fn create(path: &Path) -> std::io::Result<Self> {
+        let mut writer = BufWriter::new(std::fs::File::create_new(path)?);
+        let mut header = IDENTITY_COLUMNS
             .iter()
             .chain(&Phase1Record::COLUMNS)
             .copied()
             .collect::<Vec<_>>()
             .join("\t");
-        writeln!(file, "{header}").expect("write the Phase-1 dump header");
-        Some(Mutex::new(file))
-    })
-    .as_ref()
+        header.push('\n');
+        writer.write_all(header.as_bytes())?;
+        Ok(Self {
+            sink: Mutex::new(Sink {
+                writer,
+                error: None,
+            }),
+        })
+    }
+
+    /// Flushes the file.
+    ///
+    /// # Errors
+    /// The first error any batch met while appending, or the flush's.
+    pub fn finish(self) -> std::io::Result<()> {
+        let Sink { mut writer, error } =
+            self.sink.into_inner().expect("Phase-1 dump lock poisoned");
+        match error {
+            Some(error) => Err(error),
+            None => writer.flush(),
+        }
+    }
+
+    fn append(&self, rows: &str) {
+        let mut sink = self.sink.lock().expect("Phase-1 dump lock poisoned");
+        if sink.error.is_some() {
+            return;
+        }
+        if let Err(error) = sink.writer.write_all(rows.as_bytes()) {
+            sink.error = Some(error);
+        }
+    }
 }
 
-/// Rows of one batch, written in one piece so batches never interleave.
-pub(super) struct Rows(Option<String>);
+/// Rows of one batch, appended to the dump in one piece.
+pub(super) struct Rows<'a> {
+    dump: &'a Phase1Dump,
+    text: String,
+}
 
-impl Rows {
-    pub(super) fn new() -> Self {
-        Self(sink().map(|_| String::new()))
+impl<'a> Rows<'a> {
+    pub(super) fn new(dump: &'a Phase1Dump) -> Self {
+        Self {
+            dump,
+            text: String::new(),
+        }
     }
 
     pub(super) fn push(
@@ -75,9 +119,6 @@ impl Rows {
         worker: &mut ScoringWorker,
         rt_mapper: &dyn Fn(usize) -> u32,
     ) {
-        let Some(out) = &mut self.0 else {
-            return;
-        };
         let (status, record) = match result {
             Ok((location, rank)) => {
                 let extraction = worker
@@ -98,6 +139,7 @@ impl Rows {
             .known()
             .and_then(|peptide| peptide.sequence())
             .unwrap_or_default();
+        let out = &mut self.text;
         write!(
             out,
             "{sequence}\t{}\t{}\t{:.4}\t{}\t{status}",
@@ -114,11 +156,6 @@ impl Rows {
     }
 
     pub(super) fn write(self) {
-        if let (Some(rows), Some(sink)) = (self.0, sink()) {
-            sink.lock()
-                .expect("Phase-1 dump lock poisoned")
-                .write_all(rows.as_bytes())
-                .expect("write the Phase-1 dump");
-        }
+        self.dump.append(&self.text);
     }
 }

@@ -341,6 +341,11 @@ impl SearchRun<'_> {
             rescore_model: self.config.analysis.rescore_model,
             rescore_seed_salt: self.config.analysis.rescore_seed_salt,
             trace_selection: self.trace_selection,
+            phase1_candidates: self
+                .config
+                .diagnostics
+                .as_ref()
+                .is_some_and(|diagnostics| diagnostics.phase1_candidates),
         };
         let report = processing::run_pipeline(
             self.speclib,

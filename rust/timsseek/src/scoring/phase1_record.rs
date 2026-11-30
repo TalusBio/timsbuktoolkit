@@ -1,8 +1,7 @@
 //! Scalars of one Phase-1 candidate at its picked apex.
 //!
-//! One definition serves the real-data dump (feature `phase1-dump`) and the
-//! simulator that is fitted against it (`apex_sim`), so the two describe a
-//! candidate the same way. Not used by the search itself.
+//! The row of the Phase-1 dump ([`super::phase1_dump`]). Not used by the
+//! search itself.
 
 use timsquery::traits::KeyLike;
 
@@ -77,33 +76,6 @@ impl Phase1Record {
             self.falling_cycles,
         ]
     }
-
-    pub fn from_values(values: [f32; 10]) -> Self {
-        let [
-            apex_rt_s,
-            profile_value,
-            calibrant_rank,
-            final_rank,
-            npeaks,
-            ms2_summed_intensity,
-            ms1_summed_intensity,
-            peak_width_cycles,
-            rising_cycles,
-            falling_cycles,
-        ] = values;
-        Self {
-            apex_rt_s,
-            profile_value,
-            calibrant_rank,
-            final_rank,
-            npeaks,
-            ms2_summed_intensity,
-            ms1_summed_intensity,
-            peak_width_cycles,
-            rising_cycles,
-            falling_cycles,
-        }
-    }
 }
 
 impl TraceScorer {
@@ -149,11 +121,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn values_round_trip_in_column_order() {
-        let values = std::array::from_fn(|index| index as f32);
-        let record = Phase1Record::from_values(values);
-        assert_eq!(record.values(), values);
-        assert_eq!(record.npeaks, 4.0);
+    fn values_follow_the_column_order() {
+        let record = Phase1Record {
+            npeaks: 4.0,
+            ..Phase1Record::MISSING
+        };
+        let values = record.values();
+        assert_eq!(values.len(), Phase1Record::COLUMNS.len());
         assert_eq!(Phase1Record::COLUMNS[4], "npeaks");
+        assert_eq!(values[4], 4.0);
+        assert!(values[3].is_nan());
     }
 }

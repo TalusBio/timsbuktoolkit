@@ -140,6 +140,7 @@ pub struct PrescoreBatch<'a, I: ScorerQueriable> {
     capacity_per_band: usize,
     library_rt_range: Option<(f32, f32)>,
     workers: BlockWorkers<ScoringWorker>,
+    dump: Option<&'a super::phase1_dump::Phase1Dump>,
 }
 
 type TraceSlots = HashMap<FlatIdx, Mutex<Phase3Trace>>;
@@ -1305,10 +1306,11 @@ impl<I: ScorerQueriable> Scorer<I> {
         flats: &[FlatIdx],
         capacity_per_band: usize,
         library_rt_range: Option<(f32, f32)>,
+        dump: Option<&super::phase1_dump::Phase1Dump>,
         timings: &mut PrescoreTimings,
     ) -> StratifiedCalibrantHeaps {
         let slots = self.phase1_gate(lib, flats.to_vec(), timings);
-        self.prescore_batches(lib, capacity_per_band, library_rt_range)
+        self.prescore_batches(lib, capacity_per_band, library_rt_range, dump)
             .score(GatedBatch(&slots.0), timings)
     }
 
@@ -1340,12 +1342,14 @@ impl<I: ScorerQueriable> Scorer<I> {
         GatedSlots(gated)
     }
 
-    /// Create a scorer that keeps its scratch across Phase 1 batches.
+    /// Create a scorer that keeps its scratch across Phase 1 batches; with
+    /// `dump`, every candidate it scores is also written there.
     pub fn prescore_batches<'a>(
         &'a self,
         library: &'a ReferenceLibrary,
         capacity_per_band: usize,
         library_rt_range: Option<(f32, f32)>,
+        dump: Option<&'a super::phase1_dump::Phase1Dump>,
     ) -> PrescoreBatch<'a, I> {
         PrescoreBatch {
             scorer: self,
@@ -1353,6 +1357,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             capacity_per_band,
             library_rt_range,
             workers: BlockWorkers::new(),
+            dump,
         }
     }
 
@@ -1426,6 +1431,7 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
         let peak_tolerance = scorer.broad_tolerance.peak_tolerance();
         let capacity_per_band = self.capacity_per_band;
         let library_rt_range = self.library_rt_range;
+        let dump = self.dump;
         let (heap, par_timings) = self.workers.fold_reduce(
             flats,
             || {
@@ -1446,16 +1452,16 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                     scorer.acquisition_rt_range_seconds(),
                 );
                 let mut t = PrescoreTimings::default();
-                #[cfg(feature = "phase1-dump")]
-                let mut dump = super::phase1_dump::Rows::new();
+                let mut rows = dump.map(super::phase1_dump::Rows::new);
                 for &flat in chunk {
                     let q = get_item(flat);
                     let result =
                         scorer.prescore_with_windows(&q, worker, &mut t, rt, &peak_tolerance);
-                    #[cfg(feature = "phase1-dump")]
-                    dump.push(library, &q, &result, worker, &|idx| {
-                        scorer.map_rt_index_to_milis(idx)
-                    });
+                    if let Some(rows) = rows.as_mut() {
+                        rows.push(library, &q, &result, worker, &|idx| {
+                            scorer.map_rt_index_to_milis(idx)
+                        });
+                    }
                     match result {
                         Ok((loc, rank)) => {
                             let cand = CalibrantCandidate {
@@ -1469,8 +1475,9 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                         Err(reason) => t.skips.bump(reason),
                     }
                 }
-                #[cfg(feature = "phase1-dump")]
-                dump.write();
+                if let Some(rows) = rows {
+                    rows.write();
+                }
                 (heap, t)
             },
             |(heap, timings), (partial_heap, partial_timings)| {

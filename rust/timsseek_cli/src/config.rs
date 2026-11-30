@@ -73,6 +73,9 @@ pub struct Config {
 pub struct DiagnosticsConfig {
     /// Local TSV with modified sequence and charge.
     pub trace_precursors: Option<std::path::PathBuf>,
+    /// Write every Phase-1 candidate to `phase1_candidates.tsv`.
+    #[serde(default)]
+    pub phase1_candidates: bool,
 }
 
 /// The slice of a configuration file `build-library` reads.

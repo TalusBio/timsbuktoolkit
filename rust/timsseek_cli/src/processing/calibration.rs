@@ -629,6 +629,7 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
     config: &CalibrationConfig,
     main_lookup: Option<&PrecursorFragmentLookup>,
     mapped_rt_range: Option<(f32, f32)>,
+    dump: Option<&timsseek::scoring::phase1_dump::Phase1Dump>,
 ) -> (
     Vec<CalibrantCandidate>,
     timsseek::scoring::PrescoreTimings,
@@ -670,7 +671,7 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
         }
     });
     let mut visited = 0usize;
-    let mut batch_scorer = pipeline.prescore_batches(speclib, capacity_per_band, rt_range);
+    let mut batch_scorer = pipeline.prescore_batches(speclib, capacity_per_band, rt_range, dump);
 
     // Order individual flat indices, not source-order chunks: libraries are
     // commonly ordered by RT, sequence, or decoy variant, and a prefix stop
@@ -1230,6 +1231,7 @@ mod tests {
             &[broad, narrow],
             2,
             library.rt_range(),
+            None,
             &mut timings,
         );
         let mut heap = CalibrantHeap::new(1);
@@ -1240,22 +1242,22 @@ mod tests {
         assert_eq!(heap.iter().next().unwrap().speclib_index, narrow);
     }
 
-    /// Run alone (`-- phase1_dump`): the dump path is read once per process.
-    #[cfg(feature = "phase1-dump")]
     #[test]
     fn phase1_dump_writes_one_row_per_candidate() {
         use timsseek::scoring::PrescoreTimings;
         use timsseek::scoring::phase1_dump::{
-            ENV_VAR,
             IDENTITY_COLUMNS,
+            Phase1Dump,
         };
         use timsseek::scoring::phase1_record::Phase1Record;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("phase1.tsv");
-        // SAFETY: the test runs alone, so nothing reads the environment
-        // concurrently.
-        unsafe { std::env::set_var(ENV_VAR, &path) };
+        let dump = Phase1Dump::create(&path).unwrap();
+        assert!(
+            Phase1Dump::create(&path).is_err(),
+            "an existing dump is not overwritten"
+        );
         let (library, pipeline) = flat_and_spike_candidates();
         let flats: Vec<_> = library.geometry().flats().collect();
         let mut timings = PrescoreTimings::default();
@@ -1264,8 +1266,10 @@ mod tests {
             &flats,
             2,
             library.rt_range(),
+            Some(&dump),
             &mut timings,
         );
+        dump.finish().unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = text.lines();
@@ -1391,7 +1395,8 @@ mod tests {
             assert!(!calibration.has_rt_calibration());
             // Prescore actually visits RT-free rows rather than returning early.
             if library_rt.is_none() {
-                let (_, timings, _) = phase1_prescore(&lib, &pipeline, 10, &config, None, None);
+                let (_, timings, _) =
+                    phase1_prescore(&lib, &pipeline, 10, &config, None, None, None);
                 assert_eq!(timings.n_passed_filter, 1);
                 assert_eq!(pipeline.index.queries.lock().unwrap().len(), 2);
             }

@@ -178,3 +178,4 @@ calibration_query_rt_window_minutes = 0.083333336   # 5 seconds (5 / 60)
 # trace_precursors = "precursors.tsv" # modified and charge columns, tab-separated
 # Also writes precursor_trace.elution_groups.json, for `timsquery_cli query-index` with
 # `"rt": "Unrestricted"` (groups without a Phase 3 apex carry RT 0).
+# phase1_candidates = false # write every Phase-1 candidate to phase1_candidates.tsv

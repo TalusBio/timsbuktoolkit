@@ -21,6 +21,8 @@ pub(crate) const PRECURSOR_TRACE_TSV: &str = "precursor_trace.tsv";
 /// The traced slots as `timsquery_cli query-index` elution groups; ids are the
 /// `elution_group_id` column of [`PRECURSOR_TRACE_TSV`].
 pub(crate) const PRECURSOR_TRACE_ELUTION_GROUPS: &str = "precursor_trace.elution_groups.json";
+/// Every Phase-1 candidate, with `[diagnostics] phase1_candidates`.
+pub(crate) const PHASE1_CANDIDATES_TSV: &str = "phase1_candidates.tsv";
 pub(crate) const PERFORMANCE_REPORT: &str = "performance_report.json";
 pub(crate) const FEATURE_STATS_TSV: &str = "results.feature_stats.tsv";
 pub(crate) const FEATURE_IMPORTANCE_TSV: &str = "results.feature_importance.tsv";
@@ -41,6 +43,7 @@ pub(crate) const PER_SAMPLE_ARTIFACTS: &[&str] = &[
     RESULTS_PARQUET,
     PRECURSOR_TRACE_TSV,
     PRECURSOR_TRACE_ELUTION_GROUPS,
+    PHASE1_CANDIDATES_TSV,
     PERFORMANCE_REPORT,
     FEATURE_STATS_TSV,
     FEATURE_IMPORTANCE_TSV,

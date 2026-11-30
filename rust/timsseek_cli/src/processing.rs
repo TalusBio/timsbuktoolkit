@@ -3,6 +3,7 @@ use crate::artifacts::{
     FEATURE_IMPORTANCE_TSV,
     FEATURE_STATS_TSV,
     PERFORMANCE_REPORT,
+    PHASE1_CANDIDATES_TSV,
     RESULTS_PARQUET,
 };
 use crate::mem_log::{
@@ -29,6 +30,7 @@ use timsseek::rt_calibration::{
     CalibrationResult,
     MzFitOutcome,
 };
+use timsseek::scoring::phase1_dump::Phase1Dump;
 use timsseek::scoring::pipeline::{
     Scorer,
     ShadowRun,
@@ -209,6 +211,8 @@ pub struct PipelineOptions<'a> {
     pub rescore_model: RescoreModel,
     pub rescore_seed_salt: RescoreSeedSalt,
     pub trace_selection: Option<&'a TraceSelection>,
+    /// `[diagnostics] phase1_candidates`: write every Phase-1 candidate.
+    pub phase1_candidates: bool,
 }
 
 fn mz_fit_summary(tolerance: &MzTolerance, outcome: Option<MzFitOutcome>) -> String {
@@ -253,6 +257,7 @@ where
         no_feature_stats,
         rescore_model,
         rescore_seed_salt,
+        phase1_candidates,
         ..
     } = *options;
     // === PHASE 1: Broad prescore -> collect top calibrants ===
@@ -273,6 +278,14 @@ where
     // dump reflects just this phase's work. Both calls no-op when the
     // `query-instr` feature is disabled.
     timscentroid::indexing::reset_for_each_peak_funnel();
+    let dump_path = std::path::Path::new(&out_path.uri).join(PHASE1_CANDIDATES_TSV);
+    let dump = phase1_candidates
+        .then(|| Phase1Dump::create(&dump_path))
+        .transpose()
+        .map_err(|source| TimsSeekError::Io {
+            source,
+            path: Some(dump_path.clone()),
+        })?;
     let step = TimedStep::begin("Phase 1: Prescore");
     let (calibrants, phase1_timings, mut calib_dash_state) = phase1_prescore(
         phase1_lib,
@@ -281,7 +294,14 @@ where
         calib_config,
         main_lookup.as_ref(),
         mapped_rt_range,
+        dump.as_ref(),
     );
+    if let Some(dump) = dump {
+        dump.finish().map_err(|source| TimsSeekError::Io {
+            source,
+            path: Some(dump_path),
+        })?;
+    }
     let phase1_ms = step
         .finish_with(format_args!(
             "{} calibrants/ {} candidates",
