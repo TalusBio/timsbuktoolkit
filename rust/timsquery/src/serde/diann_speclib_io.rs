@@ -227,6 +227,29 @@ impl<'a> Peptide<'a> {
         le_f32(self.buf, 16)
     }
 
+    /// The library RT as the arena stores it. Library iRT is dimensionless
+    /// here; it is kept raw (no minute->second scaling) -- Phase 1 RT
+    /// tolerance is unrestricted.
+    fn rt(&self) -> crate::models::RtCoordinate<'static> {
+        static INDEX: crate::models::RtAxis =
+            crate::models::RtAxis::NormalizedIndex { scale: None };
+        crate::models::RtCoordinate {
+            value: calibrt::LibraryRT(self.i_rt()),
+            axis: &INDEX,
+        }
+    }
+
+    /// A view over only the fixed header of the target peptide an entry at
+    /// `entry_start` opens with: enough to read its m/z and RT without decoding
+    /// the rest of the entry. The offset came from the serial entry scan, so the
+    /// header is in bounds.
+    fn header_at(bytes: &'a [u8], entry_start: usize, version: i32) -> Self {
+        Self {
+            buf: &bytes[entry_start..entry_start + Self::header_len(version)],
+            version,
+        }
+    }
+
     /// Ion mobility (1/K0). Absent (returns 0.0) before version -2.
     fn i_im(&self) -> f32 {
         if self.version <= -2 {
@@ -517,6 +540,12 @@ impl SpecLib {
                 |(mut geom, mut frag_intens, mut stats, mut scratch),
                  &off|
                  -> Result<_, TargetReadingError> {
+                    // Decided on the target peptide's fixed header, so a dropped
+                    // entry is never decoded: no name, no fragments, no stats.
+                    let header = Peptide::header_at(self.data.bytes(), off, self.version);
+                    if !geom.admits_precursor(header.mz() as f64, Some(header.rt())) {
+                        return Ok((geom, frag_intens, stats, scratch));
+                    }
                     let mut cur = Cursor::new(self.data.bytes());
                     cur.pos = off;
                     let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
@@ -730,16 +759,6 @@ fn map_entry(
             "entry {name:?}: precursor charge {charge} out of range 1..=255 (corrupt record?)"
         )));
     }
-    // Library iRT is dimensionless here; keep it raw (no minute->second
-    // scaling) -- Phase 1 RT tolerance is unrestricted.
-    let rt = Some(crate::models::RtCoordinate {
-        value: calibrt::LibraryRT(pep.i_rt()),
-        axis: &crate::models::RtAxis::NormalizedIndex { scale: None },
-    });
-    // Outside the acquisition: return before any fragment or intensity is pushed.
-    if !geom.admits_precursor(pep.mz() as f64, rt) {
-        return Ok(());
-    }
     let charge_suffix = charge.to_string();
     let modified_peptide = match name.strip_suffix(&charge_suffix) {
         Some(prefix) => prefix.to_string(),
@@ -877,7 +896,7 @@ fn map_entry(
     geom.push_row(Row {
         precursor_mz: pep.mz() as f64,
         charge: charge as u8,
-        rt,
+        rt: Some(pep.rt()),
         mobility: pep.i_im(),
         frags: &frags,
         analyte: crate::chemistry::analyte::Analyte::from_sequence(&modified_peptide).as_input(),
@@ -1325,5 +1344,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A dropped entry is decided on its fixed header and never decoded: an
+    /// impossible precursor charge in it fails an unfiltered parse and never
+    /// reaches a filtered one.
+    #[test]
+    fn an_entry_outside_the_filter_is_never_decoded() {
+        let mut buf = std::fs::read(fixture_path()).unwrap();
+        let lib = SpecLib::open(std::io::Cursor::new(&buf[..])).unwrap();
+        let first = lib.entries_start;
+        let header = Peptide::header_at(lib.data.bytes(), first, lib.version);
+        let first_mz = f64::from(header.mz());
+        let (geom, ..) = lib.parse_parallel(PrecursorFilter::Unrestricted).unwrap();
+        let mzs: Vec<f64> = (0..geom.n_rows())
+            .map(|i| geom.inner.precursor_mz[i])
+            .filter(|mz| *mz != first_mz)
+            .collect();
+        // Keep every entry on whichever side of the first holds more of them.
+        let above = mzs.iter().filter(|mz| **mz > first_mz).count();
+        let range = if above * 2 >= mzs.len() {
+            crate::utils::TupleRange::try_new(first_mz + 1e-3, 1e5)
+        } else {
+            crate::utils::TupleRange::try_new(1.0, first_mz - 1e-3)
+        }
+        .unwrap();
+        // The first entry's target charge (bytes 4..8 of its peptide header).
+        buf[first + 4..first + 8].copy_from_slice(&0i32.to_le_bytes());
+
+        let broken = || SpecLib::open(std::io::Cursor::new(&buf[..])).unwrap();
+        assert!(
+            broken()
+                .parse_parallel(PrecursorFilter::Unrestricted)
+                .is_err()
+        );
+        let (geom, frag_intens, _stats, at_eof) = broken()
+            .parse_parallel(PrecursorFilter::Within(range))
+            .unwrap();
+        assert!(at_eof);
+        assert!(geom.n_rows() > 0);
+        assert_eq!(frag_intens.len(), geom.n_fragments());
+        assert!(geom.inner.scope.rows_dropped > 0);
     }
 }
