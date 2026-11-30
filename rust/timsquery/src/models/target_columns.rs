@@ -318,10 +318,11 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
         self
     }
 
-    /// Widen the library RT extent by a row a source saw but filtered
-    /// upstream (a prediction cut to the range), before anything else decides
-    /// on the row. A reader that filters calls [`Self::admits_precursor`],
-    /// which does this for every row it decides on.
+    /// Widen the library RT extent by a row a source already filtered
+    /// upstream (a prediction made inside the range), before anything else,
+    /// such as the decoy policy, decides on the row. Rows the source dropped
+    /// never arrive, so they are not covered. A reader that filters calls
+    /// [`Self::admits_precursor`], which does this for every row it decides on.
     pub fn saw_row_rt(&mut self, rt: f32) {
         self.inner.scope.cover_rt(rt);
     }
