@@ -459,31 +459,8 @@ impl StorageProvider {
         let result = match self.store.get(&object_path).await {
             Ok(res) => res,
             Err(e) => {
-                // Categorize the error properly based on what it actually is
-                let error_str = e.to_string();
                 debug!("Error getting object: {:?}", e);
-
-                // Check if it's an authentication/permission error
-                let error_kind = if error_str.contains("ExpiredToken")
-                    || error_str.contains("The provided token has expired")
-                    || error_str.contains("Access Denied")
-                    || error_str.contains("InvalidAccessKeyId")
-                    || error_str.contains("SignatureDoesNotMatch")
-                    || error_str.contains("Forbidden")
-                    || error_str.contains("status: 401")
-                    || error_str.contains("status: 403")
-                {
-                    std::io::ErrorKind::PermissionDenied
-                } else if matches!(e, object_store::Error::NotFound { .. })
-                    || error_str.contains("status: 404")
-                    || error_str.contains("NotFound")
-                {
-                    std::io::ErrorKind::NotFound
-                } else {
-                    // For other errors, use Other to indicate an unexpected issue
-                    std::io::ErrorKind::Other
-                };
-
+                let error_kind = store_error_kind(&e);
                 let mut msg = format!("Failed to read object at path {}: {}", object_path, e);
                 if error_kind == std::io::ErrorKind::NotFound
                     && let Some(hint) = percent_escape_hint(path)
@@ -652,6 +629,40 @@ impl StorageProvider {
 
             Ok(columns)
         })
+    }
+}
+
+/// The `io::ErrorKind` for a failed object read. Typed variants decide first;
+/// only `Generic` errors, where the S3 client reports credential failures, are
+/// classified by their message. A key is never matched as text, so a name
+/// holding "Forbidden" cannot turn a missing object into a permission error.
+fn store_error_kind(error: &object_store::Error) -> std::io::ErrorKind {
+    use std::io::ErrorKind;
+    match error {
+        object_store::Error::NotFound { .. } => ErrorKind::NotFound,
+        object_store::Error::PermissionDenied { .. }
+        | object_store::Error::Unauthenticated { .. } => ErrorKind::PermissionDenied,
+        object_store::Error::Generic { source, .. } => {
+            let message = source.to_string();
+            let denied = [
+                "ExpiredToken",
+                "The provided token has expired",
+                "Access Denied",
+                "InvalidAccessKeyId",
+                "SignatureDoesNotMatch",
+                "Forbidden",
+                "status: 401",
+                "status: 403",
+            ];
+            if denied.iter().any(|needle| message.contains(needle)) {
+                ErrorKind::PermissionDenied
+            } else if message.contains("status: 404") {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::Other
+            }
+        }
+        _ => ErrorKind::Other,
     }
 }
 
@@ -1017,5 +1028,23 @@ mod s3_layer0_tests {
         assert!(read.contains("pass that name"), "{read}");
         let plain = p.head("absent.bin").unwrap_err().to_string();
         assert!(!plain.contains("percent-escapes"), "{plain}");
+    }
+
+    /// `read_bytes` classifies by error type, not message: a missing key whose
+    /// name holds a permission word is still not found, and keeps the hint.
+    #[test]
+    fn read_bytes_missing_key_is_not_found_whatever_its_name() {
+        let (_dir, p) = local_provider();
+        let error = p.read_bytes("Forbidden status: 403.bin").unwrap_err();
+        let SerializationError::Io(io) = &error else {
+            panic!("expected Io, got {error}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{error}");
+        let error = p.read_bytes("Access%20Denied.bin").unwrap_err();
+        let SerializationError::Io(io) = &error else {
+            panic!("expected Io, got {error}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{error}");
+        assert!(error.to_string().contains("pass that name"), "{error}");
     }
 }
