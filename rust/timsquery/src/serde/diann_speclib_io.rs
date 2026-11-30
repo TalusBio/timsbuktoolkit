@@ -40,6 +40,7 @@ use crate::models::capabilities::{
 };
 use crate::models::precursor_filter::PrecursorFilter;
 use crate::models::{
+    LibraryScope,
     Row,
     TargetCapabilities,
     TargetColumnsBuilder,
@@ -470,21 +471,13 @@ impl SpecLib {
         })
     }
 
-    /// Bound pre-allocation so a corrupt entry count can't reserve gigabytes.
-    fn capacity_hint(&self) -> usize {
-        bounded_capacity(
-            self.n_entries,
-            self.data.bytes().len().saturating_sub(self.entries_start),
-            MIN_ENTRY_BYTES,
-        )
-    }
-
     /// Parse and map every entry, doing the per-entry work in parallel.
     ///
-    /// Phase A (serial, allocation-free): walk the variable-length envelope
-    /// recording each entry's start offset. Boundary finding is inherently
-    /// sequential -- an entry's position depends on all prior entries' lengths.
-    /// This is the ~1 core the format forces; it does no allocation or mapping.
+    /// Phase A (serial): walk the variable-length envelope, decide each entry on
+    /// its fixed header, and record the start offset of each admitted one.
+    /// Boundary finding is inherently sequential -- an entry's position depends
+    /// on all prior entries' lengths. This is the ~1 core the format forces; it
+    /// does no decoding or mapping.
     ///
     /// Phase B (parallel): each entry is re-parsed and mapped independently from
     /// its offset. All per-entry work (`read_entry`, `map_entry`) is pure and
@@ -501,12 +494,20 @@ impl SpecLib {
         use rayon::prelude::*;
 
         // Phase A: serial offset scan, then the trailing section 8 / EOF check.
+        // Each entry is decided on its target peptide's fixed header here, so
+        // only admitted entries are queued for decoding and a dropped one is
+        // never decoded: no name, no fragments, no stats.
+        let mut scope = LibraryScope::new(precursor);
         let mut c = Cursor::new(self.data.bytes());
         c.pos = self.entries_start;
-        let mut offsets = Vec::with_capacity(self.capacity_hint());
+        let mut offsets = Vec::new();
         for _ in 0..self.n_entries {
-            offsets.push(c.mark());
+            let off = c.mark();
             skip_entry(&mut c, self.version)?;
+            let header = Peptide::header_at(self.data.bytes(), off, self.version);
+            if scope.admits_precursor(f64::from(header.mz()), Some(header.rt())) {
+                offsets.push(off);
+            }
         }
         if self.version <= -1 && !c.at_eof() {
             c.skip_vec_i32()?; // section 8: elution_groups (discard)
@@ -540,12 +541,6 @@ impl SpecLib {
                 |(mut geom, mut frag_intens, mut stats, mut scratch),
                  &off|
                  -> Result<_, TargetReadingError> {
-                    // Decided on the target peptide's fixed header, so a dropped
-                    // entry is never decoded: no name, no fragments, no stats.
-                    let header = Peptide::header_at(self.data.bytes(), off, self.version);
-                    if !geom.admits_precursor(header.mz() as f64, Some(header.rt())) {
-                        return Ok((geom, frag_intens, stats, scratch));
-                    }
                     let mut cur = Cursor::new(self.data.bytes());
                     cur.pos = off;
                     let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
@@ -574,6 +569,10 @@ impl SpecLib {
                 },
             )?;
 
+        // The scan decided every entry; the shards only recorded the filter
+        // and pushed what it admitted.
+        let mut geom = geom;
+        geom.inner.scope.merge(scope);
         Ok((geom, frag_intens, stats, at_eof))
     }
 }
