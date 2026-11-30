@@ -3,7 +3,8 @@
 //! calibrant selection; the search never reads it.
 //!
 //! Tab-separated, one header line, then one row per candidate Phase 1 scores
-//! (every slot past the precursor-range gate): [`IDENTITY_COLUMNS`] then
+//! (every slot Phase 1 visits past the precursor-range gate; convergence can
+//! stop before visiting all): [`IDENTITY_COLUMNS`] then
 //! [`Phase1Record::COLUMNS`](super::phase1_record::Phase1Record::COLUMNS).
 //! `status` is `ok`, or the reason it has no apex (extraction or apex
 //! finding); such a row's record is NaN.
