@@ -951,7 +951,7 @@ mod tests {
         let v6: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(SavedCalibration::from_json_value(v6.clone()).is_ok());
 
-        let edits: [Edit; 6] = [
+        let edits: [Edit; 8] = [
             ("shared ms tolerance", |json| {
                 let tolerance = json["residuals"]["tolerance"].as_object_mut().unwrap();
                 let shared = tolerance.remove("ms1").unwrap();
@@ -980,6 +980,13 @@ mod tests {
             }),
             ("unknown stats key", |json| {
                 json["residuals"]["errors"]["rt_seconds"]["extra"] = serde_json::json!(1);
+            }),
+            ("lowercase tolerance alias", |json| {
+                json["residuals"]["tolerance"]["ms1"] = serde_json::json!({"ppm": [1.0, 1.0]});
+            }),
+            ("positional stats", |json| {
+                json["residuals"]["errors"]["rt_seconds"] =
+                    serde_json::json!([4.0, 1.0, 6.0, 2.0, 3]);
             }),
         ];
         for (what, edit) in edits {

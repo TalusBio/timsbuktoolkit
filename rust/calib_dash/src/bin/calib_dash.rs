@@ -70,11 +70,11 @@ fn main() {
     dash.finish();
 }
 
-/// Reads `path` and keeps only the snapshot. The residual block is left opaque --
-/// nothing here reads it -- and the provenance warning is dropped: there is no raw
+/// Reads `path` and keeps only the snapshot. v6 residuals are validated against
+/// the v6 layout and then dropped -- nothing here reads them -- and the provenance warning is dropped: there is no raw
 /// file to check the calibration against.
 fn load_snapshot(path: &Path) -> Result<CalibrationSnapshot, String> {
-    let (saved, _) = calibrt::SavedCalibration::<serde_json::Value>::read(path, None)
+    let (saved, _) = calibrt::SavedCalibration::<calibrt::UnreadResiduals>::read(path, None)
         .map_err(|error| error.to_string())?;
     Ok(saved.calibration().clone())
 }

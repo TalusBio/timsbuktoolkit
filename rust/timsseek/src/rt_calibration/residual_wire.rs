@@ -1,10 +1,9 @@
-//! The residual block's wire forms in `calibration.json`.
+//! How [`ResidualBlock`] reads and writes in `calibration.json`.
 //!
 //! v4 and v5 decode leniently, through the in-memory types' own serde (aliases
 //! and the shared `ms` tolerance included), and normalize into
-//! [`ResidualBlock`]. v6 has a strict tree of its own: every struct denies
-//! unknown keys, every key is required, and no v4 spelling is accepted. The two
-//! never share a struct, so loosening a legacy decoder cannot loosen v6.
+//! [`ResidualBlock`]. v6 goes through calibrt's strict [`ResidualsV6`], the one
+//! layout every v6 reader decodes.
 use super::{
     DerivationParams,
     DimensionErrors,
@@ -19,11 +18,26 @@ use super::{
     ResidualBlock,
     SigmaTriplet,
 };
-use calibrt::required_nullable;
-use serde::{
-    Deserialize,
-    Serialize,
+use calibrt::{
+    DerivationV6,
+    ErrorsV6,
+    FloorsV6,
+    HistogramV6,
+    HistogramsV6,
+    MobilityToleranceV6,
+    MzFitFailureV6,
+    MzFitOutcomeV6,
+    MzFitV6,
+    MzFitsV6,
+    MzToleranceV6,
+    QuadToleranceV6,
+    ResidualsV6,
+    RtToleranceV6,
+    SigmaV6,
+    StatsV6,
+    ToleranceV6,
 };
+use serde::Deserialize;
 use timsquery::Tolerance;
 use timsquery::models::tolerance::{
     MobilityTolerance,
@@ -32,9 +46,23 @@ use timsquery::models::tolerance::{
     RtTolerance,
 };
 
+/// The v4/v5 residual block, decoded as those readers always did: `errors`
+/// accepts v4's `mz_ppm`, `tolerance` v4's shared `ms`, and unknown keys pass.
+#[derive(Deserialize)]
+pub struct ResidualsLegacy {
+    errors: DimensionErrors,
+    #[serde(default)]
+    mz_error_histograms: Option<MzErrorHistograms>,
+    #[serde(default)]
+    mz_fits: Option<MzFits>,
+    #[serde(default)]
+    poisson_gain: Option<f64>,
+    derivation: DerivationParams,
+    tolerance: Tolerance,
+}
+
 impl calibrt::ResidualCodec for ResidualBlock {
     type Legacy = ResidualsLegacy;
-    type V6 = ResidualsV6;
 
     fn from_legacy(legacy: ResidualsLegacy) -> Self {
         let ResidualsLegacy {
@@ -66,18 +94,18 @@ impl calibrt::ResidualCodec for ResidualBlock {
         } = wire;
         Self {
             errors: DimensionErrors {
-                ms1_mz_ppm: errors.ms1_mz_ppm.into(),
-                ms2_mz_ppm: errors.ms2_mz_ppm.into(),
-                mobility_pct: errors.mobility_pct.into(),
-                rt_seconds: errors.rt_seconds.into(),
+                ms1_mz_ppm: stats(&errors.ms1_mz_ppm),
+                ms2_mz_ppm: stats(&errors.ms2_mz_ppm),
+                mobility_pct: stats(&errors.mobility_pct),
+                rt_seconds: stats(&errors.rt_seconds),
             },
             mz_error_histograms: mz_error_histograms.map(|h| MzErrorHistograms {
-                ms1: h.ms1.into(),
-                ms2: h.ms2.into(),
+                ms1: histogram(h.ms1),
+                ms2: histogram(h.ms2),
             }),
             mz_fits: mz_fits.map(|fits| MzFits {
-                ms1: fits.ms1.into(),
-                ms2: fits.ms2.into(),
+                ms1: fit_outcome(fits.ms1),
+                ms2: fit_outcome(fits.ms2),
             }),
             poisson_gain,
             derivation: DerivationParams {
@@ -93,15 +121,27 @@ impl calibrt::ResidualCodec for ResidualBlock {
                 },
             },
             tolerance: Tolerance {
-                ms1: tolerance.ms1,
-                ms2: tolerance.ms2,
-                rt: tolerance.rt,
-                mobility: tolerance.mobility,
-                quad: tolerance.quad,
+                ms1: mz_tolerance(tolerance.ms1),
+                ms2: mz_tolerance(tolerance.ms2),
+                rt: match tolerance.rt {
+                    RtToleranceV6::Minutes(window) => RtTolerance::Minutes(window),
+                    RtToleranceV6::Pct(window) => RtTolerance::Pct(window),
+                    RtToleranceV6::Unrestricted => RtTolerance::Unrestricted,
+                },
+                mobility: match tolerance.mobility {
+                    MobilityToleranceV6::Absolute(window) => MobilityTolerance::Absolute(window),
+                    MobilityToleranceV6::Pct(window) => MobilityTolerance::Pct(window),
+                    MobilityToleranceV6::Unrestricted => MobilityTolerance::Unrestricted,
+                },
+                quad: match tolerance.quad {
+                    QuadToleranceV6::Absolute(window) => QuadTolerance::Absolute(window),
+                },
             },
         }
     }
+}
 
+impl calibrt::ResidualEncode for ResidualBlock {
     fn to_v6(&self) -> ResidualsV6 {
         let Self {
             errors,
@@ -113,18 +153,18 @@ impl calibrt::ResidualCodec for ResidualBlock {
         } = self;
         ResidualsV6 {
             errors: ErrorsV6 {
-                ms1_mz_ppm: (&errors.ms1_mz_ppm).into(),
-                ms2_mz_ppm: (&errors.ms2_mz_ppm).into(),
-                mobility_pct: (&errors.mobility_pct).into(),
-                rt_seconds: (&errors.rt_seconds).into(),
+                ms1_mz_ppm: stats_v6(&errors.ms1_mz_ppm),
+                ms2_mz_ppm: stats_v6(&errors.ms2_mz_ppm),
+                mobility_pct: stats_v6(&errors.mobility_pct),
+                rt_seconds: stats_v6(&errors.rt_seconds),
             },
             mz_error_histograms: mz_error_histograms.as_ref().map(|h| HistogramsV6 {
-                ms1: (&h.ms1).into(),
-                ms2: (&h.ms2).into(),
+                ms1: histogram_v6(&h.ms1),
+                ms2: histogram_v6(&h.ms2),
             }),
             mz_fits: mz_fits.map(|fits| MzFitsV6 {
-                ms1: fits.ms1.into(),
-                ms2: fits.ms2.into(),
+                ms1: fit_outcome_v6(fits.ms1),
+                ms2: fit_outcome_v6(fits.ms2),
             }),
             poisson_gain: *poisson_gain,
             derivation: DerivationV6 {
@@ -140,329 +180,190 @@ impl calibrt::ResidualCodec for ResidualBlock {
                 },
             },
             tolerance: ToleranceV6 {
-                ms1: tolerance.ms1,
-                ms2: tolerance.ms2,
-                rt: tolerance.rt.clone(),
-                mobility: tolerance.mobility.clone(),
-                quad: tolerance.quad.clone(),
+                ms1: mz_tolerance_v6(tolerance.ms1),
+                ms2: mz_tolerance_v6(tolerance.ms2),
+                rt: match tolerance.rt {
+                    RtTolerance::Minutes(window) => RtToleranceV6::Minutes(window),
+                    RtTolerance::Pct(window) => RtToleranceV6::Pct(window),
+                    RtTolerance::Unrestricted => RtToleranceV6::Unrestricted,
+                },
+                mobility: match tolerance.mobility {
+                    MobilityTolerance::Absolute(window) => MobilityToleranceV6::Absolute(window),
+                    MobilityTolerance::Pct(window) => MobilityToleranceV6::Pct(window),
+                    MobilityTolerance::Unrestricted => MobilityToleranceV6::Unrestricted,
+                },
+                quad: match tolerance.quad {
+                    QuadTolerance::Absolute(window) => QuadToleranceV6::Absolute(window),
+                },
             },
         }
     }
 }
 
-/// The v4/v5 residual block, decoded as those readers always did: `errors`
-/// accepts v4's `mz_ppm`, `tolerance` v4's shared `ms`, and unknown keys pass.
-#[derive(Deserialize)]
-pub struct ResidualsLegacy {
-    errors: DimensionErrors,
-    #[serde(default)]
-    mz_error_histograms: Option<MzErrorHistograms>,
-    #[serde(default)]
-    mz_fits: Option<MzFits>,
-    #[serde(default)]
-    poisson_gain: Option<f64>,
-    derivation: DerivationParams,
-    tolerance: Tolerance,
-}
-
-/// The v6 residual block.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResidualsV6 {
-    errors: ErrorsV6,
-    #[serde(deserialize_with = "required_nullable")]
-    mz_error_histograms: Option<HistogramsV6>,
-    #[serde(deserialize_with = "required_nullable")]
-    mz_fits: Option<MzFitsV6>,
-    #[serde(deserialize_with = "required_nullable")]
-    poisson_gain: Option<f64>,
-    derivation: DerivationV6,
-    tolerance: ToleranceV6,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ErrorsV6 {
-    ms1_mz_ppm: StatsV6,
-    ms2_mz_ppm: StatsV6,
-    mobility_pct: StatsV6,
-    rt_seconds: StatsV6,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StatsV6 {
-    mean: f32,
-    stdev: f32,
-    median: f32,
-    mad: f32,
-    n: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistogramsV6 {
-    ms1: HistogramV6,
-    ms2: HistogramV6,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistogramV6 {
-    start_ppm: f64,
-    bin_width_ppm: f64,
-    counts: Vec<u32>,
-    underflow: u32,
-    overflow: u32,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MzFitsV6 {
-    ms1: MzFitOutcomeV6,
-    ms2: MzFitOutcomeV6,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum MzFitOutcomeV6 {
-    Fitted {
-        mu: f64,
-        sigma: f64,
-        background_fraction: f64,
-        iterations: u16,
-        converged: bool,
-        n: usize,
-    },
-    Fallback {
-        reason: MzFitFailure,
-        n: usize,
-        #[serde(deserialize_with = "required_nullable")]
-        estimate: Option<MzFitV6>,
-    },
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MzFitV6 {
-    mu: f64,
-    sigma: f64,
-    background_fraction: f64,
-    iterations: u16,
-    converged: bool,
-    n: usize,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DerivationV6 {
-    method: String,
-    sigma: SigmaV6,
-    floors: FloorsV6,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SigmaV6 {
-    mz: f32,
-    mobility: f32,
-    rt: f32,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FloorsV6 {
-    mobility_pct: f32,
-    rt_minutes: f32,
-}
-
-/// Separate `ms1` and `ms2`, all five keys required: v4's shared `ms` is not v6.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToleranceV6 {
-    ms1: MzTolerance,
-    ms2: MzTolerance,
-    rt: RtTolerance,
-    mobility: MobilityTolerance,
-    quad: QuadTolerance,
-}
-
-impl From<&ErrorStats> for StatsV6 {
-    fn from(stats: &ErrorStats) -> Self {
-        let ErrorStats {
-            mean,
-            stdev,
-            median,
-            mad,
-            n,
-        } = *stats;
-        Self {
-            mean,
-            stdev,
-            median,
-            mad,
-            n,
-        }
+fn stats(wire: &StatsV6) -> ErrorStats {
+    let StatsV6 {
+        mean,
+        stdev,
+        median,
+        mad,
+        n,
+    } = *wire;
+    ErrorStats {
+        mean,
+        stdev,
+        median,
+        mad,
+        n,
     }
 }
 
-impl From<StatsV6> for ErrorStats {
-    fn from(stats: StatsV6) -> Self {
-        let StatsV6 {
-            mean,
-            stdev,
-            median,
-            mad,
-            n,
-        } = stats;
-        Self {
-            mean,
-            stdev,
-            median,
-            mad,
-            n,
-        }
+fn stats_v6(stats: &ErrorStats) -> StatsV6 {
+    let ErrorStats {
+        mean,
+        stdev,
+        median,
+        mad,
+        n,
+    } = *stats;
+    StatsV6 {
+        mean,
+        stdev,
+        median,
+        mad,
+        n,
     }
 }
 
-impl From<&MzErrorHistogram> for HistogramV6 {
-    fn from(histogram: &MzErrorHistogram) -> Self {
-        let MzErrorHistogram {
-            start_ppm,
-            bin_width_ppm,
-            counts,
-            underflow,
-            overflow,
-        } = histogram;
-        Self {
-            start_ppm: *start_ppm,
-            bin_width_ppm: *bin_width_ppm,
-            counts: counts.clone(),
-            underflow: *underflow,
-            overflow: *overflow,
-        }
+fn histogram(wire: HistogramV6) -> MzErrorHistogram {
+    let HistogramV6 {
+        start_ppm,
+        bin_width_ppm,
+        counts,
+        underflow,
+        overflow,
+    } = wire;
+    MzErrorHistogram {
+        start_ppm,
+        bin_width_ppm,
+        counts,
+        underflow,
+        overflow,
     }
 }
 
-impl From<HistogramV6> for MzErrorHistogram {
-    fn from(histogram: HistogramV6) -> Self {
-        let HistogramV6 {
-            start_ppm,
-            bin_width_ppm,
-            counts,
-            underflow,
-            overflow,
-        } = histogram;
-        Self {
-            start_ppm,
-            bin_width_ppm,
-            counts,
-            underflow,
-            overflow,
-        }
+fn histogram_v6(histogram: &MzErrorHistogram) -> HistogramV6 {
+    let MzErrorHistogram {
+        start_ppm,
+        bin_width_ppm,
+        counts,
+        underflow,
+        overflow,
+    } = histogram;
+    HistogramV6 {
+        start_ppm: *start_ppm,
+        bin_width_ppm: *bin_width_ppm,
+        counts: counts.clone(),
+        underflow: *underflow,
+        overflow: *overflow,
     }
 }
 
-impl From<MzFit> for MzFitV6 {
-    fn from(fit: MzFit) -> Self {
-        let MzFit {
-            mu,
-            sigma,
-            background_fraction,
-            iterations,
-            converged,
-            n,
-        } = fit;
-        Self {
-            mu,
-            sigma,
-            background_fraction,
-            iterations,
-            converged,
-            n,
-        }
+fn mz_fit(wire: MzFitV6) -> MzFit {
+    let MzFitV6 {
+        mu,
+        sigma,
+        background_fraction,
+        iterations,
+        converged,
+        n,
+    } = wire;
+    MzFit {
+        mu,
+        sigma,
+        background_fraction,
+        iterations,
+        converged,
+        n,
     }
 }
 
-impl From<MzFitV6> for MzFit {
-    fn from(fit: MzFitV6) -> Self {
-        let MzFitV6 {
-            mu,
-            sigma,
-            background_fraction,
-            iterations,
-            converged,
-            n,
-        } = fit;
-        Self {
-            mu,
-            sigma,
-            background_fraction,
-            iterations,
-            converged,
-            n,
-        }
+fn mz_fit_v6(fit: MzFit) -> MzFitV6 {
+    let MzFit {
+        mu,
+        sigma,
+        background_fraction,
+        iterations,
+        converged,
+        n,
+    } = fit;
+    MzFitV6 {
+        mu,
+        sigma,
+        background_fraction,
+        iterations,
+        converged,
+        n,
     }
 }
 
-impl From<MzFitOutcome> for MzFitOutcomeV6 {
-    fn from(outcome: MzFitOutcome) -> Self {
-        match outcome {
-            MzFitOutcome::Fitted(MzFit {
-                mu,
-                sigma,
-                background_fraction,
-                iterations,
-                converged,
-                n,
-            }) => Self::Fitted {
-                mu,
-                sigma,
-                background_fraction,
-                iterations,
-                converged,
-                n,
+fn fit_outcome(wire: MzFitOutcomeV6) -> MzFitOutcome {
+    match wire {
+        MzFitOutcomeV6::Fitted(fit) => MzFitOutcome::Fitted(mz_fit(fit)),
+        MzFitOutcomeV6::Fallback {
+            reason,
+            n,
+            estimate,
+        } => MzFitOutcome::Fallback {
+            reason: match reason {
+                MzFitFailureV6::NoSharedPpmWindow => MzFitFailure::NoSharedPpmWindow,
+                MzFitFailureV6::InvalidWindow => MzFitFailure::InvalidWindow,
+                MzFitFailureV6::TooFewSamples => MzFitFailure::TooFewSamples,
+                MzFitFailureV6::CollapsedSigma => MzFitFailure::CollapsedSigma,
+                MzFitFailureV6::BackgroundDominated => MzFitFailure::BackgroundDominated,
+                MzFitFailureV6::GaussianSpansWindow => MzFitFailure::GaussianSpansWindow,
+                MzFitFailureV6::NoEvidenceAgainstUniform => MzFitFailure::NoEvidenceAgainstUniform,
+                MzFitFailureV6::WindowDoesNotOverlap => MzFitFailure::WindowDoesNotOverlap,
             },
-            MzFitOutcome::Fallback {
-                reason,
-                n,
-                estimate,
-            } => Self::Fallback {
-                reason,
-                n,
-                estimate: estimate.map(MzFitV6::from),
-            },
-        }
+            n,
+            estimate: estimate.map(mz_fit),
+        },
     }
 }
 
-impl From<MzFitOutcomeV6> for MzFitOutcome {
-    fn from(outcome: MzFitOutcomeV6) -> Self {
-        match outcome {
-            MzFitOutcomeV6::Fitted {
-                mu,
-                sigma,
-                background_fraction,
-                iterations,
-                converged,
-                n,
-            } => Self::Fitted(MzFit {
-                mu,
-                sigma,
-                background_fraction,
-                iterations,
-                converged,
-                n,
-            }),
-            MzFitOutcomeV6::Fallback {
-                reason,
-                n,
-                estimate,
-            } => Self::Fallback {
-                reason,
-                n,
-                estimate: estimate.map(MzFit::from),
+fn fit_outcome_v6(outcome: MzFitOutcome) -> MzFitOutcomeV6 {
+    match outcome {
+        MzFitOutcome::Fitted(fit) => MzFitOutcomeV6::Fitted(mz_fit_v6(fit)),
+        MzFitOutcome::Fallback {
+            reason,
+            n,
+            estimate,
+        } => MzFitOutcomeV6::Fallback {
+            reason: match reason {
+                MzFitFailure::NoSharedPpmWindow => MzFitFailureV6::NoSharedPpmWindow,
+                MzFitFailure::InvalidWindow => MzFitFailureV6::InvalidWindow,
+                MzFitFailure::TooFewSamples => MzFitFailureV6::TooFewSamples,
+                MzFitFailure::CollapsedSigma => MzFitFailureV6::CollapsedSigma,
+                MzFitFailure::BackgroundDominated => MzFitFailureV6::BackgroundDominated,
+                MzFitFailure::GaussianSpansWindow => MzFitFailureV6::GaussianSpansWindow,
+                MzFitFailure::NoEvidenceAgainstUniform => MzFitFailureV6::NoEvidenceAgainstUniform,
+                MzFitFailure::WindowDoesNotOverlap => MzFitFailureV6::WindowDoesNotOverlap,
             },
-        }
+            n,
+            estimate: estimate.map(mz_fit_v6),
+        },
+    }
+}
+
+fn mz_tolerance(wire: MzToleranceV6) -> MzTolerance {
+    match wire {
+        MzToleranceV6::Absolute(window) => MzTolerance::Absolute(window),
+        MzToleranceV6::Ppm(window) => MzTolerance::Ppm(window),
+    }
+}
+
+fn mz_tolerance_v6(tolerance: MzTolerance) -> MzToleranceV6 {
+    match tolerance {
+        MzTolerance::Absolute(window) => MzToleranceV6::Absolute(window),
+        MzTolerance::Ppm(window) => MzToleranceV6::Ppm(window),
     }
 }

@@ -66,9 +66,12 @@ one in-memory type. An unknown or missing version, a body that does not match
 its version, or a self-contradicting v6 body is a typed `CalibrationFileError`.
 Writers always emit v6. v6 has wire types of its own, separate from the
 in-memory ones: every v6 struct rejects unknown keys and requires every key
-(nullable ones are written as `null`), and the residual block has a strict v6
-layout that refuses v4 spellings such as the shared `ms` tolerance or
-`errors.mz_ppm`. v4 and v5 keep their lenient decoding and are normalized when
+(nullable ones are written as `null`), every struct must be a JSON object (no
+positional arrays), and the residual block has one strict v6 layout,
+`calibrt::ResidualsV6`, that every reader decodes: it refuses v4 spellings such
+as the shared `ms` tolerance or `errors.mz_ppm`, and tolerance tags are
+canonical only (`Ppm`, not `ppm`). `calib_dash` validates v6 residuals that way
+and drops them. v4 and v5 keep their lenient decoding and are normalized when
 converted. The snapshot and the fit record are read-only on
 `SavedCalibration`; every write re-derives `fit` by refitting the snapshot, so
 a stale or edited fit in a loaded file is never written back. Loaders refit and

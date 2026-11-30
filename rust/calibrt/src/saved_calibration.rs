@@ -8,6 +8,10 @@
 //! own: an in-memory type can change without changing what v6 accepts. Adding a
 //! version means one wire tree, one [`CalibrationVersion`] variant, and one arm
 //! in [`SavedCalibration::from_json_value`].
+use crate::residuals_v6::{
+    self,
+    ResidualsV6,
+};
 use crate::{
     CalibrationSnapshot,
     CalibrationState,
@@ -108,36 +112,38 @@ impl std::error::Error for CalibrationFileError {
     }
 }
 
-/// How a residual block reads and writes in each format. This crate does not
-/// interpret residuals, so the crate that measures them owns their wire forms.
+/// How a reader decodes a residual block. This crate owns the one strict v6
+/// layout, [`ResidualsV6`]; the crate that measures residuals owns their
+/// in-memory form and the lenient v4/v5 decoding.
 pub trait ResidualCodec: Sized {
     /// The v4/v5 residual layout, decoded as leniently as those readers always
     /// did. [`Self::from_legacy`] normalizes it.
     type Legacy: serde::de::DeserializeOwned;
-    /// The v6 residual layout. Should be strict: unknown keys and legacy shapes
-    /// are errors.
-    type V6: serde::Serialize + serde::de::DeserializeOwned;
 
     fn from_legacy(legacy: Self::Legacy) -> Self;
-    fn from_v6(wire: Self::V6) -> Self;
-    fn to_v6(&self) -> Self::V6;
+    fn from_v6(wire: ResidualsV6) -> Self;
 }
 
-/// Residuals a reader carries without interpreting them.
-impl ResidualCodec for serde_json::Value {
-    type Legacy = serde_json::Value;
-    type V6 = serde_json::Value;
+/// How a writer encodes its residual block. Separate from [`ResidualCodec`] so
+/// a reader that drops residuals cannot write a file.
+pub trait ResidualEncode {
+    fn to_v6(&self) -> ResidualsV6;
+}
 
-    fn from_legacy(legacy: Self::Legacy) -> Self {
-        legacy
+/// Residuals a reader validates and then drops: v6 residuals must still parse
+/// as [`ResidualsV6`]; v4/v5 ones are skipped, as their readers always allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadResiduals;
+
+impl ResidualCodec for UnreadResiduals {
+    type Legacy = serde::de::IgnoredAny;
+
+    fn from_legacy(_: serde::de::IgnoredAny) -> Self {
+        Self
     }
 
-    fn from_v6(wire: Self::V6) -> Self {
-        wire
-    }
-
-    fn to_v6(&self) -> Self::V6 {
-        self.clone()
+    fn from_v6(_: ResidualsV6) -> Self {
+        Self
     }
 }
 
@@ -152,7 +158,7 @@ impl ResidualCodec for serde_json::Value {
 ///
 /// `R` is the residual block a writer measures beyond the curve.
 #[derive(Debug)]
-pub struct SavedCalibration<R = serde_json::Value> {
+pub struct SavedCalibration<R> {
     version: CalibrationVersion,
     pub rt_range_seconds: [f64; 2],
     /// Input-axis descriptor supplied by the library consumer. The fitter maps
@@ -213,7 +219,7 @@ pub struct SavedRidgeColumn {
 /// # Errors
 ///
 /// Whatever `Option<T>`'s own deserialization returns.
-pub fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::Deserialize<'de>,
@@ -239,14 +245,13 @@ struct FileLegacy<L> {
 /// is allowed, and every nested type is a v6 wire type with the same rules.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-#[serde(bound(deserialize = "V: serde::Deserialize<'de>"))]
-struct FileV6<V> {
+struct FileV6 {
     rt_range_seconds: [f64; 2],
     library_rt_axis: AxisV6,
     calibration: SnapshotV6,
     rt_tolerance_minutes: f32,
     #[serde(deserialize_with = "required_nullable")]
-    residuals: Option<V>,
+    residuals: Option<ResidualsV6>,
     n_scored: usize,
     fit: FitV6,
 }
@@ -304,7 +309,7 @@ struct Tagged<'a, B> {
     body: &'a B,
 }
 
-impl<R: ResidualCodec> SavedCalibration<R> {
+impl<R> SavedCalibration<R> {
     /// Assemble a record in the current version, with its fit derived from
     /// `calibration` exactly as a loader would refit it.
     pub fn new(
@@ -354,7 +359,9 @@ impl<R: ResidualCodec> SavedCalibration<R> {
     pub fn n_calibrants(&self) -> usize {
         self.calibration.points.len()
     }
+}
 
+impl<R: ResidualEncode> SavedCalibration<R> {
     /// Serialize in the current version, whatever version `self` was read from.
     /// The fit is re-derived from the snapshot, never copied from `self`.
     ///
@@ -371,7 +378,7 @@ impl<R: ResidualCodec> SavedCalibration<R> {
                 lookback: self.calibration.lookback,
             },
             rt_tolerance_minutes: self.rt_tolerance_minutes,
-            residuals: self.residuals.as_ref().map(ResidualCodec::to_v6),
+            residuals: self.residuals.as_ref().map(ResidualEncode::to_v6),
             n_scored: self.n_scored,
             fit: FitV6::from(derive_fit(&self.calibration)),
         };
@@ -391,7 +398,9 @@ impl<R: ResidualCodec> SavedCalibration<R> {
         let json = self.to_json_string()?;
         std::fs::write(path, json).map_err(CalibrationFileError::Io)
     }
+}
 
+impl<R: ResidualCodec> SavedCalibration<R> {
     /// Parse a calibration file and check its provenance. The `Option<String>`
     /// is a reason to distrust the file, not an error: a calibration is only
     /// valid for the run it was fit on, and `raw_rt_range` -- the RT span of the
@@ -451,14 +460,25 @@ impl<R: ResidualCodec> SavedCalibration<R> {
                 })
             }
             CalibrationVersion::V6 => {
-                let file: FileV6<R::V6> = serde_json::from_value(body).map_err(shape)?;
+                check_arrays(&body).map_err(shape)?;
+                let file: FileV6 = serde_json::from_value(body).map_err(shape)?;
                 let calibration = CalibrationSnapshot {
                     points: file.calibration.points,
                     grid_size: file.calibration.grid_size,
                     lookback: file.calibration.lookback,
                 };
-                let fit = recorded_fit(file.fit);
-                check_fit(&fit, &calibration, version)?;
+                let fit = match file.fit {
+                    FitV6::Fitted {
+                        path,
+                        ridge,
+                        on_ridge,
+                    } => {
+                        let fit = saved_fit(path, ridge, on_ridge);
+                        check_fit(&fit, &calibration, version)?;
+                        RecordedFit::Fitted(fit)
+                    }
+                    FitV6::NoCurve {} => RecordedFit::NoCurve,
+                };
                 Ok(Self {
                     version,
                     rt_range_seconds: file.rt_range_seconds,
@@ -507,27 +527,20 @@ fn derive_fit(snapshot: &CalibrationSnapshot) -> Option<SavedFit> {
         .and_then(|state| state.saved_fit())
 }
 
-fn recorded_fit(wire: FitV6) -> RecordedFit {
-    match wire {
-        FitV6::Fitted {
-            path,
-            ridge,
-            on_ridge,
-        } => RecordedFit::Fitted(SavedFit {
-            path,
-            ridge: ridge
-                .into_iter()
-                .map(|column| SavedRidgeColumn {
-                    library_rt: column.library_rt,
-                    library_rt_bounds: column.library_rt_bounds,
-                    half_width_seconds: column.half_width_seconds,
-                    ridge_weight: column.ridge_weight,
-                    column_weight: column.column_weight,
-                })
-                .collect(),
-            on_ridge,
-        }),
-        FitV6::NoCurve {} => RecordedFit::NoCurve,
+fn saved_fit(path: Vec<[f64; 2]>, ridge: Vec<RidgeColumnV6>, on_ridge: Vec<bool>) -> SavedFit {
+    SavedFit {
+        path,
+        ridge: ridge
+            .into_iter()
+            .map(|column| SavedRidgeColumn {
+                library_rt: column.library_rt,
+                library_rt_bounds: column.library_rt_bounds,
+                half_width_seconds: column.half_width_seconds,
+                ridge_weight: column.ridge_weight,
+                column_weight: column.column_weight,
+            })
+            .collect(),
+        on_ridge,
     }
 }
 
@@ -584,14 +597,10 @@ impl From<AxisV6> for RtAxis {
 
 /// The structural checks a reader can make without refitting.
 fn check_fit(
-    fit: &RecordedFit,
+    fit: &SavedFit,
     snapshot: &CalibrationSnapshot,
     version: CalibrationVersion,
 ) -> Result<(), CalibrationFileError> {
-    let fit = match fit {
-        RecordedFit::Fitted(fit) => fit,
-        RecordedFit::NoCurve | RecordedFit::NotRecorded => return Ok(()),
-    };
     let inconsistent = |reason: String| CalibrationFileError::Inconsistent { version, reason };
     if fit.on_ridge.len() != snapshot.points.len() {
         return Err(inconsistent(format!(
@@ -609,11 +618,85 @@ fn check_fit(
     Ok(())
 }
 
+/// Where a v6 body may hold a JSON array (`*` matches any key or index), besides
+/// [`residuals_v6::ARRAY_PATHS`] under `residuals`.
+const ARRAY_PATHS: &[&[&str]] = &[
+    &["rt_range_seconds"],
+    &["calibration", "points"],
+    &["calibration", "points", "*"],
+    &["fit", "path"],
+    &["fit", "path", "*"],
+    &["fit", "ridge"],
+    &["fit", "ridge", "*", "library_rt_bounds"],
+    &["fit", "on_ridge"],
+];
+
+/// Serde accepts a struct written as a positional array. v6 names every field,
+/// so an array anywhere [`ARRAY_PATHS`] does not list is a shape error. One walk
+/// over the whole tree covers every v6 struct, nested ones included.
+fn check_arrays(body: &serde_json::Value) -> Result<(), serde_json::Error> {
+    let allowed = |path: &[String]| {
+        let residual = path.split_first().is_some_and(|(head, rest)| {
+            head == "residuals"
+                && residuals_v6::ARRAY_PATHS
+                    .iter()
+                    .any(|pattern| matches_at(pattern, rest))
+        });
+        residual || ARRAY_PATHS.iter().any(|pattern| matches_at(pattern, path))
+    };
+    let mut pending: Vec<(&serde_json::Value, Vec<String>)> = vec![(body, Vec::new())];
+    while let Some((value, path)) = pending.pop() {
+        match value {
+            serde_json::Value::Array(items) => {
+                if !allowed(&path) {
+                    return Err(serde::de::Error::custom(format!(
+                        "/{} is an array; v6 expects an object or a scalar there",
+                        path.join("/")
+                    )));
+                }
+                for (index, item) in items.iter().enumerate() {
+                    let mut child = path.clone();
+                    child.push(index.to_string());
+                    pending.push((item, child));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    let mut child = path.clone();
+                    child.push(key.clone());
+                    pending.push((item, child));
+                }
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::String(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` matches `pattern` segment for segment.
+fn matches_at(pattern: &[&str], path: &[String]) -> bool {
+    pattern.len() == path.len()
+        && pattern
+            .iter()
+            .zip(path)
+            .all(|(want, have)| *want == "*" || want == have)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    type Opaque = SavedCalibration<serde_json::Value>;
+    type Opaque = SavedCalibration<UnreadResiduals>;
+
+    /// Every fixture here writes `residuals: None`, so this is never called.
+    impl ResidualEncode for UnreadResiduals {
+        fn to_v6(&self) -> ResidualsV6 {
+            unreachable!("calibrt tests write no residuals")
+        }
+    }
 
     fn fixture() -> serde_json::Value {
         serde_json::json!({
@@ -831,6 +914,10 @@ mod tests {
         assert_shape_error(json, "no_curve with a path");
 
         let mut json = v6_json();
+        json["residuals"] = serde_json::json!({"anything": 1});
+        assert_shape_error(json, "residuals not in the v6 layout");
+
+        let mut json = v6_json();
         json["fit"]["on_ridge"].as_array_mut().unwrap().pop();
         assert!(matches!(
             Opaque::from_json_value(json),
@@ -840,6 +927,29 @@ mod tests {
         let mut json = fixture();
         json["version"] = serde_json::json!("v6");
         assert_shape_error(json, "v5 body labelled v6");
+    }
+
+    /// Serde reads a struct from a positional array; v6 refuses that for every
+    /// named struct, while the arrays v6 does define still parse.
+    #[test]
+    fn v6_structs_must_be_json_objects() {
+        assert!(Opaque::from_json_value(v6_json()).is_ok());
+        let mut json = v6_json();
+        let snapshot = json["calibration"].clone();
+        json["calibration"] = serde_json::json!([snapshot["points"], 16, 4]);
+        assert_shape_error(json, "positional snapshot");
+        let mut json = v6_json();
+        let column = json["fit"]["ridge"][0].clone();
+        // In declaration order, so only the array form itself is wrong.
+        let fields = [
+            "library_rt",
+            "library_rt_bounds",
+            "half_width_seconds",
+            "ridge_weight",
+            "column_weight",
+        ];
+        json["fit"]["ridge"][0] = fields.iter().map(|field| column[field].clone()).collect();
+        assert_shape_error(json, "positional ridge column");
     }
 
     #[test]
