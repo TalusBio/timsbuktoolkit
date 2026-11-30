@@ -71,9 +71,12 @@ pub struct Config {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticsConfig {
-    /// Local TSV with modified sequence and charge.
+    /// Local TSV with modified sequence and charge. Also writes
+    /// `precursor_trace.elution_groups.json`, for `timsquery_cli query-index`
+    /// with `"rt": "Unrestricted"` (groups without a Phase 3 apex carry RT 0).
     pub trace_precursors: Option<std::path::PathBuf>,
-    /// Write every Phase-1 candidate to `phase1_candidates.tsv`.
+    /// Write every Phase-1 candidate to `phase1_candidates.tsv`. Debug only;
+    /// deliberately left out of the default config template.
     #[serde(default)]
     pub phase1_candidates: bool,
 }
