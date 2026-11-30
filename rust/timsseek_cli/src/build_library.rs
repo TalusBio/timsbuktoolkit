@@ -354,7 +354,7 @@ fn precursor_mz_range(filter: PrecursorFilter) -> Option<PrecursorMzRange> {
 /// ask msspeculator for what `build-library` would have written, and two
 /// literals agreeing today is not the same as their agreeing next year. The one
 /// setting that differs is `precursor_mz_range`: `build-library` and
-/// `--build-library-if-missing` pass `None` and predict the full library, a
+/// `--build-if-missing` pass `None` and predict the full library, a
 /// FASTA search passes its acquisition's range.
 fn stream_options<'a>(
     prediction: &'a ResolvedPrediction,
