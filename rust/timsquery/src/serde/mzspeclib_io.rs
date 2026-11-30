@@ -371,7 +371,7 @@ fn read_counting_degradation(
 
         frag_intens.extend_from_slice(&row.intensities);
         geom.push_row(Row {
-            precursor_mz: row.precursor_mz,
+            precursor_mz,
             charge: row.charge,
             rt,
             mobility: row.mobility,
@@ -519,7 +519,6 @@ struct SpectrumRow {
     key: u32,
     id: String,
     entry_name: Option<String>,
-    precursor_mz: f64,
     charge: u8,
     mobility: f32,
     is_decoy: bool,
@@ -647,7 +646,6 @@ impl SpectrumRow {
             id: source_id(spectrum),
             entry_name: (!spectrum.description.id.is_empty())
                 .then(|| spectrum.description.id.clone()),
-            precursor_mz: precursor_mz(spectrum, peptidoform),
             charge: charge(spectrum, peptidoform),
             mobility: mobility(spectrum),
             is_decoy: is_decoy(spectrum)?,
@@ -695,31 +693,12 @@ fn source_id(spectrum: &Spectrum) -> String {
     }
 }
 
-/// `MS:1000744|selected ion m/z` (DIA-NN), then
-/// `MS:1003208|experimental precursor monoisotopic m/z` (Spectronaut, which
-/// mzannotate routes to the isolation window), then the analyte's own mass.
-fn precursor_mz(
-    spectrum: &Spectrum,
-    peptidoform: Option<&mzcore::sequence::PeptidoformIon>,
-) -> f64 {
-    spectrum
-        .description
-        .precursor
-        .first()
-        .and_then(|precursor| {
-            explicit_precursor_mz(
-                precursor.ions.first().map(|ion| ion.mz),
-                Some(precursor.isolation_window.target),
-            )
-        })
-        .or_else(|| analyte_precursor_mz(peptidoform))
-        .unwrap_or(0.0)
-}
-
-/// [`precursor_mz`] read off the unmaterialized record: the same ladder over
-/// the attributes it would materialize into, so a reader can decide on a row
-/// before converting its peaks. `None` when the record names no m/z and carries
-/// no peptidoform to derive one from.
+/// A spectrum's precursor m/z, read off the unmaterialized record so a reader
+/// can decide on a row before converting its peaks: `MS:1000744|selected ion
+/// m/z` (DIA-NN), then `MS:1003208|experimental precursor monoisotopic m/z`
+/// (Spectronaut) or the isolation window target, then the analyte's own mass.
+/// `None` when the record names no m/z and carries no peptidoform to derive
+/// one from.
 fn record_precursor_mz(record: &SpectrumRecord<'_>) -> Result<Option<f64>, String> {
     let attrs = record.attributes().map_err(|error| error.to_string())?;
     let mut selected = None;
