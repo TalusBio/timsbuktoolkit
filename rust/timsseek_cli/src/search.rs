@@ -707,8 +707,12 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                  {wider:?}"
             );
             load_policy.precursor = wider;
+            // Dropped first: holding the old arena while the wider one loads
+            // would need both in memory at once.
+            drop(speclib);
             speclib = reload_library(path, load_policy)?;
             if let Some(calib_path) = calib_lib_path.as_deref() {
+                drop(calib_lib.take());
                 calib_lib = Some(reload_library(calib_path, load_policy)?);
             }
             trace_selection = read_trace_selection(&config, &speclib)?;
