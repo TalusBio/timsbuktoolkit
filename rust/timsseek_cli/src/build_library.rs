@@ -351,8 +351,11 @@ fn precursor_mz_range(filter: PrecursorFilter) -> Option<PrecursorMzRange> {
 /// The only place a [`StreamOptions`] is built.
 ///
 /// One construction site, because a search that predicts its own library has to
-/// ask msspeculator for exactly what `build-library` would have written, and two
-/// literals agreeing today is not the same as their agreeing next year.
+/// ask msspeculator for what `build-library` would have written, and two
+/// literals agreeing today is not the same as their agreeing next year. The one
+/// setting that differs is `precursor_mz_range`: `build-library` and
+/// `--build-library-if-missing` pass `None` and predict the full library, a
+/// FASTA search passes its acquisition's range.
 fn stream_options<'a>(
     prediction: &'a ResolvedPrediction,
     model: ModelSource,
@@ -448,10 +451,10 @@ fn report_rebuild_check(library: &Path, sidecar: Option<&Path>, provenance: &Lib
 }
 
 /// Predict a library straight into the arena a search scores, writing nothing.
-/// Only precursors `precursor` admits are predicted.
 ///
 /// The same settings, the same [`StreamOptions`] and the same progress rendering
-/// [`run`] uses; all that differs is where the rows land.
+/// [`run`] uses, except that only precursors `precursor` admits are predicted,
+/// where [`run`] predicts the full library; and the rows land in memory.
 pub(crate) fn predict_in_memory(
     prediction: &ResolvedPrediction,
     decoys: DecoyPolicy,
