@@ -61,7 +61,7 @@ pub enum CycleError {
         "{cycles} acquisition cycles exceed the {max}-cycle limit of the index layout \
          (cycle indices are stored as u16)"
     )]
-    TooManyCycles { cycles: usize, max: usize },
+    TooManyCycles { cycles: u64, max: u64 },
     #[error("cannot read frame metadata: {0}")]
     Metadata(String),
 }
@@ -165,8 +165,8 @@ impl CycleTable {
         if cycle_count > MAX_CYCLE_COUNT {
             // Report acquisition cycles: slot 0 is reserved, not a cycle.
             return Err(CycleError::TooManyCycles {
-                cycles: usize::try_from(n_complete).expect("u32 fits usize"),
-                max: MAX_CYCLE_COUNT - 1,
+                cycles: u64::from(n_complete),
+                max: (MAX_CYCLE_COUNT - 1) as u64,
             });
         }
         let total = last - first + 1;
@@ -286,7 +286,7 @@ mod tests {
         assert!(matches!(
             error,
             CycleError::TooManyCycles { cycles, max }
-                if cycles == MAX_CYCLE_COUNT && max == MAX_CYCLE_COUNT - 1
+                if cycles == MAX_CYCLE_COUNT as u64 && max == (MAX_CYCLE_COUNT - 1) as u64
         ));
     }
 
