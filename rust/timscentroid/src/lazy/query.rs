@@ -24,7 +24,6 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use futures::stream::StreamExt;
 use half::f16;
-use object_store::path::Path as ObjectPath;
 use parquet::arrow::arrow_reader::{
     ArrowPredicate,
     ArrowReaderMetadata,
@@ -131,8 +130,7 @@ impl ParquetQuerier {
         relative_path: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let object_store = storage.as_object_store();
-        let full_path = storage.build_path(relative_path);
-        let object_path = ObjectPath::from(full_path.as_str());
+        let object_path = storage.qualified_path(relative_path)?;
 
         // Fetch metadata (just the footer - lightweight operation)
         let mut reader = ParquetObjectReader::new(object_store, object_path.clone());
@@ -181,8 +179,7 @@ impl ParquetQuerier {
         ims_range: Option<Range<f16>>,
     ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
         let object_store = self.storage.as_object_store();
-        let full_path = self.storage.build_path(&self.relative_path);
-        let object_path = ObjectPath::from(full_path.as_str());
+        let object_path = self.storage.qualified_path(&self.relative_path)?;
 
         // Create async reader
         let reader = ParquetObjectReader::new(object_store, object_path);

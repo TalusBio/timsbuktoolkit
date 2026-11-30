@@ -197,7 +197,7 @@ impl StorageProvider {
 
     /// HEAD an object. Returns its metadata.
     pub fn head(&self, key: &str) -> Result<object_store::ObjectMeta, SerializationError> {
-        let full = self.qualified_path(key);
+        let full = self.qualified_path(key)?;
         let store = self.store.clone();
         block_on_or_in_place(
             async move { store.head(&full).await.map_err(SerializationError::from) },
@@ -216,7 +216,7 @@ impl StorageProvider {
 
     /// Fetch the whole object into memory.
     pub fn get_bytes(&self, key: &str) -> Result<Bytes, SerializationError> {
-        let full = self.qualified_path(key);
+        let full = self.qualified_path(key)?;
         let store = self.store.clone();
         block_on_or_in_place(async move {
             let got = store.get(&full).await.map_err(SerializationError::from)?;
@@ -236,7 +236,7 @@ impl StorageProvider {
         range: std::ops::Range<u64>,
     ) -> Result<Bytes, SerializationError> {
         use object_store::GetRange;
-        let full = self.qualified_path(key);
+        let full = self.qualified_path(key)?;
         let store = self.store.clone();
         let expected = range.end.saturating_sub(range.start);
         block_on_or_in_place(async move {
@@ -277,7 +277,7 @@ impl StorageProvider {
     ) -> Result<(), SerializationError> {
         use futures::StreamExt;
         use object_store::GetRange;
-        let full = self.qualified_path(key);
+        let full = self.qualified_path(key)?;
         let store = self.store.clone();
         let dst = dst.to_path_buf();
         let expected = range.end.saturating_sub(range.start);
@@ -315,11 +315,21 @@ impl StorageProvider {
 
     /// Build a fully-qualified `ObjectPath` from a caller-provided key, applying
     /// the provider's URL-path prefix when present.
-    fn qualified_path(&self, key: &str) -> ObjectPath {
+    ///
+    /// The key is taken as written (`ObjectPath::parse`), not escaped
+    /// (`ObjectPath::from`): an escaped key holds `%23` for `#`, which
+    /// `LocalFileSystem` maps to a file literally named `%23` and S3 stores as
+    /// a different key. The prefix comes from `Url::path`, so it is decoded.
+    /// `LocalFileSystem` still rejects a file name ending in `#<digits>` (its
+    /// staging-file suffix).
+    pub(crate) fn qualified_path(&self, key: &str) -> Result<ObjectPath, SerializationError> {
+        let key = ObjectPath::parse(key).map_err(object_store::Error::from)?;
         if self.prefix.is_empty() {
-            ObjectPath::from(key)
+            Ok(key)
         } else {
-            ObjectPath::from(format!("{}/{}", self.prefix.trim_end_matches('/'), key))
+            let prefix =
+                ObjectPath::from_url_path(&self.prefix).map_err(object_store::Error::from)?;
+            Ok(prefix.parts().chain(key.parts()).collect())
         }
     }
 
@@ -416,9 +426,7 @@ impl StorageProvider {
     /// Read a file as bytes (async version)
     #[instrument(skip(self), fields(path = %path))]
     pub async fn read_bytes_async(&self, path: &str) -> Result<Vec<u8>, SerializationError> {
-        let full_path = self.build_path(path);
-        trace!("Reading from full path: {}", full_path);
-        let object_path = ObjectPath::from(full_path.as_str());
+        let object_path = self.qualified_path(path)?;
         trace!("Object path: {:?}", object_path);
         let result = match self.store.get(&object_path).await {
             Ok(res) => res,
@@ -445,7 +453,7 @@ impl StorageProvider {
                     std::io::ErrorKind::Other
                 };
 
-                let msg = format!("Failed to read object at path {}: {}", full_path, e);
+                let msg = format!("Failed to read object at path {}: {}", object_path, e);
                 return Err(SerializationError::Io(
                     if error_kind == std::io::ErrorKind::Other {
                         std::io::Error::other(msg)
@@ -481,7 +489,7 @@ impl StorageProvider {
     pub fn write_bytes(&self, path: &str, data: Vec<u8>) -> Result<(), SerializationError> {
         use object_store::buffered::BufWriter;
         use tokio::io::AsyncWriteExt;
-        let full = self.qualified_path(path);
+        let full = self.qualified_path(path)?;
         let store = self.store.clone();
         block_on_or_in_place(async move {
             let mut w = BufWriter::new(store, full);
@@ -505,7 +513,7 @@ impl StorageProvider {
         bar: &indicatif::ProgressBar,
     ) -> Result<(), SerializationError> {
         use futures::StreamExt;
-        let full = self.qualified_path(key);
+        let full = self.qualified_path(key)?;
         let store = self.store.clone();
         let dst = dst.to_path_buf();
         block_on_or_in_place(async move {
@@ -547,7 +555,7 @@ impl StorageProvider {
         cap: usize,
     ) -> Result<Vec<object_store::ObjectMeta>, SerializationError> {
         use futures::StreamExt;
-        let full = self.qualified_path(prefix);
+        let full = self.qualified_path(prefix)?;
         let store = self.store.clone();
         let prefix_display = full.to_string();
         block_on_or_in_place(async move {
@@ -584,8 +592,7 @@ impl StorageProvider {
         #[allow(deprecated)]
         use parquet::arrow::async_reader::ParquetObjectReader;
 
-        let full_path = self.build_path(path);
-        let object_path = ObjectPath::from(full_path.as_str());
+        let object_path = self.qualified_path(path)?;
 
         block_on_or_in_place(async {
             let reader = ParquetObjectReader::new(self.store.clone(), object_path);
@@ -838,5 +845,37 @@ mod s3_layer0_tests {
         p.write_bytes("big.bin", big.clone()).unwrap();
         let got = p.get_bytes("big.bin").unwrap();
         assert_eq!(got.as_ref(), big.as_slice());
+    }
+
+    /// Keys are taken as written: a name with characters a URL escapes is the
+    /// same file on disk, not its escaped spelling.
+    #[test]
+    fn key_with_url_reserved_characters_is_the_literal_file_name() {
+        let (dir, p) = local_provider();
+        let name = "hela lib #1 [a] 100%.bin";
+        std::fs::write(dir.path().join(name), [7u8; 5]).unwrap();
+        assert_eq!(p.head(name).unwrap().size, 5u64);
+        assert_eq!(p.range_get(name, 1..3).unwrap().as_ref(), &[7u8, 7]);
+        p.write_bytes("out #2.bin", vec![1u8; 3]).unwrap();
+        assert!(dir.path().join("out #2.bin").is_file());
+    }
+
+    /// A URL prefix arrives percent-encoded (`Url::path`) and is decoded once;
+    /// the key is not decoded.
+    #[test]
+    fn url_prefix_is_decoded_and_key_is_not() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("my dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("lib #1 %41.bin"), [3u8; 4]).unwrap();
+        // What `StorageProvider::new` builds for `s3://bucket/my%20dir`, with a
+        // local store standing in for the bucket.
+        let p = StorageProvider {
+            store: Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap()),
+            is_local: false,
+            prefix: "my%20dir".to_string(),
+            metrics: None,
+        };
+        assert_eq!(p.head("lib #1 %41.bin").unwrap().size, 4u64);
     }
 }

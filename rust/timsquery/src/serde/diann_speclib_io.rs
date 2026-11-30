@@ -50,9 +50,11 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Mutex;
-use timscentroid::StorageProvider;
 use timscentroid::serialization::SerializationError;
+use timscentroid::{
+    StorageLocation,
+    StorageProvider,
+};
 use tracing::{
     info,
     warn,
@@ -435,79 +437,10 @@ impl ByteSource for Vec<u8> {
     }
 }
 
-/// A local file, read with seek + `read` per range. Local paths skip
-/// `StorageProvider`: `object_store` percent-encodes key characters such as
-/// `#`, `%` and `[`, so its `LocalFileSystem` cannot open a file whose name
-/// holds one. A file truncated mid-load fails the read; it cannot fault the
+/// A library behind a [`StorageProvider`] (a local directory or an `s3://`
+/// prefix). Every read is a bounded range read, so nothing maps or buffers the
+/// whole object. A file truncated mid-load fails the read; it cannot fault the
 /// process the way a shrinking memory map would.
-struct FileSource {
-    /// Fetches are serial (one chunk in flight), so the lock is uncontended;
-    /// it exists because a seek and a read are two calls on one cursor.
-    file: Mutex<File>,
-    size_bytes: u64,
-}
-
-impl FileSource {
-    fn open(path: &Path) -> Result<Self, TargetReadingError> {
-        let file = File::open(path).map_err(TargetReadingError::IoError)?;
-        let size_bytes = file.metadata().map_err(TargetReadingError::IoError)?.len();
-        Ok(Self {
-            file: Mutex::new(file),
-            size_bytes,
-        })
-    }
-}
-
-impl ByteSource for FileSource {
-    fn size_bytes(&self) -> u64 {
-        self.size_bytes
-    }
-
-    fn fetch_into(
-        &self,
-        range: Range<u64>,
-        target: &mut Vec<u8>,
-    ) -> Result<(), TargetReadingError> {
-        use std::io::{
-            Seek,
-            SeekFrom,
-        };
-        assert!(range.start <= range.end, "range={range:?}");
-        assert!(
-            range.end <= self.size_bytes,
-            "range={range:?} size={}",
-            self.size_bytes
-        );
-        let expected = range.end - range.start;
-        let len_before = target.len();
-        let mut file = self
-            .file
-            .lock()
-            .expect("no fetch panics while holding the file");
-        file.seek(SeekFrom::Start(range.start))
-            .map_err(TargetReadingError::IoError)?;
-        // `take` + `read_to_end` fills spare capacity without zeroing it first.
-        (&mut *file)
-            .take(expected)
-            .read_to_end(target)
-            .map_err(TargetReadingError::IoError)?;
-        let read = bytes_u64(target.len() - len_before);
-        if read == expected {
-            Ok(())
-        } else {
-            Err(TargetReadingError::IoError(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!(
-                    "read {read} of {expected} bytes at {} (file shrank?)",
-                    range.start
-                ),
-            )))
-        }
-    }
-}
-
-/// A library behind a [`StorageProvider`] (S3 for an `s3://` URL). Every read
-/// is a bounded range GET, so nothing buffers the whole object.
 pub(crate) struct StorageSource {
     provider: StorageProvider,
     key: String,
@@ -554,6 +487,27 @@ impl ByteSource for StorageSource {
     }
 }
 
+/// A local file as a [`StorageSource`]: its directory is the provider, its
+/// file name the key.
+fn local_source(path: &Path) -> Result<StorageSource, TargetReadingError> {
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let key = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            TargetReadingError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no UTF-8 file name", path.display()),
+            ))
+        })?;
+    let provider =
+        StorageProvider::open(StorageLocation::from_path(directory)).map_err(storage_error)?;
+    StorageSource::new(provider, key)
+}
+
 fn storage_error(error: SerializationError) -> TargetReadingError {
     match error {
         SerializationError::Io(error) => TargetReadingError::IoError(error),
@@ -589,7 +543,7 @@ struct Header {
 
 impl SpecLib<Vec<u8>> {
     /// Read a whole stream into memory, then parse the header. Kept for
-    /// streams and tests; files go through `FileSource`.
+    /// streams and tests; files go through `StorageSource`.
     pub(crate) fn open<R: Read>(mut reader: R) -> Result<Self, TargetReadingError> {
         let mut data = Vec::new();
         reader
@@ -1398,7 +1352,7 @@ pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
 ) -> Result<TargetTable, TargetReadingError> {
     let path = path.as_ref();
     info!("Reading DIA-NN .speclib binary from {}", path.display());
-    let source = FileSource::open(path)?;
+    let source = local_source(path)?;
     let label = path.display().to_string();
     read_diann_speclib_source(source, ChunkConfig::DEFAULT, &label, policy)
 }
@@ -1818,7 +1772,7 @@ mod tests {
             Ok(bytes) => ChunkConfig::new(bytes.parse().unwrap(), ENTRY_BYTES_MAX),
             Err(_) => ChunkConfig::DEFAULT,
         };
-        SpecLib::open_source(FileSource::open(path)?, config)?.parse_parallel(filter)
+        SpecLib::open_source(local_source(path)?, config)?.parse_parallel(filter)
     }
 
     #[test]
@@ -2040,9 +1994,8 @@ mod tests {
         );
     }
 
-    /// `StorageProvider` keys objects by an escaped name, so the file reader
-    /// reads local paths itself. A name with characters a URL path escapes
-    /// must still open.
+    /// A file name with characters a URL path escapes (`#`, `%`, space) must
+    /// open: storage keys are taken as written, not escaped.
     #[test]
     fn reads_a_file_whose_name_needs_escaping() {
         let directory = tempfile::tempdir().unwrap();
