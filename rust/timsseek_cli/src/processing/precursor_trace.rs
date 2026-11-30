@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -9,14 +12,19 @@ use timsquery::models::{
     GroupCode,
     RowIdx,
 };
+use timsquery::serde::ElutionGroupInput;
 use timsseek::ReferenceLibrary;
+use timsseek::data_sources::reference_library::RefQuery;
 use timsseek::scoring::pipeline::{
     Phase3Stage,
     Phase3Trace,
 };
 use timsseek::scoring::results::ScoringFields;
 
-use crate::artifacts::PRECURSOR_TRACE_TSV;
+use crate::artifacts::{
+    PRECURSOR_TRACE_ELUTION_GROUPS,
+    PRECURSOR_TRACE_TSV,
+};
 
 type CompetitionKey = (GroupCode, u8);
 type ScoredKey = (RowIdx, bool, u64);
@@ -300,20 +308,42 @@ impl<'a> PrecursorTrace<'a> {
         parquet_path: &Path,
         raw: bool,
     ) -> Result<(), timsseek::errors::TimsSeekError> {
+        let io_error = |path: PathBuf| {
+            move |source| timsseek::errors::TimsSeekError::Io {
+                source,
+                path: Some(path),
+            }
+        };
         let path = parquet_path.with_file_name(PRECURSOR_TRACE_TSV);
-        let result =
-            std::fs::File::create_new(&path).and_then(|file| self.write_tsv(library, file, raw));
-        result.map_err(|source| timsseek::errors::TimsSeekError::Io {
-            source,
-            path: Some(path),
-        })
+        let mut groups = Vec::with_capacity(self.selection.keys.len());
+        std::fs::File::create_new(&path)
+            .and_then(|file| self.write_tsv(library, file, raw, &mut groups))
+            .map_err(io_error(path))?;
+        assert!(
+            groups.len() <= self.selection.keys.len(),
+            "groups={} traced={}",
+            groups.len(),
+            self.selection.keys.len()
+        );
+        let path = parquet_path.with_file_name(PRECURSOR_TRACE_ELUTION_GROUPS);
+        std::fs::File::create_new(&path)
+            .and_then(|file| {
+                let mut output = std::io::BufWriter::new(file);
+                serde_json::to_writer(&mut output, &groups)?;
+                std::io::Write::flush(&mut output)
+            })
+            .map_err(io_error(path))
     }
 
+    /// Writes one TSV row per traced slot and, for each slot found in the
+    /// library, its elution group into `groups`, with the row's
+    /// `elution_group_id` as its id.
     fn write_tsv(
         &mut self,
         library: &ReferenceLibrary,
         output: impl std::io::Write,
         raw: bool,
+        groups: &mut Vec<ElutionGroupInput<String>>,
     ) -> std::io::Result<()> {
         let geom = library.geometry();
         let mut output = csv::WriterBuilder::new()
@@ -372,7 +402,14 @@ impl<'a> PrecursorTrace<'a> {
                 let (last_stage, dropped_stage, reason, lost_competition, winner) =
                     fate(phase3, end, raw);
                 let rt = phase3.rt_window;
+                let elution_group_id = u64::try_from(groups.len()).expect("group count fits u64");
+                groups.push(elution_group(
+                    &library.item_at(*flat),
+                    elution_group_id,
+                    phase3.apex_rt_seconds,
+                ));
                 output.serialize(TraceRow {
+                    elution_group_id: Some(elution_group_id),
                     in_library: "y",
                     sequence: geom.analyte(row).peptide.known().and_then(|p| p.sequence()),
                     library_id: Some(geom.output_id(row).to_string()),
@@ -404,6 +441,39 @@ impl<'a> PrecursorTrace<'a> {
             }
         }
         output.flush()
+    }
+}
+
+/// The slot as a `timsquery_cli query-index` elution group: every library
+/// fragment and precursor isotope at the m/z the engine scores, decoy shifts
+/// included. `rt_seconds` is the Phase 3 apex (0 when there was none); trace
+/// extraction is meant to run with an unrestricted RT tolerance.
+fn elution_group(
+    query: &RefQuery<'_>,
+    id: u64,
+    apex_rt_seconds: Option<f32>,
+) -> ElutionGroupInput<String> {
+    let count = query.fragment_count();
+    let mut fragment_labels = Vec::with_capacity(count);
+    let mut fragments = Vec::with_capacity(count);
+    for (label, mz) in query.iter_fragments_refs() {
+        fragment_labels.push(label.to_string());
+        fragments.push(mz);
+    }
+    assert_eq!(fragments.len(), count, "fragment count of the traced slot");
+    let mut isotopes = Vec::with_capacity(query.precursor_count());
+    isotopes.extend(query.iter_precursors().map(|(isotope, _)| isotope));
+    assert!(!isotopes.is_empty(), "a library slot has a precursor");
+    ElutionGroupInput {
+        id,
+        mobility: query.mobility_ook0(),
+        rt_seconds: apex_rt_seconds.unwrap_or(0.0),
+        rt_axis: timsquery::RtAxis::Seconds,
+        precursor: query.mono_precursor_mz(),
+        precursor_charge: query.precursor_charge(),
+        precursor_isotopes: Some(isotopes),
+        fragments,
+        fragment_labels: Some(fragment_labels),
     }
 }
 
@@ -519,6 +589,7 @@ const TRACE_COLUMNS: &[&str] = &[
     "winner_precursor_mz",
     "winner_main_score",
     "qvalue",
+    "elution_group_id",
 ];
 
 #[derive(Default, Serialize)]
@@ -548,6 +619,7 @@ struct TraceRow<'a> {
     winner_precursor_mz: Option<f64>,
     winner_main_score: Option<f32>,
     qvalue: Option<f32>,
+    elution_group_id: Option<u64>,
 }
 
 #[cfg(test)]
@@ -624,7 +696,10 @@ mod tests {
         assert_eq!(skips.fragments_outside_scan_range, 3);
 
         let mut tsv = Vec::new();
-        trace.write_tsv(&library, &mut tsv, false).unwrap();
+        let mut groups = Vec::new();
+        trace
+            .write_tsv(&library, &mut tsv, false, &mut groups)
+            .unwrap();
         let mut output = csv::ReaderBuilder::new()
             .delimiter(b'\t')
             .from_reader(tsv.as_slice());
@@ -649,6 +724,39 @@ mod tests {
         assert_eq!(&rows[3][column("charge")], "3");
         assert_eq!(&rows[3][column("in_library")], "n");
         assert_eq!(&rows[3][column("reason")], "not in library");
+        assert_eq!(&rows[3][column("elution_group_id")], "");
+
+        // One elution group per library row, at the m/z the engine scores:
+        // the mass-shifted decoys keep their shifted precursor and fragments.
+        assert_eq!(groups.len(), 3);
+        for (id, (group, flat)) in groups.iter().zip(library.geometry().flats()).enumerate() {
+            let query = library.item_at(flat);
+            assert_eq!(group.id, u64::try_from(id).unwrap());
+            assert_eq!(&rows[id][column("elution_group_id")], id.to_string());
+            assert_eq!(
+                rows[id][column("precursor_mz")].parse::<f64>().unwrap(),
+                group.precursor
+            );
+            assert_eq!(group.precursor, query.mono_precursor_mz());
+            let fragments: Vec<f64> = query.iter_fragments_refs().map(|(_, mz)| mz).collect();
+            assert_eq!(group.fragments, fragments);
+            assert_eq!(
+                group.fragment_labels.as_ref().unwrap().len(),
+                fragments.len()
+            );
+        }
+        assert_ne!(groups[0].precursor, groups[1].precursor);
+
+        // timsquery_cli reads them back.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("groups.json");
+        std::fs::write(&path, serde_json::to_vec(&groups).unwrap()).unwrap();
+        let timsquery::serde::TargetTable::Mzpaf { geom, .. } =
+            timsquery::serde::read_targets(&path).unwrap()
+        else {
+            panic!("ion-annotated labels read back as an Mzpaf table");
+        };
+        assert_eq!(geom.rows().count(), 3);
     }
 
     #[test]
@@ -691,7 +799,9 @@ mod tests {
         trace.final_q(&winner.scoring, 0.05, false);
 
         let mut tsv = Vec::new();
-        trace.write_tsv(&library, &mut tsv, false).unwrap();
+        trace
+            .write_tsv(&library, &mut tsv, false, &mut Vec::new())
+            .unwrap();
         let mut output = csv::ReaderBuilder::new()
             .delimiter(b'\t')
             .from_reader(tsv.as_slice());

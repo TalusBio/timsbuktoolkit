@@ -11,6 +11,7 @@ mod skyline_io;
 mod spectronaut_io;
 
 pub use chromatogram_output::*;
+pub use elution_group_inputs::ElutionGroupInput;
 pub use index_serde::*;
 pub use library_file::{
     TargetReadingError,
