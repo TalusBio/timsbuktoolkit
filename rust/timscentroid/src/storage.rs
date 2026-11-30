@@ -474,7 +474,10 @@ impl StorageProvider {
                     || error_str.contains("status: 403")
                 {
                     std::io::ErrorKind::PermissionDenied
-                } else if error_str.contains("status: 404") || error_str.contains("NotFound") {
+                } else if matches!(e, object_store::Error::NotFound { .. })
+                    || error_str.contains("status: 404")
+                    || error_str.contains("NotFound")
+                {
                     std::io::ErrorKind::NotFound
                 } else {
                     // For other errors, use Other to indicate an unexpected issue
@@ -1010,6 +1013,8 @@ mod s3_layer0_tests {
         assert!(message.contains("pass that name"), "{message}");
         assert!(message.contains("`hela lib.bin`"), "{message}");
         assert!(!p.exists("hela%20lib.bin").unwrap());
+        let read = p.read_bytes("hela%20lib.bin").unwrap_err().to_string();
+        assert!(read.contains("pass that name"), "{read}");
         let plain = p.head("absent.bin").unwrap_err().to_string();
         assert!(!plain.contains("percent-escapes"), "{plain}");
     }
