@@ -638,7 +638,26 @@ impl CalibrationResult {
             n_scored,
         )
         .with_library_rt_axis(self.library_rt_axis.clone())
+        .with_fit(self.saved_fit())
         .write(path)
+    }
+
+    /// The fit in file form, with each fit point placed by [`ridge_placement`].
+    fn saved_fit(&self) -> Option<calibrt::SavedFit> {
+        let curve = self.state.curve()?;
+        let widths = self.state.ridge_widths();
+        let on_ridge = self
+            .state
+            .fit_points()
+            .iter()
+            .map(
+                |point| match ridge_placement(curve, widths, point.library, point.observed) {
+                    RidgePlacement::Inside { .. } => true,
+                    RidgePlacement::Outside | RidgePlacement::Unpredictable => false,
+                },
+            )
+            .collect();
+        self.state.saved_fit(on_ridge)
     }
 
     /// No measured dimensions: preserve configured windows and search all RT.
@@ -670,6 +689,38 @@ pub struct ResidualBlock {
     pub poisson_gain: Option<f64>,
     pub derivation: DerivationParams,
     pub tolerance: Tolerance,
+}
+
+/// Where a calibrant sits relative to a fitted RT ridge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RidgePlacement {
+    /// Within the interpolated ridge half-width, or no ridge was measured.
+    Inside { residual_seconds: f64 },
+    /// Further from the curve than the interpolated ridge half-width.
+    Outside,
+    /// The curve cannot predict this library RT.
+    Unpredictable,
+}
+
+/// The one off-ridge predicate: Phase 2 drops `Outside` calibrants before
+/// measuring residuals, and the saved file marks the same ones. The curve
+/// extrapolates past its ends.
+pub fn ridge_placement(
+    curve: &RTCalibration,
+    widths: &[RidgeMeasurement],
+    library_rt: f64,
+    observed_seconds: f64,
+) -> RidgePlacement {
+    let predicted = match curve.predict(LibraryRT(library_rt)) {
+        Ok(rt) => rt.0,
+        Err(CalibRtError::OutOfBounds(seconds)) => seconds,
+        Err(_) => return RidgePlacement::Unpredictable,
+    };
+    let residual_seconds = observed_seconds - predicted;
+    match ridge_half_width_interp(widths, library_rt) {
+        Some(half_width) if residual_seconds.abs() > half_width => RidgePlacement::Outside,
+        Some(_) | None => RidgePlacement::Inside { residual_seconds },
+    }
 }
 
 /// Linearly interpolate the ridge half-width at a given library RT (seconds).
@@ -900,6 +951,62 @@ mod tests {
             calibration.convert_irt(LibraryRT(0.0)),
             Err(CalibRtError::NoPoints)
         ));
+    }
+
+    /// `fit` is the path a reader takes without refitting, so it must survive the
+    /// file, equal what a refit of the saved snapshot derives, and flag the same
+    /// calibrants Phase 2 drops. Outliers far off the line make both flags occur.
+    #[test]
+    fn the_saved_fit_round_trips_and_matches_a_refit_of_the_snapshot() {
+        let (grid_size, lookback) = (16, 4);
+        let line = (0..40).map(|i| (f64::from(i) * 10.0, 30.0 + f64::from(i) * 17.0));
+        let outliers = [(50.0, 600.0), (300.0, 40.0)];
+        let points: Vec<(f64, f64)> = line.chain(outliers).collect();
+        let mut state = CalibratedGrid::deferred(grid_size, lookback).unwrap();
+        state.refit(grid_size, points.iter().copied()).unwrap();
+        let original = CalibrationResult::new(state, 1.25, (7.5, 8.5), (2.5, 3.5)).unwrap();
+        let dir = save_fixture(&original);
+
+        let (saved, _) =
+            SavedCalibration::read(&dir.path().join("calibration.json"), None).unwrap();
+        let fit = saved
+            .fit
+            .as_ref()
+            .expect("a fitted calibration records its path");
+        assert_eq!(Some(fit), original.saved_fit().as_ref());
+
+        let refit = CalibratedGrid::from_snapshot(&saved.calibration).unwrap();
+        let refit = CalibrationResult::new(refit, 1.25, (7.5, 8.5), (2.5, 3.5)).unwrap();
+        assert_eq!(Some(fit), refit.saved_fit().as_ref());
+
+        let curve = original.state().curve().unwrap();
+        assert_eq!(fit.path.len(), curve.points().len());
+        assert_eq!(fit.ridge.len(), original.state().ridge_widths().len());
+        for column in &fit.ridge {
+            assert!(
+                column.library_rt_bounds[0] <= column.library_rt,
+                "{column:?}"
+            );
+            assert!(
+                column.library_rt < column.library_rt_bounds[1],
+                "{column:?}"
+            );
+        }
+        assert_eq!(fit.on_ridge.len(), points.len());
+        assert_eq!(fit.on_ridge[points.len() - 2..], [false, false], "outliers");
+        assert!(fit.on_ridge[..40].iter().all(|&on| on), "the line itself");
+    }
+
+    #[test]
+    fn a_calibration_without_a_curve_writes_no_fit() {
+        let mut calibration = sample_calibration();
+        calibration.state = CalibratedGrid::deferred(10, 3).unwrap();
+        let dir = save_fixture(&calibration);
+        let json = std::fs::read_to_string(dir.path().join("calibration.json")).unwrap();
+        assert!(!json.contains("\"fit\""), "no curve, no fit block");
+        let (saved, _) =
+            SavedCalibration::read(&dir.path().join("calibration.json"), None).unwrap();
+        assert!(saved.fit.is_none());
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub mod types;
 pub use saved_calibration::{
     CALIBRATION_FORMAT_VERSION,
     SavedCalibration,
+    SavedFit,
+    SavedRidgeColumn,
 };
 pub use types::{
     LibraryRT,
@@ -170,6 +172,9 @@ pub const CALIBRANT_WEIGHT: f64 = 1.0;
 pub struct RidgeMeasurement {
     /// Center library RT position.
     pub library: LibraryRT<f64>,
+    /// The grid column's library-RT bounds, `(low, high)`: the span this
+    /// measurement stands for.
+    pub library_bounds: (f64, f64),
     /// Half-width of the ridge in y-units (seconds).
     pub half_width: f64,
     /// Weight inside the ridge bounds.
@@ -474,6 +479,43 @@ impl CalibrationState {
         &self.ridge_widths
     }
 
+    /// The current fit in its file form: the curve's nodes and the ridge
+    /// columns, with `on_ridge` holding one flag per [`Self::fit_points`] entry
+    /// (the caller owns the off-ridge predicate). `None` without a curve.
+    ///
+    /// # Panics
+    ///
+    /// If `on_ridge` does not have one flag per fit point.
+    pub fn saved_fit(&self, on_ridge: Vec<bool>) -> Option<SavedFit> {
+        assert_eq!(
+            on_ridge.len(),
+            self.fit_points.len(),
+            "one on-ridge flag per fit point"
+        );
+        let curve = self.curve.as_ref()?;
+        let fit = SavedFit {
+            path: curve
+                .points()
+                .iter()
+                .map(|p| [p.library, p.observed])
+                .collect(),
+            ridge: self
+                .ridge_widths
+                .iter()
+                .map(|m| SavedRidgeColumn {
+                    library_rt: m.library.0,
+                    library_rt_bounds: [m.library_bounds.0, m.library_bounds.1],
+                    half_width_seconds: m.half_width,
+                    ridge_weight: m.ridge_weight,
+                    column_weight: m.column_weight,
+                })
+                .collect(),
+            on_ridge,
+        };
+        assert!(fit.path.len() >= 2, "a curve has at least two nodes");
+        Some(fit)
+    }
+
     /// Measure the width of the evidence "mountain" around the fitted path.
     ///
     /// For each grid column holding a path cell, expands up and down from that
@@ -488,6 +530,8 @@ impl CalibrationState {
         let bins = self.grid.bins;
         let y_span = self.grid.y_range.1 - self.grid.y_range.0;
         let cell_h = y_span / bins as f64;
+        let x_start = self.grid.x_range.0;
+        let cell_w = (self.grid.x_range.1 - x_start) / bins as f64;
 
         // Sync node weights into buffer A, then blur into buffer B
         self.grid.sync_weights();
@@ -543,6 +587,10 @@ impl CalibrationState {
 
             widths.push(RidgeMeasurement {
                 library: LibraryRT(self.grid.grid_cells()[path_idx].center.library),
+                library_bounds: (
+                    x_start + gx as f64 * cell_w,
+                    x_start + (gx + 1) as f64 * cell_w,
+                ),
                 half_width,
                 ridge_weight: total_weight,
                 column_weight,
@@ -703,6 +751,7 @@ mod ridge_summary_tests {
     fn m(half_width: f64, ridge_weight: f64) -> RidgeMeasurement {
         RidgeMeasurement {
             library: LibraryRT(1.0),
+            library_bounds: (0.5, 1.5),
             half_width,
             ridge_weight,
             column_weight: ridge_weight * 2.0,

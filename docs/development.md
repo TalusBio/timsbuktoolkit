@@ -57,7 +57,11 @@ the extraction window. A fit needs at least 32 in-window samples. Fits without
 a usable Gaussian component and absolute-Da windows keep the configured
 tolerance. The file records the input library axis and effective tolerance
 enums. An empty RT snapshot means no RT fit, and residuals can still contain
-m/z and mobility calibration. Readers also accept v4, where the saved m/z
+m/z and mobility calibration. An optional `fit` block records the fitted RT
+path (`path`: `[library_rt, observed_rt_seconds]` nodes), the per-column ridge
+(`ridge`: centroid, `library_rt_bounds`, `half_width_seconds`, weights) and an
+`on_ridge` flag per calibrant; loaders still refit the snapshot and ignore it.
+Readers also accept v4, where the saved m/z
 tolerance applies to both levels. Explicit `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are
 supplied or filled in.

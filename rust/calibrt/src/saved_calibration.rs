@@ -9,9 +9,10 @@ pub const CALIBRATION_FORMAT_VERSION: &str = "v5";
 
 /// JSON calibration file format shared between CLI and viewer.
 ///
-/// `calibration` is the grid's own snapshot and the only record of the fit: the
-/// curve and the ridge widths are recomputed by refitting it, so the file cannot
-/// carry a curve that disagrees with the points that produced it.
+/// `calibration` is the grid's own snapshot and the authoritative record of the
+/// fit: loaders recompute the curve and the ridge widths by refitting it, so no
+/// search can use a curve that disagrees with the points that produced it.
+/// `fit` is a derived copy of that refit, for readers that only draw or audit it.
 ///
 /// `R` is the residual block a writer measures beyond the curve. This crate does
 /// not interpret it; a reader that has no use for it can leave it opaque.
@@ -34,6 +35,39 @@ pub struct SavedCalibration<R = serde_json::Value> {
     #[serde(default = "Option::default")]
     pub residuals: Option<R>,
     pub n_scored: usize,
+    /// The fit the writer ran on `calibration`, for readers that draw or audit
+    /// it without refitting. A derived record: loaders refit the snapshot and
+    /// never read this back, so it cannot steer a search. `None` when the writer
+    /// had no curve, and in files written before it existed.
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub fit: Option<SavedFit>,
+}
+
+/// A fitted RT path in file form. See [`crate::CalibrationState::saved_fit`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedFit {
+    /// The curve's nodes, `[library_rt, observed_rt_seconds]`, sorted by
+    /// library RT. The curve interpolates linearly between them and extrapolates
+    /// the end segments.
+    pub path: Vec<[f64; 2]>,
+    /// One entry per ridge column, sorted by library RT.
+    pub ridge: Vec<SavedRidgeColumn>,
+    /// One flag per `calibration.points` entry, in its order: whether that
+    /// calibrant's residual fell within the interpolated ridge half-width.
+    pub on_ridge: Vec<bool>,
+}
+
+/// One grid column's ridge measurement.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SavedRidgeColumn {
+    /// The path cell's centroid on the library axis.
+    pub library_rt: f64,
+    /// The grid column's `[low, high)` span on the library axis.
+    pub library_rt_bounds: [f64; 2],
+    /// Half-width of the ridge (FW@10%max) around the path cell, in seconds.
+    pub half_width_seconds: f64,
+    pub ridge_weight: f64,
+    pub column_weight: f64,
 }
 
 impl<R> SavedCalibration<R> {
@@ -53,11 +87,17 @@ impl<R> SavedCalibration<R> {
             rt_tolerance_minutes,
             residuals,
             n_scored,
+            fit: None,
         }
     }
 
     pub fn with_library_rt_axis(mut self, axis: RtAxis) -> Self {
         self.library_rt_axis = axis;
+        self
+    }
+
+    pub fn with_fit(mut self, fit: Option<SavedFit>) -> Self {
+        self.fit = fit;
         self
     }
 
