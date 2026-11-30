@@ -241,9 +241,10 @@ pub const CALIBRANT_HEAP_GROUPS: usize = 2;
 pub const CALIBRANT_RT_BANDS: usize = 3;
 
 /// Fixed, implementation-independent hash for assigning opaque library handles
-/// to calibration folds. `FlatIdx` remains responsible for exposing only its
+/// to calibration folds and for ordering Phase-1 slots
+/// ([`ReferenceLibrary::flats_in_stable_order`](crate::data_sources::reference_library::ReferenceLibrary::flats_in_stable_order)). `FlatIdx` remains responsible for exposing only its
 /// `Hash` behavior; this code neither constructs nor decodes one.
-struct CalibrantSplitHasher(u64);
+pub(crate) struct CalibrantSplitHasher(u64);
 
 impl Default for CalibrantSplitHasher {
     fn default() -> Self {

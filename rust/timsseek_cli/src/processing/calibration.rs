@@ -126,7 +126,7 @@ fn library_rt_for_candidate(
 }
 
 /// Fixed so a run and its Phase-1 heap history can be reproduced exactly.
-const PHASE1_SHUFFLE_SEED: u64 = 0x05EE_D130;
+const PHASE1_ORDER_SEED: u64 = 0x05EE_D130;
 
 fn capacity_per_rt_band(config: &CalibrationConfig) -> usize {
     config.n_calibrants.div_ceil(CALIBRANT_RT_BANDS).max(1)
@@ -641,7 +641,7 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
     let mut dash = calib_dash_hook::attach(n_chunks, config);
 
     let mut timings = timsseek::scoring::PrescoreTimings::default();
-    let shuffled = speclib.shuffled_flats(PHASE1_SHUFFLE_SEED);
+    let ordered = speclib.flats_in_stable_order(PHASE1_ORDER_SEED);
     let rt_range = speclib.rt_range();
     let convergence_rt_range = if main_lookup.is_some() {
         mapped_rt_range
@@ -667,10 +667,10 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
     let mut visited = 0usize;
     let mut batch_scorer = pipeline.prescore_batches(speclib, capacity_per_band, rt_range);
 
-    // Shuffle individual flat indices, not source-order chunks: libraries are
-    // commonly ordered by RT, sequence, or decoy variant, and a future prefix
-    // stop must not inherit any of those structures.
-    for (batch_idx, batch) in shuffled.chunks(chunk_size).enumerate().progress_with(pb) {
+    // Order individual flat indices, not source-order chunks: libraries are
+    // commonly ordered by RT, sequence, or decoy variant, and a prefix stop
+    // must not inherit any of those structures.
+    for (batch_idx, batch) in ordered.chunks(chunk_size).enumerate().progress_with(pb) {
         let batch_heaps = batch_scorer.score(batch, &mut timings);
         heaps.merge_in_place(batch_heaps);
         visited += batch.len();

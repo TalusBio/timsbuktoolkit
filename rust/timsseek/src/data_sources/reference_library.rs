@@ -1,7 +1,9 @@
-use rand::SeedableRng;
-use rand::seq::SliceRandom;
 use smallvec::SmallVec;
 use std::collections::HashSet;
+use std::hash::{
+    Hash,
+    Hasher,
+};
 use std::path::Path;
 use timsquery::IonAnnot;
 use timsquery::serde::{
@@ -93,15 +95,24 @@ impl ReferenceLibrary {
         self.geom.chunks(n)
     }
 
-    /// Every scored slot in a deterministic pseudorandom order.
+    /// Every scored slot, ordered by a seeded hash of the slot's identity: its
+    /// row's output id and its variant.
     ///
     /// Phase-1 calibration may stop after a prefix, so its traversal cannot
     /// inherit ordering from the source library (RT, sequence, target/decoy
-    /// variant, or otherwise). The arena remains the authority that mints the
-    /// opaque flat indices; this method only permutes them.
-    pub fn shuffled_flats(&self, seed: u64) -> Vec<FlatIdx> {
+    /// variant, or otherwise). Keying on identity rather than on position means
+    /// adding or dropping other rows (a wider precursor filter in a batch)
+    /// leaves the relative order of the rest unchanged. Ids are compared on a
+    /// hash collision, so the order is total.
+    pub fn flats_in_stable_order(&self, seed: u64) -> Vec<FlatIdx> {
         let mut flats: Vec<_> = self.geom.flats().collect();
-        flats.shuffle(&mut rand::rngs::StdRng::seed_from_u64(seed));
+        flats.sort_by_cached_key(|&flat| {
+            let query = self.geom.item_at(flat);
+            let id = self.geom.output_id(query.row());
+            let mut hasher = crate::scoring::pipeline::CalibrantSplitHasher::default();
+            (seed, id, query.variant()).hash(&mut hasher);
+            (hasher.finish(), id, query.variant())
+        });
         flats
     }
 
@@ -928,18 +939,66 @@ mod tests {
         assert_eq!(all, vec![0, 1, 2]);
     }
 
+    /// A library with one named row per id, each with mass-shift decoys.
+    fn named_lib(ids: &[&str]) -> ReferenceLibrary {
+        let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+        let frags = [
+            (IonAnnot::try_from("y3").unwrap(), 300.0),
+            (IonAnnot::try_from("y8").unwrap(), 800.0),
+        ];
+        for id in ids {
+            geom.push_row(Row {
+                precursor_mz: 900.4,
+                charge: 2,
+                rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
+                mobility: 1.0,
+                frags: &frags,
+                analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEPTIDEK")
+                    .as_input(),
+                id: Some((*id).into()),
+                ..Default::default()
+            });
+        }
+        let geom = geom.seal(crate::models::DecoyPolicy::Force).unwrap();
+        ReferenceLibrary::try_from(TargetTable::Mzpaf {
+            geom,
+            frag_intens: Some([1.0, 0.5].repeat(ids.len())),
+        })
+        .unwrap()
+    }
+
+    /// Phase 1 may stop after a prefix, so a batch reload that adds rows must
+    /// not reorder the slots both libraries share.
     #[test]
-    fn shuffled_flats_are_a_reproducible_permutation() {
-        let lib = tiny_ref_lib();
-        let native: Vec<_> = lib.geom.flats().collect();
-        let shuffled = lib.shuffled_flats(0x5EED);
+    fn stable_order_is_unchanged_by_other_rows() {
+        let order = |lib: &ReferenceLibrary| -> Vec<(String, u8)> {
+            lib.flats_in_stable_order(0x5EED)
+                .into_iter()
+                .map(|flat| {
+                    let query = lib.geometry().item_at(flat);
+                    (
+                        lib.geometry().output_id(query.row()).to_string(),
+                        query.variant(),
+                    )
+                })
+                .collect()
+        };
+        let small = named_lib(&["a", "b", "c", "d", "e", "f"]);
+        let large = named_lib(&["x", "a", "b", "y", "c", "d", "z", "e", "f"]);
 
-        assert_eq!(shuffled, lib.shuffled_flats(0x5EED));
-        assert_ne!(shuffled, native, "the test seed must exercise reordering");
-
-        let mut sorted = shuffled;
-        sorted.sort_unstable();
-        assert_eq!(sorted, native, "shuffle must neither lose nor repeat slots");
+        let small_order = order(&small);
+        assert_eq!(small_order.len(), small.len());
+        let native: Vec<_> = small.geometry().flats().collect();
+        assert_ne!(
+            small.flats_in_stable_order(0x5EED),
+            native,
+            "the test seed must exercise reordering"
+        );
+        let shared: Vec<_> = order(&large)
+            .into_iter()
+            .filter(|(id, _)| !["x", "y", "z"].contains(&id.as_str()))
+            .collect();
+        assert_eq!(shared, small_order);
     }
 
     #[test]
