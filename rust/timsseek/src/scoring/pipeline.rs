@@ -240,10 +240,16 @@ impl Ord for CalibrantCandidate {
 pub const CALIBRANT_HEAP_GROUPS: usize = 2;
 pub const CALIBRANT_RT_BANDS: usize = 3;
 
-/// Fixed, implementation-independent hash for assigning opaque library handles
-/// to calibration folds and for ordering Phase-1 slots
-/// ([`ReferenceLibrary::flats_in_stable_order`](crate::data_sources::reference_library::ReferenceLibrary::flats_in_stable_order)). `FlatIdx` remains responsible for exposing only its
-/// `Hash` behavior; this code neither constructs nor decodes one.
+/// FNV-1a hash for assigning opaque library handles to calibration folds and
+/// for ordering Phase-1 slots
+/// ([`ReferenceLibrary::flats_in_stable_order`](crate::data_sources::reference_library::ReferenceLibrary::flats_in_stable_order)).
+///
+/// Repeatable within a build: the hash of a value depends only on the bytes its
+/// `Hash` impl feeds in. Those bytes are fixed across platforms only where this
+/// hasher fixes them (`write_u32`, used by `FlatIdx`, is little-endian); a
+/// derived `Hash` over other types may feed different bytes in another Rust
+/// version. `FlatIdx` remains responsible for exposing only its `Hash`
+/// behavior; this code neither constructs nor decodes one.
 pub(crate) struct CalibrantSplitHasher(u64);
 
 impl Default for CalibrantSplitHasher {
@@ -1301,8 +1307,37 @@ impl<I: ScorerQueriable> Scorer<I> {
         library_rt_range: Option<(f32, f32)>,
         timings: &mut PrescoreTimings,
     ) -> StratifiedCalibrantHeaps {
+        let flats = self.phase1_gate(lib, flats.to_vec(), timings);
         self.prescore_batches(lib, capacity_per_band, library_rt_range)
-            .score(flats, timings)
+            .score(&flats, timings)
+    }
+
+    /// The Phase-1 slots that pass [`Self::precursor_in_fragmented_range`], in
+    /// their given order; the rest are counted as skips.
+    ///
+    /// Phase 1 gates before it forms batches and counts visits, so both cover
+    /// only scorable slots, and a reload that adds rows outside the range does
+    /// not move its convergence checkpoints.
+    pub fn phase1_gate(
+        &self,
+        lib: &ReferenceLibrary,
+        flats: Vec<FlatIdx>,
+        timings: &mut PrescoreTimings,
+    ) -> Vec<FlatIdx> {
+        let gated: Vec<FlatIdx> = flats
+            .into_iter()
+            .filter(|&flat| {
+                let passes = self.precursor_in_fragmented_range(&lib.item_at(flat));
+                if !passes {
+                    timings
+                        .skips
+                        .bump(SkipReason::PrecursorOutOfFragmentedRange);
+                }
+                passes
+            })
+            .collect();
+        timings.n_passed_filter += gated.len();
+        gated
     }
 
     /// Create a scorer that keeps its scratch across Phase 1 batches.
@@ -1349,8 +1384,7 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
         let get_item = |f| library.item_at(f);
         // The flat index IS the global speclib index (see `Speclib::item_at`),
         // so it doubles as `CalibrantCandidate::speclib_index` -- no separate
-        // chunk offset needed.
-        let filter_fn = |q: &RefQuery<'_>| scorer.precursor_in_fragmented_range(q);
+        // chunk offset needed. `flats` already passed `Scorer::phase1_gate`.
 
         let num_cycles = scorer.num_cycles();
         let rt = scorer.prescore_rt();
@@ -1379,11 +1413,6 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                 let mut t = PrescoreTimings::default();
                 for &flat in chunk {
                     let q = get_item(flat);
-                    if !filter_fn(&q) {
-                        t.skips.bump(SkipReason::PrecursorOutOfFragmentedRange);
-                        continue;
-                    }
-                    t.n_passed_filter += 1;
                     match scorer.prescore_with_windows(&q, worker, &mut t, rt, &peak_tolerance) {
                         Ok((loc, rank)) => {
                             let cand = CalibrantCandidate {

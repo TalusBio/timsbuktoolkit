@@ -634,14 +634,19 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
     timsseek::scoring::PrescoreTimings,
     calib_dash_hook::Dash,
 ) {
-    let total = speclib.len();
+    let mut timings = timsseek::scoring::PrescoreTimings::default();
+    // Gated before batching, so batches and visit counts (the convergence
+    // checkpoints) cover only scorable slots, whatever else the library holds.
+    let ordered = pipeline.phase1_gate(
+        speclib,
+        speclib.flats_in_stable_order(PHASE1_ORDER_SEED),
+        &mut timings,
+    );
+    let total = ordered.len();
     let n_chunks = total.div_ceil(chunk_size);
     let pb = make_progress_bar(n_chunks as u64, "Phase 1");
 
     let mut dash = calib_dash_hook::attach(n_chunks, config);
-
-    let mut timings = timsseek::scoring::PrescoreTimings::default();
-    let ordered = speclib.flats_in_stable_order(PHASE1_ORDER_SEED);
     let rt_range = speclib.rt_range();
     let convergence_rt_range = if main_lookup.is_some() {
         mapped_rt_range
