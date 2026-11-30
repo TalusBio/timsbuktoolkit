@@ -95,23 +95,39 @@ impl ReferenceLibrary {
         self.geom.chunks(n)
     }
 
-    /// Every scored slot, ordered by a seeded hash of the slot's identity: its
-    /// row's output id and its variant.
+    /// A slot's identity: its row's output id and its variant. Unlike the
+    /// slot's [`FlatIdx`], it does not move when other rows are added or
+    /// dropped (a wider precursor filter in a batch).
+    fn slot_identity(&self, flat: FlatIdx) -> (timsquery::models::SourceId<'_>, u8) {
+        let query = self.geom.item_at(flat);
+        (self.geom.output_id(query.row()), query.variant())
+    }
+
+    /// A seeded hash of a slot's identity: its row's output id and its
+    /// variant, not its [`FlatIdx`]. Phase 1 orders slots by it
+    /// ([`Self::flats_in_stable_order`]) and assigns calibrants to folds by it,
+    /// so neither depends on which other rows were loaded.
+    pub fn slot_identity_hash(&self, flat: FlatIdx, seed: u64) -> u64 {
+        let mut hasher = crate::scoring::pipeline::CalibrantSplitHasher::default();
+        (seed, self.slot_identity(flat)).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Every scored slot, ordered by [`Self::slot_identity_hash`].
     ///
     /// Phase-1 calibration may stop after a prefix, so its traversal cannot
     /// inherit ordering from the source library (RT, sequence, target/decoy
     /// variant, or otherwise). Keying on identity rather than on position means
-    /// adding or dropping other rows (a wider precursor filter in a batch)
-    /// leaves the relative order of the rest unchanged. Ids are compared on a
-    /// hash collision, so the order is total.
+    /// adding or dropping other rows leaves the relative order of the rest
+    /// unchanged. Identities are compared on a hash collision, so the order is
+    /// total.
     pub fn flats_in_stable_order(&self, seed: u64) -> Vec<FlatIdx> {
         let mut flats: Vec<_> = self.geom.flats().collect();
         flats.sort_by_cached_key(|&flat| {
-            let query = self.geom.item_at(flat);
-            let id = self.geom.output_id(query.row());
-            let mut hasher = crate::scoring::pipeline::CalibrantSplitHasher::default();
-            (seed, id, query.variant()).hash(&mut hasher);
-            (hasher.finish(), id, query.variant())
+            (
+                self.slot_identity_hash(flat, seed),
+                self.slot_identity(flat),
+            )
         });
         flats
     }
