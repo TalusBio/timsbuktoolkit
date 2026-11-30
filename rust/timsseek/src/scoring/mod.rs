@@ -25,6 +25,8 @@ pub use pipeline::{
     CalibrantCandidate,
     CalibrantHeap,
     CalibrationConfig,
+    GatedBatch,
+    GatedSlots,
     Scorer,
     StratifiedCalibrantHeaps,
 };

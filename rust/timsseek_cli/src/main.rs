@@ -7,6 +7,7 @@ mod config;
 mod dashboard;
 mod errors;
 mod filter_library;
+mod library_filter;
 mod logging;
 mod mem_log;
 mod output_sink;
@@ -22,16 +23,10 @@ use cli::{
     Command,
 };
 
-#[cfg(all(
-    any(target_os = "windows", target_env = "musl"),
-    not(feature = "track-alloc")
-))]
+#[cfg(not(feature = "track-alloc"))]
 use mimalloc::MiMalloc;
 
-#[cfg(all(
-    any(target_os = "windows", target_env = "musl"),
-    not(feature = "track-alloc")
-))]
+#[cfg(not(feature = "track-alloc"))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 

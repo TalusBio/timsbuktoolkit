@@ -5,6 +5,11 @@ use crate::ion::{
     IonParsingError,
     UnknownIonCounter,
 };
+use crate::models::{
+    LibraryScope,
+    RtAxis,
+    RtCoordinate,
+};
 use serde::Deserialize;
 use std::path::Path;
 use tinyvec::tiny_vec;
@@ -141,6 +146,16 @@ impl SpectronautLibraryRow {
             && self.protein_groups == other.protein_groups
     }
 
+    /// The iRT, on a normalized index (in a similar scale to DIA-NN's
+    /// Tr_recalibrated, loosely minutes).
+    fn library_rt(&self) -> RtCoordinate<'static> {
+        static INDEX: RtAxis = RtAxis::NormalizedIndex { scale: None };
+        RtCoordinate {
+            value: calibrt::LibraryRT(self.irt as f32),
+            axis: &INDEX,
+        }
+    }
+
     /// Check if this fragment should be excluded from the assay
     fn is_excluded(&self) -> bool {
         self.exclude_from_assay == "True"
@@ -201,8 +216,11 @@ struct ParsingBuffers {
     fragment_labels: Vec<IonAnnot>,
 }
 
+/// A group is decided on its first row; only an admitted group's rows are
+/// kept.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SpectronautReadingError> {
     let file_handle = std::fs::File::open(file.as_ref())?;
 
@@ -213,40 +231,63 @@ pub fn read_targets<T: AsRef<Path>>(
     info!("Reading file content from {}", file.as_ref().display());
 
     let mut elution_groups = Vec::new();
-    let mut current_group: Vec<SpectronautLibraryRow> = Vec::with_capacity(20);
     let mut buffers = ParsingBuffers {
         fragment_labels: Vec::with_capacity(20),
     };
-
     let mut group_id = 0;
+    let mut open: Option<OpenGroup> = None;
+    // A group takes a minted id when it has an included fragment, whether or
+    // not it was admitted, so the rows kept carry the ids an unfiltered read
+    // gives them.
+    let mut close = |open: OpenGroup, group_id: &mut u64| -> Result<(), SpectronautReadingError> {
+        match open.rows {
+            Some(rows) => {
+                if let Some(eg) = parse_precursor_group(*group_id, &rows, &mut buffers)? {
+                    elution_groups.push(eg);
+                    *group_id += 1;
+                }
+            }
+            None if open.any_included => *group_id += 1,
+            None => {}
+        }
+        Ok(())
+    };
 
     for result in rdr.deserialize() {
         let row: SpectronautLibraryRow = result?;
-
-        if let Some(last_row) = current_group.first()
-            && !row.is_same_precursor(last_row)
+        if open
+            .as_ref()
+            .is_some_and(|open| !row.is_same_precursor(&open.first))
         {
-            // New group found, parse the collected group
-            if let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)? {
-                elution_groups.push(eg);
-                group_id += 1;
-            }
-
-            current_group.clear();
+            close(open.take().expect("checked above"), &mut group_id)?;
         }
-
-        current_group.push(row);
+        let open = open.get_or_insert_with(|| {
+            let admitted = scope.admits_precursor(row.precursor_mz, Some(row.library_rt()));
+            OpenGroup {
+                first: row.clone(),
+                rows: admitted.then(Vec::new),
+                any_included: false,
+            }
+        });
+        open.any_included |= !row.is_excluded();
+        if let Some(rows) = &mut open.rows {
+            rows.push(row);
+        }
     }
-
-    // Process the last group
-    if !current_group.is_empty()
-        && let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)?
-    {
-        elution_groups.push(eg);
+    if let Some(open) = open {
+        close(open, &mut group_id)?;
     }
 
     info!("Parsed {} elution groups", elution_groups.len());
     Ok(elution_groups)
+}
+
+/// The precursor group being read: its first row, its rows when admitted, and
+/// whether any of its fragments is included.
+struct OpenGroup {
+    first: SpectronautLibraryRow,
+    rows: Option<Vec<SpectronautLibraryRow>>,
+    any_included: bool,
 }
 
 fn parse_precursor_group(
@@ -275,9 +316,7 @@ fn parse_precursor_group(
     let first_row = &rows[0];
     let mobility = first_row.ion_mobility as f32;
 
-    // iRT values are in a similar scale to DIA-NN's Tr_recalibrated (loosely minutes)
-    // Convert to seconds
-    let rt_seconds = first_row.irt as f32;
+    let rt_seconds = first_row.library_rt().value.0;
     let precursor_mz = first_row.precursor_mz;
     let precursor_charge: u8 =
         first_row
@@ -434,7 +473,7 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let result = read_targets(&file_path);
+        let result = read_targets(&file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read library file: {:?}",
@@ -456,7 +495,8 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let mut elution_groups = read_targets(file_path).expect("Failed to read library");
+        let mut elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
         elution_groups.sort_by(|a, b| {
             a.0.rt()
                 .unwrap()
@@ -500,7 +540,8 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let elution_groups = read_targets(file_path).expect("Failed to read library");
+        let elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
 
         // Find the KTVTAMDVVYALKR precursor (first one)
         let (eg, extras) = &elution_groups[0];
@@ -540,7 +581,8 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let elution_groups = read_targets(file_path).expect("Failed to read library");
+        let elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
 
         for (_, extras) in &elution_groups {
             // All Spectronaut library entries should be targets (not decoys)

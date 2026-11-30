@@ -19,6 +19,35 @@ use serde::{
 /// Utilities to convert quad windows to geometries.
 use timsrust::core::QuadrupoleSettings;
 
+use crate::utils::TupleRange;
+
+/// The m/z span covered by every scheme of an acquisition: the hull of each
+/// scheme's [`QuadrupoleIsolationScheme::fragmented_range`].
+///
+/// The one definition of "the acquisition's fragmented range". The built index
+/// and the metadata-only probes ([`crate::reader::RawReader::read_fragmented_range`],
+/// [`crate::IndexedTimstofPeaks::read_fragmented_range`]) all go through it, so
+/// a library filtered by a probed range and a Phase 3 gate built from the index
+/// measure the same windows the same way. `None` when no scheme has a ring.
+pub fn fragmented_range_of<'a>(
+    schemes: impl IntoIterator<Item = &'a QuadrupoleIsolationScheme>,
+) -> Option<TupleRange<f64>> {
+    let mut hull: Option<(f64, f64)> = None;
+    for (start, end) in schemes
+        .into_iter()
+        .filter_map(QuadrupoleIsolationScheme::fragmented_range)
+    {
+        assert!(start <= end, "start={start} end={end}");
+        hull = Some(match hull {
+            None => (start, end),
+            Some((lower, upper)) => (lower.min(start), upper.max(end)),
+        });
+    }
+    hull.map(|(lower, upper)| {
+        TupleRange::try_new(lower, upper).expect("hull of ordered ranges is ordered")
+    })
+}
+
 /// Holds the information of the quadrupole isolation windows.
 /// Internally stored as a list of pre-classified `RingShape` entries so
 /// the hot-path `intersects` / `intersects_ranges` calls stay alloc-free

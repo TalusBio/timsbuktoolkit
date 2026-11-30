@@ -22,7 +22,12 @@ use http::Uri;
 use url::Url;
 
 use crate::centroiding::IndexingCentroidingConfig;
+use crate::geometry::{
+    QuadrupoleIsolationScheme,
+    fragmented_range_of,
+};
 use crate::indexing::IndexedTimstofPeaks;
+use crate::utils::TupleRange;
 
 /// Outcome of a cheap URI-only claim check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,13 +43,30 @@ pub enum Sniff {
 /// The exact artifacts a reader reads, and which one it opens.
 ///
 /// Staging materializes `required` (error if any absent) + `optional`
-/// (best-effort) into one local dir; `read` opens `entry` within it. Anything
-/// else next to the source is ignored.
-#[derive(Debug, Clone)]
+/// (best-effort) into one local dir, and creates each of `placeholders` there
+/// as an empty file; `read` opens `entry` within it. Anything else next to the
+/// source is ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub entry: Uri,
     pub required: Vec<Uri>,
     pub optional: Vec<Uri>,
+    /// Files that must exist for the reader to open `entry`, but whose bytes it
+    /// never reads. A source that is read in place keeps its real files.
+    pub placeholders: Vec<Uri>,
+}
+
+/// The files [`RawReader::read_fragmented_range`] opens, as the reader
+/// declares them. Staging for the range read fetches exactly these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RangeInputs {
+    /// Metadata files only, a subset of [`RawReader::manifest`]: staged for
+    /// the range read and dropped after it.
+    Metadata(Manifest),
+    /// The whole [`RawReader::manifest`]: the format interleaves its metadata
+    /// with the peaks, so the range read stages what [`RawReader::read`]
+    /// opens, and the index load reuses that staging.
+    Artifact,
 }
 
 /// One local dir holding the artifact + its co-located members.
@@ -156,6 +178,25 @@ pub trait RawReader: Send + Sync {
         src: &ResolvedSource,
         cfg: &IndexingCentroidingConfig,
     ) -> Result<IndexedTimstofPeaks, ReadError>;
+
+    /// The files [`Self::read_fragmented_range`] opens for the artifact at
+    /// `uri`. Like [`Self::manifest`], vendor knowledge stays here: staging
+    /// fetches what this declares and nothing else.
+    fn range_inputs(&self, uri: &Uri) -> RangeInputs;
+
+    /// Capability: the acquisition's fragmented m/z range from metadata only --
+    /// the hull [`IndexedTimstofPeaks::fragmented_range`] would report once
+    /// [`Self::read`] built the index, or a superset of it, without reading any
+    /// peak. `src` holds the files [`Self::range_inputs`] declares.
+    ///
+    /// An `Err` means the read failed (no DIA windows, a corrupt table).
+    /// Callers carry on without the range; it is never a reason to fail a run,
+    /// since [`Self::read`] reports real damage.
+    ///
+    /// A superset, never a subset: a caller trims the library by it before the
+    /// index exists, so a window this misses would drop entries the search
+    /// would have scored.
+    fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError>;
 }
 
 /// Ordered set of backends. First `Yes` wins.
@@ -256,6 +297,11 @@ pub fn local_uri(path: &Path) -> Result<Uri, ReadError> {
 /// selective-fetch, but `read` opens the whole `.d` dir exactly as before.
 pub struct BrukerTdfReader;
 
+/// The SQLite metadata of a `.d`: frames, DIA windows, calibration.
+const TDF_METADATA: &str = "analysis.tdf";
+/// The peak blob of a `.d`.
+const TDF_BINARY: &str = "analysis.tdf_bin";
+
 impl RawReader for BrukerTdfReader {
     fn name(&self) -> &'static str {
         "bruker-tdf"
@@ -273,11 +319,24 @@ impl RawReader for BrukerTdfReader {
         Manifest {
             entry: uri.clone(),
             required: vec![
-                uri_util::child(uri, "analysis.tdf"),
-                uri_util::child(uri, "analysis.tdf_bin"),
+                uri_util::child(uri, TDF_METADATA),
+                uri_util::child(uri, TDF_BINARY),
             ],
             optional: vec![],
+            placeholders: vec![],
         }
+    }
+
+    /// `analysis.tdf` alone. timsrust opens a `.d` only when
+    /// `analysis.tdf_bin` exists too, but the window table never touches it,
+    /// so an empty file stands in for the multi-GB peak blob.
+    fn range_inputs(&self, uri: &Uri) -> RangeInputs {
+        RangeInputs::Metadata(Manifest {
+            entry: uri.clone(),
+            required: vec![uri_util::child(uri, TDF_METADATA)],
+            optional: vec![],
+            placeholders: vec![uri_util::child(uri, TDF_BINARY)],
+        })
     }
 
     fn read(
@@ -294,6 +353,31 @@ impl RawReader for BrukerTdfReader {
         let (idx, _stats) = IndexedTimstofPeaks::from_timstof_file(&tt, *cfg)
             .map_err(|e| ReadError::Build(format!("{path:?}: {e}")))?;
         Ok(idx)
+    }
+
+    /// The DIA window table in `analysis.tdf`, read through the same
+    /// `QuadrupoleSettingsReader` the frame reader uses to label every MS2
+    /// frame. The table lists every window group, so this covers each group the
+    /// index keeps (the ones some frame references). `analysis.tdf_bin` must
+    /// exist but is never read.
+    ///
+    /// Ion mobility is irrelevant to the m/z hull, so scan numbers stand in for
+    /// 1/K0 and no calibration is read: every ring's m/z vertices are the
+    /// windows' own isolation bounds whatever the mobility axis.
+    fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError> {
+        let path = src.entry_path();
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| ReadError::Build(format!("path is not valid UTF-8: {path:?}")))?;
+        let quads = timsrust::tdf::QuadrupoleSettingsReader::new(path_str)
+            .map_err(|e| ReadError::Build(format!("{path:?}: DIA window table: {e}")))?;
+        let schemes: Vec<QuadrupoleIsolationScheme> = quads
+            .iter()
+            .map(|quad| QuadrupoleIsolationScheme::from_quad(quad, |scan| scan))
+            .collect();
+        assert_eq!(schemes.len(), quads.len());
+        fragmented_range_of(&schemes)
+            .ok_or_else(|| ReadError::Build(format!("{path:?} declares no DIA isolation window")))
     }
 }
 
@@ -323,6 +407,25 @@ mod tests {
                 "/data/sample.d/analysis.tdf_bin"
             ]
         );
+    }
+
+    /// The range read needs `analysis.tdf` only; the peak blob is a placeholder,
+    /// so staging for the probe never copies it.
+    #[test]
+    fn bruker_range_inputs_are_the_tdf_with_a_placeholder_blob() {
+        let uri: Uri = "s3://bkt/sample.d".parse().unwrap();
+        let RangeInputs::Metadata(range) = BrukerTdfReader.range_inputs(&uri) else {
+            panic!("bruker reads its range from metadata");
+        };
+        let full = BrukerTdfReader.manifest(&uri);
+        assert_eq!(range.entry, full.entry);
+        let required: Vec<_> = range.required.iter().map(Uri::path).collect();
+        assert_eq!(required, vec!["/sample.d/analysis.tdf"]);
+        let placeholders: Vec<_> = range.placeholders.iter().map(Uri::path).collect();
+        assert_eq!(placeholders, vec!["/sample.d/analysis.tdf_bin"]);
+        for member in range.required.iter().chain(&range.placeholders) {
+            assert!(full.required.contains(member), "{member}");
+        }
     }
 
     #[cfg(feature = "mzdata")]

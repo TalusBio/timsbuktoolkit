@@ -16,7 +16,7 @@ use common::minio;
 /// when the test runs -- silent passes would mask CI misconfiguration.
 #[test]
 #[ignore = "requires MinIO endpoint + aws feature; run explicitly with --ignored"]
-fn stage_manifest_against_minio() {
+fn stage_remote_prefix_against_minio() {
     use timscentroid::reader::Manifest;
 
     let endpoint = minio::minio_endpoint()
@@ -52,10 +52,12 @@ fn stage_manifest_against_minio() {
             format!("{entry}/analysis.tdf_bin").parse().unwrap(),
         ],
         optional: vec![],
+        placeholders: vec![],
     };
 
     let backend = tims_stage::PerRunTempdir::new(tims_stage::StagingConfig::default()).unwrap();
-    let staged = tims_stage::stage_manifest(&backend, &manifest).unwrap();
+    let source = tims_stage::RawSource::Remote { uri: entry.clone() };
+    let staged = tims_stage::stage(&backend, &source, &manifest).unwrap();
     let entry_dir = staged.source().entry_path();
 
     let got_tdf = std::fs::read(entry_dir.join("analysis.tdf")).unwrap();

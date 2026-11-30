@@ -17,7 +17,11 @@ url = "2"
 http = "1"
 
 [dev-dependencies]
+# The mzML reader, for staging tests that read a real mzML end to end.
+timscentroid = { path = "../timscentroid", features = ["mzdata"] }
+base64 = "0.22"
 tempfile = { workspace = true }
+serde_json = { workspace = true }
 filetime = "0.2"
 
 [features]

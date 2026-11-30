@@ -5,10 +5,12 @@ use tims_stage::{
     expand_local_uri,
     is_remote_uri,
 };
+use timsquery::models::PrecursorFilter;
 use timsquery::utils::TupleRange;
 use timsquery::{
     IndexedTimstofPeaks,
     load_index,
+    load_resolved,
 };
 use timsseek::scoring::Scorer;
 use timsseek::scoring::timings::TimedStep;
@@ -40,6 +42,7 @@ use crate::{
     artifacts,
     build_library,
     errors,
+    library_filter,
     processing,
 };
 
@@ -241,9 +244,12 @@ struct SearchRun<'a> {
 }
 
 impl SearchRun<'_> {
+    /// Search one raw input. `probed` is the input as the library filter
+    /// resolved it, when it did: loading it reuses what that probe staged.
     fn process_file(
         &self,
         raw_uri: &str,
+        probed: Option<tims_stage::Resolved>,
     ) -> std::result::Result<timsseek::scoring::PipelineReport, errors::CliError> {
         let file_name = std::path::Path::new(raw_uri)
             .file_name()
@@ -253,17 +259,17 @@ impl SearchRun<'_> {
         info!("Processing raw input: {}", raw_uri);
 
         let step = TimedStep::begin("Loading index");
-        let (index, index_source) = load_index(
-            raw_uri,
-            self.backend,
-            self.save_sidecar,
-            self.config
-                .indexing
-                .as_ref()
-                .map(|c| c.resolve())
-                .unwrap_or_default(),
-        )
-        .map_err(|e| errors::CliError::Io {
+        let centroiding = self
+            .config
+            .indexing
+            .as_ref()
+            .map(|c| c.resolve())
+            .unwrap_or_default();
+        let loaded = match probed {
+            Some(resolved) => load_resolved(resolved, self.backend, self.save_sidecar, centroiding),
+            None => load_index(raw_uri, self.backend, self.save_sidecar, centroiding),
+        };
+        let (index, index_source) = loaded.map_err(|e| errors::CliError::Io {
             source: format!("load_index({raw_uri}): {e}"),
             path: Some(raw_uri.to_string()),
         })?;
@@ -424,6 +430,50 @@ fn speclib_from_uri(
     })
 }
 
+/// How the main library is read again when a later input needs a wider
+/// precursor filter.
+enum LibraryReload<'a> {
+    /// From the local file it was first read from.
+    File(std::path::PathBuf),
+    /// By running the prediction that produced it again.
+    Predict(&'a build_library::ResolvedPrediction),
+}
+
+/// Read a library again from the local copy the run already holds, under a
+/// wider precursor filter. Remote libraries were downloaded once; this reads
+/// that download, not the remote.
+fn reload_library(
+    path: &std::path::Path,
+    policy: timsseek::LoadPolicy,
+) -> Result<timsseek::data_sources::reference_library::ReferenceLibrary, errors::CliError> {
+    let step = TimedStep::begin("Reloading speclib");
+    let library =
+        timsseek::data_sources::reference_library::ReferenceLibrary::from_file(path, policy)
+            .map_err(|e| errors::CliError::Config {
+                source: format!("Failed to reload speclib {}: {:?}", path.display(), e),
+            })?;
+    step.finish_with(format_args!("{} entries", library.len()));
+    Ok(library)
+}
+
+/// The traced precursors, resolved against the library they will be traced in.
+fn read_trace_selection(
+    config: &Config,
+    speclib: &timsseek::data_sources::reference_library::ReferenceLibrary,
+) -> Result<Option<TraceSelection>, errors::CliError> {
+    config
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.trace_precursors.as_deref())
+        .map(|path| {
+            TraceSelection::read(path, speclib).map_err(|source| errors::CliError::Io {
+                source: source.to_string(),
+                path: Some(path.display().to_string()),
+            })
+        })
+        .transpose()
+}
+
 pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliError> {
     if args.print_default_config {
         print!("{}", config::DEFAULT_CONFIG_TOML);
@@ -504,9 +554,26 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         config.analysis.decoy_strategy
     );
     info!("Unannotated peaks: {}", config.analysis.unannotated_peaks);
-    let load_policy = timsseek::LoadPolicy {
+    // The first input decides the precursor filter every library is read
+    // through, predicted or from a file; later inputs are checked against it
+    // in the loop below.
+    let padding = library_filter::Padding::from_quad_tolerance(&config.analysis.tolerance.quad);
+    // The probed first input is loaded as resolved, so a file the probe had
+    // to stage whole (a remote mzML) is not fetched again.
+    let (precursor, mut first_input) = match validated.raw_inputs.first() {
+        Some(first) => {
+            let probed = library_filter::probe_input(first, &backend);
+            (
+                library_filter::initial_filter(probed.range, padding),
+                probed.input,
+            )
+        }
+        None => (PrecursorFilter::Unrestricted, None),
+    };
+    let mut load_policy = timsseek::LoadPolicy {
         decoys: config.analysis.decoy_strategy,
         unannotated: config.analysis.unannotated_peaks,
+        precursor,
     };
     // Predicting draws its own progress bars, and a bar cannot share a line with
     // an open `TimedStep` label, so those routes hold the label back to the end.
@@ -515,7 +582,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         LibrarySource::Fasta(_) => TimedStep::begin_deferred("Predicting speclib"),
         LibrarySource::Build { .. } => TimedStep::begin_deferred("Building speclib"),
     };
-    let (speclib, _speclib_td, provenance) = match &validated.library {
+    let (mut speclib, _speclib_td, provenance, speclib_reload) = match &validated.library {
         LibrarySource::File(uri) => {
             info!("Building database from speclib URI {uri}");
             let loaded = speclib_from_uri(uri, load_policy, config.sequences.is_some())?;
@@ -526,22 +593,33 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                     build_library::resolve_search_prediction(fasta, config.library.as_ref());
                 build_library::check_search_library(&loaded.local_path, uri, &prediction)?;
             }
-            (loaded.library, loaded.tempdir, None)
+            (
+                loaded.library,
+                loaded.tempdir,
+                None,
+                LibraryReload::File(loaded.local_path),
+            )
         }
         LibrarySource::Fasta(_) => {
             let prediction = resolved_prediction
                 .as_ref()
                 .expect("FASTA source has resolved prediction settings");
-            let predicted =
-                build_library::predict_in_memory(prediction, config.analysis.decoy_strategy)?;
+            let predicted = build_library::predict_in_memory(
+                prediction,
+                load_policy.decoys,
+                load_policy.precursor,
+            )?;
+            let provenance = predicted.provenance.to_json();
             (
                 predicted.library,
                 None,
-                Some(predicted.provenance.to_json()),
+                Some(provenance),
+                LibraryReload::Predict(prediction),
             )
         }
-        // Written and then read back rather than kept in the arena, so the
-        // library the next run opens is the one this run searched.
+        // Written whole and then read back through the filter rather than kept
+        // in the arena, so the file serves later runs whatever their inputs, and
+        // the library the next run opens is the one this run searched.
         LibrarySource::Build { out, fasta } => {
             build_library::run(&build_library::resolve_search_build(
                 out.clone(),
@@ -550,7 +628,12 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 validated.overwrite,
             ))?;
             let loaded = speclib_from_uri(&out.to_string_lossy(), load_policy, false)?;
-            (loaded.library, loaded.tempdir, None)
+            (
+                loaded.library,
+                loaded.tempdir,
+                None,
+                LibraryReload::File(loaded.local_path),
+            )
         }
     };
     let load_speclib_ms = step
@@ -562,30 +645,32 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         .as_millis() as u64;
     alloc_track::snap!("Loading speclib");
 
-    let (calib_lib, _calib_td, load_calib_lib_ms) = match &validated.calib_lib_uri {
-        Some(uri) => {
-            let step = TimedStep::begin("Loading calib lib");
-            info!("Loading calibration library from {}", uri);
-            let loaded = speclib_from_uri(uri, load_policy, false)?;
-            let ms = step
-                .finish_with(format_args!(
-                    "{} entries, {:.1} frags/entry",
-                    loaded.library.len(),
-                    loaded.library.avg_fragments()
-                ))
-                .as_millis() as u64;
-            alloc_track::snap!("Loading calib lib");
-            (Some(loaded.library), loaded.tempdir, ms)
-        }
-        None => (None, None, 0),
-    };
+    let (mut calib_lib, _calib_td, load_calib_lib_ms, calib_lib_path) =
+        match &validated.calib_lib_uri {
+            Some(uri) => {
+                let step = TimedStep::begin("Loading calib lib");
+                info!("Loading calibration library from {}", uri);
+                let loaded = speclib_from_uri(uri, load_policy, false)?;
+                let ms = step
+                    .finish_with(format_args!(
+                        "{} entries, {:.1} frags/entry",
+                        loaded.library.len(),
+                        loaded.library.avg_fragments()
+                    ))
+                    .as_millis() as u64;
+                alloc_track::snap!("Loading calib lib");
+                (
+                    Some(loaded.library),
+                    loaded.tempdir,
+                    ms,
+                    Some(loaded.local_path),
+                )
+            }
+            None => (None, None, 0, None),
+        };
 
-    run_report.scoring_plan = Some(speclib.scoring_plan());
-    run_report.calibration_scoring_plan = calib_lib.as_ref().map(|library| library.scoring_plan());
     run_report.load_speclib_ms = load_speclib_ms;
     run_report.load_calib_lib_ms = load_calib_lib_ms;
-    run_report.speclib_entries = speclib.len();
-    run_report.calib_lib_entries = calib_lib.as_ref().map_or(0, |l| l.len());
 
     // A run with no library file is traceable only through the provenance of
     // what it predicted, so the record is rewritten once there is one to add.
@@ -594,33 +679,10 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         write_config_used(&config, &config_output_path)?;
     }
 
-    let trace_selection = config
-        .diagnostics
-        .as_ref()
-        .and_then(|diagnostics| diagnostics.trace_precursors.as_deref())
-        .map(|path| {
-            TraceSelection::read(path, &speclib).map_err(|source| errors::CliError::Io {
-                source: source.to_string(),
-                path: Some(path.display().to_string()),
-            })
-        })
-        .transpose()?;
+    let mut trace_selection = read_trace_selection(&config, &speclib)?;
 
     let total_files = validated.raw_inputs.len();
     info!("Processing {} raw input(s)", total_files);
-    let search_run = SearchRun {
-        backend: &backend,
-        save_sidecar: save_sidecar_flag,
-        speclib: &speclib,
-        calib_lib: calib_lib.as_ref(),
-        config: &config,
-        trace_selection: trace_selection.as_ref(),
-        sink: &sink,
-        overwrite: validated.overwrite,
-        max_qvalue: args.max_qvalue,
-        no_feature_stats: args.no_feature_stats,
-    };
-
     for (idx, raw_uri) in validated.raw_inputs.iter().enumerate() {
         info!(
             "Processing input {} of {}: {}",
@@ -628,6 +690,66 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
             total_files,
             raw_uri
         );
+
+        // The first input set the filter. A later one is probed before its
+        // index loads, and the libraries are read again only when the filter
+        // misses part of its range. An unfiltered library serves every input.
+        // A probed input is loaded as resolved, reusing what the probe staged.
+        let (wider, probed_input) = match (idx, load_policy.precursor) {
+            (0, _) => (None, first_input.take()),
+            (_, PrecursorFilter::Unrestricted) => (None, None),
+            (_, current @ PrecursorFilter::Within(_)) => {
+                let probed = library_filter::probe_input(raw_uri, &backend);
+                let wider = match library_filter::coverage(current, probed.range, padding) {
+                    library_filter::Coverage::Covered => {
+                        info!("Library precursor filter covers {raw_uri}; reusing the library");
+                        None
+                    }
+                    library_filter::Coverage::Reload(wider) => Some(wider),
+                };
+                (wider, probed.input)
+            }
+        };
+        if let Some(wider) = wider {
+            info!(
+                "Library precursor filter misses part of {raw_uri}; reloading the library under \
+                 {wider:?}"
+            );
+            load_policy.precursor = wider;
+            // Dropped first: holding the old arena while the wider one loads
+            // would need both in memory at once.
+            drop(speclib);
+            speclib = match &speclib_reload {
+                LibraryReload::File(path) => reload_library(path, load_policy)?,
+                LibraryReload::Predict(prediction) => {
+                    let predicted = build_library::predict_in_memory(
+                        prediction,
+                        load_policy.decoys,
+                        load_policy.precursor,
+                    )?;
+                    config.library_provenance = Some(predicted.provenance.to_json());
+                    write_config_used(&config, &config_output_path)?;
+                    predicted.library
+                }
+            };
+            if let Some(calib_path) = calib_lib_path.as_deref() {
+                drop(calib_lib.take());
+                calib_lib = Some(reload_library(calib_path, load_policy)?);
+            }
+            trace_selection = read_trace_selection(&config, &speclib)?;
+        }
+        let search_run = SearchRun {
+            backend: &backend,
+            save_sidecar: save_sidecar_flag,
+            speclib: &speclib,
+            calib_lib: calib_lib.as_ref(),
+            config: &config,
+            trace_selection: trace_selection.as_ref(),
+            sink: &sink,
+            overwrite: validated.overwrite,
+            max_qvalue: args.max_qvalue,
+            no_feature_stats: args.no_feature_stats,
+        };
 
         let sample_name = match sample_name_from_uri(raw_uri) {
             Some(s) => s,
@@ -648,7 +770,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         let file_start = std::time::Instant::now();
         let sample_dest = sink.dest_uri_for(&sample_name);
 
-        match search_run.process_file(raw_uri) {
+        match search_run.process_file(raw_uri, probed_input) {
             Ok(report) => {
                 if let Err(e) = sink.finalize_sample(&sample_name) {
                     error!("Failed to finalize sample {}: {}", sample_name, e);
@@ -713,6 +835,16 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         }
     }
 
+    // Read off the library the last input searched: a reload under a wider
+    // precursor filter changes its rows and can change library-wide decisions.
+    run_report.scoring_plan = Some(speclib.scoring_plan());
+    run_report.speclib_entries = speclib.len();
+    run_report.calib_lib_entries = calib_lib.as_ref().map_or(0, |l| l.len());
+    run_report.speclib_precursor_mz_range = match speclib.scope().filter {
+        PrecursorFilter::Unrestricted => None,
+        PrecursorFilter::Within(range) => Some([range.start(), range.end()]),
+    };
+    run_report.calibration_scoring_plan = calib_lib.as_ref().map(|library| library.scoring_plan());
     let finalize_step = TimedStep::begin("Finalize run");
     // Must happen before serialization so the report self-describes where to
     // fetch everything.

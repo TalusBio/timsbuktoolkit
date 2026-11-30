@@ -11,6 +11,7 @@
 //! whose RT is the MS1 scan start time.
 
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::path::Path;
 
 use http::Uri;
@@ -21,6 +22,7 @@ use tracing::warn;
 
 use super::{
     Manifest,
+    RangeInputs,
     RawReader,
     ReadError,
     ResolvedSource,
@@ -29,7 +31,10 @@ use super::{
 };
 use crate::centroiding::IndexingCentroidingConfig;
 use crate::dimension::MobilityKind;
-use crate::geometry::QuadrupoleIsolationScheme;
+use crate::geometry::{
+    QuadrupoleIsolationScheme,
+    fragmented_range_of,
+};
 use crate::indexing::{
     IndexedPeakGroup,
     IndexedTimstofPeaks,
@@ -44,6 +49,7 @@ use crate::rt_mapping::{
     RTIndex,
     WindowCycleIndex,
 };
+use crate::utils::TupleRange;
 
 /// CV accessions for the ion-mobility-type scan param.
 const ACC_INVERSE_REDUCED_IM: u32 = 1002815; // 1/K0 -- searchable
@@ -78,7 +84,14 @@ impl RawReader for MzdataReader {
             entry: uri.clone(),
             required: vec![uri.clone()],
             optional: vec![],
+            placeholders: vec![],
         }
+    }
+
+    /// mzML interleaves spectrum headers with their peak arrays, so the
+    /// headers cannot be fetched apart from the peaks.
+    fn range_inputs(&self, _uri: &Uri) -> RangeInputs {
+        RangeInputs::Artifact
     }
 
     fn caches_to_idx(&self) -> bool {
@@ -95,6 +108,13 @@ impl RawReader for MzdataReader {
         cfg: &IndexingCentroidingConfig,
     ) -> Result<IndexedTimstofPeaks, ReadError> {
         from_mzml_file(&src.entry_path(), cfg)
+    }
+
+    /// A metadata-only pass over every spectrum header (see
+    /// [`read_mzml_fragmented_range`]). Gzipped mzML is not claimed by
+    /// [`Self::sniff`] at all, so it never reaches here.
+    fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError> {
+        read_mzml_fragmented_range(&src.entry_path())
     }
 }
 
@@ -271,15 +291,7 @@ fn build_window_groups(
         if scratch.is_empty() {
             continue; // a window whose spectra carry no peaks indexes nothing
         }
-        // A single isolation window → one ring, with a non-degenerate IM AABB
-        // strictly enclosing the sentinel so `simplify_vw_preserve` cannot
-        // collapse coincident IM corners.
-        let scheme = QuadrupoleIsolationScheme::from_xxyy(std::iter::once((
-            mz_start as f64,
-            mz_end as f64,
-            0.0,
-            2.0,
-        )));
+        let scheme = window_scheme(mz_start, mz_end);
         frame_present.resize(cycle_rts_ms.len(), false);
         let (group, _stats) = IndexedPeakGroup::new_from_scratch(
             &scratch,
@@ -403,6 +415,55 @@ fn window_key(mz_start: f32, mz_end: f32) -> (i64, i64) {
         (mz_start as f64 * 1000.0).round() as i64,
         (mz_end as f64 * 1000.0).round() as i64,
     )
+}
+
+/// A single isolation window → one ring, with a non-degenerate IM AABB strictly
+/// enclosing the sentinel so `simplify_vw_preserve` cannot collapse coincident
+/// IM corners.
+fn window_scheme(mz_start: f32, mz_end: f32) -> QuadrupoleIsolationScheme {
+    QuadrupoleIsolationScheme::from_xxyy(std::iter::once((
+        mz_start as f64,
+        mz_end as f64,
+        0.0,
+        2.0,
+    )))
+}
+
+/// The fragmented m/z range of an mzML file from spectrum metadata alone.
+///
+/// mzML has no run-level window table, so this walks every spectrum header with
+/// the binary arrays left undecoded (`DetailLevel::MetadataOnly`). It keeps the
+/// windows [`from_mzml_file`] would index and more: MS2 spectra before the
+/// first MS1 and windows whose spectra carry no peaks are counted here and
+/// dropped there, so the result is the index's hull or a superset of it.
+pub fn read_mzml_fragmented_range(path: &Path) -> Result<TupleRange<f64>, ReadError> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = MzMLReader::new(BufReader::new(file));
+    reader.set_detail_level(DetailLevel::MetadataOnly);
+
+    // Distinct DIA schemes are a few hundred windows at most.
+    let mut windows: HashMap<(i64, i64), (f32, f32)> = HashMap::with_capacity(1024);
+    for spec in reader {
+        if spec.ms_level() == 1 {
+            continue;
+        }
+        let Some(prec) = spec.precursor() else {
+            continue;
+        };
+        let Some((mz_start, mz_end)) = window_bounds(prec.isolation_window()) else {
+            continue;
+        };
+        windows
+            .entry(window_key(mz_start, mz_end))
+            .or_insert((mz_start, mz_end));
+    }
+    let schemes: Vec<QuadrupoleIsolationScheme> = windows
+        .values()
+        .map(|&(mz_start, mz_end)| window_scheme(mz_start, mz_end))
+        .collect();
+    assert_eq!(schemes.len(), windows.len());
+    fragmented_range_of(&schemes)
+        .ok_or_else(|| ReadError::Build(format!("{path:?} has no MS2 isolation window")))
 }
 
 /// Re-read `spectra` through the spectrum index and decode their peaks into

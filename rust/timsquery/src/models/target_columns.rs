@@ -12,6 +12,10 @@ use crate::models::capabilities::{
     MASS_SHIFT_VARIANTS,
     TargetCapabilities,
 };
+use crate::models::precursor_filter::{
+    LibraryScope,
+    PrecursorFilter,
+};
 use crate::models::query_handle::QueryRef;
 use crate::models::source_id::{
     OwnedSourceId,
@@ -225,6 +229,14 @@ pub enum TargetBuildError {
 pub struct TargetColumns<L: KeyLike> {
     pub(crate) caps: TargetCapabilities,
     decoy_resolution: Option<DecoyResolution>,
+    /// The precursor filter rows were pushed through, how many it rejected,
+    /// and the RT extent of every row seen. The filter is set by
+    /// [`TargetColumnsBuilder::with_precursor_filter`]; rejected rows are
+    /// counted by [`TargetColumnsBuilder::admits_precursor`]. The RT extent
+    /// covers every row it decided on (or [`TargetColumnsBuilder::saw_row_rt`]
+    /// recorded), plus every row pushed, so an arena built without either
+    /// still spans its own rows.
+    pub(crate) scope: LibraryScope,
     // per-target scalars, len = n_rows; addressed by `RowIdx`, never by a
     // caller-supplied id (those live in `source_ids`)
     pub(crate) precursor_mz: Vec<f64>,
@@ -277,6 +289,53 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
         }
     }
 
+    /// Push rows through `filter`: a reader asks [`Self::admits_precursor`]
+    /// before it pushes a row or any of the row's sidecar values. A source
+    /// that applied the filter upstream (a prediction cut to the range) only
+    /// records it here.
+    pub fn with_precursor_filter(self, filter: PrecursorFilter) -> Self {
+        self.with_scope(LibraryScope::new(filter))
+    }
+
+    /// Take over `scope`, which a reader already decided its rows with
+    /// ([`LibraryScope::admits_precursor`]) before it built any: every row
+    /// pushed from here on was admitted by it.
+    ///
+    /// # Panics
+    /// When rows were already pushed: they would have bypassed the filter.
+    pub fn with_scope(mut self, scope: LibraryScope) -> Self {
+        assert_eq!(self.inner.n_rows(), 0, "set the scope before any row");
+        assert_eq!(self.inner.scope, LibraryScope::default());
+        self.inner.scope = scope;
+        self
+    }
+
+    /// Start the library RT extent at `range`: what a file records for the
+    /// full library it was filtered from, so the arena spans that library
+    /// rather than the rows the file kept.
+    pub fn with_recorded_rt_range(mut self, range: (f32, f32)) -> Self {
+        self.inner.scope.cover_rt_range(range);
+        self
+    }
+
+    /// Widen the library RT extent by a row a source already filtered
+    /// upstream (a prediction made inside the range), before anything else,
+    /// such as the decoy policy, decides on the row. Rows the source dropped
+    /// never arrive, so they are not covered. A reader that filters calls
+    /// [`Self::admits_precursor`], which does this for every row it decides on.
+    pub fn saw_row_rt(&mut self, rt: f32) {
+        self.inner.scope.cover_rt(rt);
+    }
+
+    /// [`LibraryScope::admits_precursor`] on this arena's scope.
+    pub fn admits_precursor(
+        &mut self,
+        precursor_mz: f64,
+        rt: Option<crate::models::RtCoordinate<'_>>,
+    ) -> bool {
+        self.inner.scope.admits_precursor(precursor_mz, rt)
+    }
+
     pub fn push_row(&mut self, row: Row<'_, L>) {
         self.inner.push_row(row);
     }
@@ -302,6 +361,7 @@ impl<L: KeyLike> TargetColumns<L> {
         Self {
             caps,
             decoy_resolution: None,
+            scope: LibraryScope::default(),
             precursor_mz: Vec::new(),
             charge: Vec::new(),
             rt_values: Vec::new(),
@@ -346,6 +406,9 @@ impl<L: KeyLike> TargetColumns<L> {
         }
         if rt.is_some_and(|r| !r.value.0.is_finite() || *r.axis == crate::models::RtAxis::Absent) {
             self.rt_error = Some("present RT must be finite and have a non-absent axis".into());
+        }
+        if let Some(rt) = rt {
+            self.scope.cover_rt(rt.value.0);
         }
         self.rt_values.push(rt.map_or(0.0, |r| r.value.0));
         self.mobility.push(mobility);
@@ -581,6 +644,11 @@ impl<L: KeyLike> TargetColumns<L> {
         if let Some(message) = self.rt_error.take() {
             return Err(TargetBuildError::InvalidRt { message });
         }
+        // Rows read without RT are banded by observed RT, so an extent taken
+        // from dropped rows or a recorded range would describe no row here.
+        if self.rt_axis == crate::models::RtAxis::Absent {
+            self.scope.library_rt_range = None;
+        }
         assert_eq!(self.analytes.len(), self.n_rows());
         assert_eq!(self.entry_names.len(), self.n_rows());
         self.analytes
@@ -640,6 +708,14 @@ impl<L: KeyLike> TargetColumns<L> {
 
     pub fn capabilities(&self) -> &TargetCapabilities {
         &self.caps
+    }
+
+    /// The precursor filter the rows were read through, how many rows it
+    /// dropped, and the RT extent of the library they were read from.
+    /// [`PrecursorFilter::Unrestricted`] with zero dropped for a load that set
+    /// no filter.
+    pub fn scope(&self) -> LibraryScope {
+        self.scope
     }
 
     fn build_source_ids(&mut self) -> Result<(), SourceIdError> {
@@ -824,6 +900,7 @@ impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
         let Self {
             caps: _,
             decoy_resolution: _,
+            scope: _,
             precursor_mz,
             charge,
             rt_values,

@@ -34,8 +34,13 @@ use crate::ion::{
     IonSeriesOrdinal,
     NeutralLoss,
 };
-use crate::models::capabilities::DecoyPolicy;
+use crate::models::capabilities::{
+    DecoyPolicy,
+    LoadPolicy,
+};
+use crate::models::precursor_filter::PrecursorFilter;
 use crate::models::{
+    LibraryScope,
     Row,
     TargetCapabilities,
     TargetColumnsBuilder,
@@ -221,6 +226,29 @@ impl<'a> Peptide<'a> {
 
     fn i_rt(&self) -> f32 {
         le_f32(self.buf, 16)
+    }
+
+    /// The library RT as the arena stores it. Library iRT is dimensionless
+    /// here; it is kept raw (no minute->second scaling) -- Phase 1 RT
+    /// tolerance is unrestricted.
+    fn rt(&self) -> crate::models::RtCoordinate<'static> {
+        static INDEX: crate::models::RtAxis =
+            crate::models::RtAxis::NormalizedIndex { scale: None };
+        crate::models::RtCoordinate {
+            value: calibrt::LibraryRT(self.i_rt()),
+            axis: &INDEX,
+        }
+    }
+
+    /// A view over only the fixed header of the target peptide an entry at
+    /// `entry_start` opens with: enough to read its m/z and RT without decoding
+    /// the rest of the entry. The offset came from the serial entry scan, so the
+    /// header is in bounds.
+    fn header_at(bytes: &'a [u8], entry_start: usize, version: i32) -> Self {
+        Self {
+            buf: &bytes[entry_start..entry_start + Self::header_len(version)],
+            version,
+        }
     }
 
     /// Ion mobility (1/K0). Absent (returns 0.0) before version -2.
@@ -443,21 +471,13 @@ impl SpecLib {
         })
     }
 
-    /// Bound pre-allocation so a corrupt entry count can't reserve gigabytes.
-    fn capacity_hint(&self) -> usize {
-        bounded_capacity(
-            self.n_entries,
-            self.data.bytes().len().saturating_sub(self.entries_start),
-            MIN_ENTRY_BYTES,
-        )
-    }
-
     /// Parse and map every entry, doing the per-entry work in parallel.
     ///
-    /// Phase A (serial, allocation-free): walk the variable-length envelope
-    /// recording each entry's start offset. Boundary finding is inherently
-    /// sequential -- an entry's position depends on all prior entries' lengths.
-    /// This is the ~1 core the format forces; it does no allocation or mapping.
+    /// Phase A (serial): walk the variable-length envelope, decide each entry on
+    /// its fixed header, and record the start offset of each admitted one.
+    /// Boundary finding is inherently sequential -- an entry's position depends
+    /// on all prior entries' lengths. This is the ~1 core the format forces; it
+    /// does no decoding or mapping.
     ///
     /// Phase B (parallel): each entry is re-parsed and mapped independently from
     /// its offset. All per-entry work (`read_entry`, `map_entry`) is pure and
@@ -467,16 +487,27 @@ impl SpecLib {
     ///
     /// Returns the mapped entries in file order, merged drop stats, and whether
     /// parsing landed exactly on EOF (a `false` signals a structural desync).
-    pub(crate) fn parse_parallel(&self) -> Result<ParsedSpeclib, TargetReadingError> {
+    pub(crate) fn parse_parallel(
+        &self,
+        precursor: PrecursorFilter,
+    ) -> Result<ParsedSpeclib, TargetReadingError> {
         use rayon::prelude::*;
 
         // Phase A: serial offset scan, then the trailing section 8 / EOF check.
+        // Each entry is decided on its target peptide's fixed header here, so
+        // only admitted entries are queued for decoding and a dropped one is
+        // never decoded: no name, no fragments, no stats.
+        let mut scope = LibraryScope::new(precursor);
         let mut c = Cursor::new(self.data.bytes());
         c.pos = self.entries_start;
-        let mut offsets = Vec::with_capacity(self.capacity_hint());
+        let mut offsets = Vec::new();
         for _ in 0..self.n_entries {
-            offsets.push(c.mark());
+            let off = c.mark();
             skip_entry(&mut c, self.version)?;
+            let header = Peptide::header_at(self.data.bytes(), off, self.version);
+            if scope.admits_precursor(f64::from(header.mz()), Some(header.rt())) {
+                offsets.push(off);
+            }
         }
         if self.version <= -1 && !c.at_eof() {
             c.skip_vec_i32()?; // section 8: elution_groups (discard)
@@ -493,50 +524,55 @@ impl SpecLib {
         // slot is a per-worker dedup scratch buffer reused across every entry
         // that worker maps (see `map_entry`), so the hot loop allocates only the
         // persistent output, not a fresh dedup Vec per entry.
-        let (geom, frag_intens, stats, _scratch) =
-            offsets
-                .par_iter()
-                .try_fold(
-                    || {
-                        (
+        let (geom, frag_intens, stats, _scratch) = offsets
+            .par_iter()
+            .try_fold(
+                || {
+                    (
                             TargetColumnsBuilder::with_capabilities(
                                 TargetCapabilities::default_diann(),
-                            ),
+                            )
+                            .with_precursor_filter(precursor),
                             Vec::<f32>::new(),
                             SpeclibDecodeStats::default(),
                             Vec::new(),
                         )
-                    },
-                    |(mut geom, mut frag_intens, mut stats, mut scratch),
-                     &off|
-                     -> Result<_, TargetReadingError> {
-                        let mut cur = Cursor::new(self.data.bytes());
-                        cur.pos = off;
-                        let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
-                        map_entry(view, &mut geom, &mut frag_intens, &mut stats, &mut scratch)?;
-                        Ok((geom, frag_intens, stats, scratch))
-                    },
-                )
-                .try_reduce(
-                    || {
-                        (
+                },
+                |(mut geom, mut frag_intens, mut stats, mut scratch),
+                 &off|
+                 -> Result<_, TargetReadingError> {
+                    let mut cur = Cursor::new(self.data.bytes());
+                    cur.pos = off;
+                    let view = read_entry(&mut cur, self.version, &self.pg_ids)?;
+                    map_entry(view, &mut geom, &mut frag_intens, &mut stats, &mut scratch)?;
+                    Ok((geom, frag_intens, stats, scratch))
+                },
+            )
+            .try_reduce(
+                || {
+                    (
                             TargetColumnsBuilder::with_capabilities(
                                 TargetCapabilities::default_diann(),
-                            ),
+                            )
+                            .with_precursor_filter(precursor),
                             Vec::<f32>::new(),
                             SpeclibDecodeStats::default(),
                             Vec::new(),
                         )
-                    },
-                    |(mut a_geom, mut a_int, sa, scratch), (b_geom, b_int, sb, _)| {
-                        append_arena(&mut a_geom, b_geom);
-                        a_int.extend(b_int);
-                        let mut merged = sa;
-                        merged.merge(&sb);
-                        Ok((a_geom, a_int, merged, scratch))
-                    },
-                )?;
+                },
+                |(mut a_geom, mut a_int, sa, scratch), (b_geom, b_int, sb, _)| {
+                    append_arena(&mut a_geom, b_geom);
+                    a_int.extend(b_int);
+                    let mut merged = sa;
+                    merged.merge(&sb);
+                    Ok((a_geom, a_int, merged, scratch))
+                },
+            )?;
 
+        // The scan decided every entry; the shards only recorded the filter
+        // and pushed what it admitted.
+        let mut geom = geom;
+        geom.inner.scope.merge(scope);
         Ok((geom, frag_intens, stats, at_eof))
     }
 }
@@ -651,6 +687,7 @@ fn residue_count(stripped: &str) -> usize {
 /// empty identity in either position is a no-op on capabilities.
 fn append_arena(dst: &mut TargetColumnsBuilder<IonAnnot>, src: TargetColumnsBuilder<IonAnnot>) {
     let (dst, mut src) = (&mut dst.inner, src.inner);
+    dst.scope.merge(src.scope);
     // Bases captured BEFORE the backing arenas are appended.
     let frag_base = dst.frag_labels.len();
 
@@ -858,12 +895,7 @@ fn map_entry(
     geom.push_row(Row {
         precursor_mz: pep.mz() as f64,
         charge: charge as u8,
-        // Library iRT is dimensionless here; keep it raw (no minute->second
-        // scaling) -- Phase 1 RT tolerance is unrestricted.
-        rt: Some(crate::models::RtCoordinate {
-            value: calibrt::LibraryRT(pep.i_rt()),
-            axis: &crate::models::RtAxis::NormalizedIndex { scale: None },
-        }),
+        rt: Some(pep.rt()),
         mobility: pep.i_im(),
         frags: &frags,
         analyte: crate::chemistry::analyte::Analyte::from_sequence(&modified_peptide).as_input(),
@@ -896,7 +928,7 @@ type ParsedSpeclib = (
 /// Reads the file, parses the header, then parses+maps entries in parallel
 /// (`SpecLib::open` + `SpecLib::parse_parallel`).
 pub fn parse_speclib_reader<R: Read>(reader: R) -> Result<ParsedSpeclib, TargetReadingError> {
-    SpecLib::open(reader)?.parse_parallel()
+    SpecLib::open(reader)?.parse_parallel(PrecursorFilter::Unrestricted)
 }
 
 /// Cheap sniff: extension is `.speclib` and the first 4 bytes are not the
@@ -930,14 +962,16 @@ pub fn sniff_diann_speclib_library_file<T: AsRef<Path>>(path: T) -> bool {
 /// returning [`TargetTable::Mzpaf`] with the reference-intensity sidecar.
 pub fn read_diann_speclib_library_file<T: AsRef<Path>>(
     path: T,
-    decoys: DecoyPolicy,
+    policy: LoadPolicy,
 ) -> Result<TargetTable, TargetReadingError> {
+    let decoys = policy.decoys;
     let path = path.as_ref();
     info!("Reading DIA-NN .speclib binary from {}", path.display());
 
     // mmap the file (not an owned read) -- pages fault in on demand, no
     // file-sized resident buffer.
-    let (geom, frag_intens, stats, at_eof) = SpecLib::open_mmap(path)?.parse_parallel()?;
+    let (geom, frag_intens, stats, at_eof) =
+        SpecLib::open_mmap(path)?.parse_parallel(policy.precursor)?;
 
     if !at_eof {
         // A parse that doesn't land on EOF means the entries were misaligned
@@ -1309,5 +1343,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A dropped entry is decided on its fixed header and never decoded: an
+    /// impossible precursor charge in it fails an unfiltered parse and never
+    /// reaches a filtered one.
+    #[test]
+    fn an_entry_outside_the_filter_is_never_decoded() {
+        let mut buf = std::fs::read(fixture_path()).unwrap();
+        let lib = SpecLib::open(std::io::Cursor::new(&buf[..])).unwrap();
+        let first = lib.entries_start;
+        let header = Peptide::header_at(lib.data.bytes(), first, lib.version);
+        let first_mz = f64::from(header.mz());
+        let (geom, ..) = lib.parse_parallel(PrecursorFilter::Unrestricted).unwrap();
+        let mzs: Vec<f64> = (0..geom.n_rows())
+            .map(|i| geom.inner.precursor_mz[i])
+            .filter(|mz| *mz != first_mz)
+            .collect();
+        // Keep every entry on whichever side of the first holds more of them.
+        let above = mzs.iter().filter(|mz| **mz > first_mz).count();
+        let range = if above * 2 >= mzs.len() {
+            crate::utils::TupleRange::try_new(first_mz + 1e-3, 1e5)
+        } else {
+            crate::utils::TupleRange::try_new(1.0, first_mz - 1e-3)
+        }
+        .unwrap();
+        // The first entry's target charge (bytes 4..8 of its peptide header).
+        buf[first + 4..first + 8].copy_from_slice(&0i32.to_le_bytes());
+
+        let broken = || SpecLib::open(std::io::Cursor::new(&buf[..])).unwrap();
+        assert!(
+            broken()
+                .parse_parallel(PrecursorFilter::Unrestricted)
+                .is_err()
+        );
+        let (geom, frag_intens, _stats, at_eof) = broken()
+            .parse_parallel(PrecursorFilter::Within(range))
+            .unwrap();
+        assert!(at_eof);
+        assert!(geom.n_rows() > 0);
+        assert_eq!(frag_intens.len(), geom.n_fragments());
+        assert!(geom.inner.scope.rows_dropped > 0);
     }
 }

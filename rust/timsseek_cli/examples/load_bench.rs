@@ -8,7 +8,7 @@
 //! Use this to measure:
 //! - S3 tar staging time vs prefix staging time vs local-idx load vs
 //!   remote-idx load.
-//! - Per-phase breakdown (resolve probe, stage, build/load).
+//! - Per-phase breakdown (resolve probe, then stage + build/load).
 //!
 //! Build + run:
 //!   cargo build --release --features aws -p timsseek_cli --example load_bench
@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use tims_stage::{
     PerRunTempdir,
+    RawSource,
     Resolved,
-    StagingBackend,
     StagingConfig,
 };
 use timscentroid::{
@@ -69,28 +69,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "load_from_storage done"
             );
         }
-        Resolved::Raw { uri } => {
+        Resolved::Raw(input) => {
             let backend = PerRunTempdir::new(StagingConfig::default())?;
             let t = Instant::now();
-            let raw = tims_stage::load_raw(&uri, &backend, &cfg)?;
+            let raw = input.read(&backend, &cfg)?;
             info!(
                 elapsed_ms = t.elapsed().as_millis(),
                 reader = raw.reader_name,
-                "load_raw done"
-            );
-        }
-        Resolved::Tar { spec } => {
-            let backend = PerRunTempdir::new(StagingConfig::default())?;
-            let t = Instant::now();
-            let staged = backend.stage(&spec)?;
-            info!(elapsed_ms = t.elapsed().as_millis(), dotd = ?staged.as_ref(), "stage (tar) done");
-
-            let t = Instant::now();
-            let raw = tims_stage::load_raw(staged.as_ref().to_str().unwrap(), &backend, &cfg)?;
-            info!(
-                elapsed_ms = t.elapsed().as_millis(),
-                reader = raw.reader_name,
-                "load_raw (staged) done"
+                "stage + read done"
             );
         }
     };
@@ -102,10 +88,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn kind_of(r: &Resolved) -> &'static str {
     match r {
         Resolved::Idx { .. } => "Idx",
-        Resolved::Raw { .. } => "Raw",
-        Resolved::Tar { spec } => match spec {
-            tims_stage::SourceSpec::S3Tar { .. } => "Tar(S3)",
-            tims_stage::SourceSpec::LocalTar { .. } => "Tar(Local)",
+        Resolved::Raw(input) => match input.source() {
+            RawSource::Local { .. } => "Raw(Local)",
+            RawSource::Remote { .. } => "Raw(Remote)",
+            RawSource::LocalTar { .. } => "Tar(Local)",
+            RawSource::RemoteTar { .. } => "Tar(Remote)",
         },
     }
 }

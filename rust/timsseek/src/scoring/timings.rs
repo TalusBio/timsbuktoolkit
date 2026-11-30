@@ -185,10 +185,14 @@ pub enum RunStatus {
 /// Contains shared loading costs and per-file pipeline reports.
 #[derive(Debug, Default, Serialize)]
 pub struct RunReport<'a> {
-    /// The owning library's resolved decisions; serialized once for all raw files.
+    /// The resolved decisions of the library the last input was searched
+    /// against. A batch input that needs a wider precursor filter reloads the
+    /// library, so this, `speclib_entries` and `speclib_precursor_mz_range`
+    /// all describe that final library, not the first one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scoring_plan: Option<&'a super::plan::ScoringPlan>,
-    /// Present only when a separate calibration library was supplied.
+    /// Present only when a separate calibration library was supplied; read off
+    /// the same final load as `scoring_plan`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calibration_scoring_plan: Option<&'a super::plan::ScoringPlan>,
     /// Terminal status of the run. See [`RunStatus`].
@@ -209,6 +213,10 @@ pub struct RunReport<'a> {
     pub load_calib_lib_ms: u64,
     pub speclib_entries: usize,
     pub calib_lib_entries: usize,
+    /// The inclusive monoisotopic precursor m/z range the final library was
+    /// read through; `None` when it was read unfiltered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speclib_precursor_mz_range: Option<[f64; 2]>,
     pub files: Vec<FileReport>,
     /// Top-level run artifacts (run_report.json, config_used.json, etc).
     #[serde(default)]

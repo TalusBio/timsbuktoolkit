@@ -230,11 +230,15 @@ impl std::str::FromStr for UnannotatedPeaks {
 ///
 /// One value through the reader registry, so a second knob is a second field
 /// rather than a second parameter on every `read`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoadPolicy {
     pub decoys: DecoyPolicy,
     pub unannotated: UnannotatedPeaks,
+    /// Rows outside the acquisition's fragmented range, skipped while reading.
+    /// Derived from the raw input at run time, so never serialized.
+    #[serde(skip)]
+    pub precursor: super::precursor_filter::PrecursorFilter,
 }
 
 /// The ±CH2 mass-shift offset (Da) for derived decoys. Every construction of

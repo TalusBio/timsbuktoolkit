@@ -583,6 +583,31 @@ impl IndexedTimstofPeaks {
         Self::load_from_storage_impl(storage, meta)
     }
 
+    /// The fragmented m/z range of a saved index, from `metadata.json` alone.
+    ///
+    /// Reads no peak shard, so a caller can learn the acquisition's isolation
+    /// scheme before deciding what else to load. Same hull as
+    /// [`IndexedTimstofPeaks::fragmented_range`] on the loaded index; `None`
+    /// when the index has no MS2 window group.
+    pub fn read_fragmented_range(
+        location: StorageLocation,
+    ) -> Result<Option<crate::utils::TupleRange<f64>>, SerializationError> {
+        let storage = StorageProvider::new(location)?;
+        let metadata_json = storage.read_to_string("metadata.json")?;
+        let meta: TimscentroidMetadata = serde_json::from_str(&metadata_json)?;
+        if !ACCEPTED_VERSIONS.contains(&meta.version.as_str()) {
+            return Err(SerializationError::SchemaVersionMismatch {
+                expected: SCHEMA_VERSION,
+                found: meta.version,
+            });
+        }
+        Ok(crate::geometry::fragmented_range_of(
+            meta.ms2_window_groups
+                .iter()
+                .map(|group| &group.quadrupole_isolation),
+        ))
+    }
+
     fn load_from_storage_impl(
         storage: StorageProvider,
         meta: TimscentroidMetadata,

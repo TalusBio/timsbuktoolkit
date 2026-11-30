@@ -7,13 +7,12 @@ use crate::error::{
     StageError,
     redact_uri,
 };
+use crate::load::RawInput;
 use crate::uri::{
-    LocKind,
     NameKind,
     parse_uri_shape,
     sidecar_of,
 };
-use std::path::PathBuf;
 use timscentroid::{
     StorageLocation,
     StorageProvider,
@@ -23,19 +22,9 @@ use timscentroid::{
 pub enum Resolved {
     /// A prebuilt `.idx` (local or remote) -- load directly, no reader dispatch.
     Idx { loc: StorageLocation },
-    /// A raw vendor artifact (local path or `s3://…`). Handed to
-    /// [`crate::load::load_raw`], which sniffs the reader and manifest-stages
-    /// remote inputs. Carries the canonical URI verbatim.
-    Raw { uri: String },
-    /// A tarred `.d` container -- extracted to a tempdir first, then read as a
-    /// local `.d`. (Bruker-specific transport.)
-    Tar { spec: SourceSpec },
-}
-
-#[derive(Debug, Clone)]
-pub enum SourceSpec {
-    S3Tar { loc: StorageLocation, key: String },
-    LocalTar { path: PathBuf },
+    /// A raw artifact: a local or remote `.d`/`.mzML`/…, or a tar of a `.d`.
+    /// The reader is picked from the URI when its files are staged.
+    Raw(RawInput),
 }
 
 /// Resolve a URI to a concrete Resolved variant. May perform at most one
@@ -61,26 +50,10 @@ pub fn resolve(uri: &str) -> Result<Resolved, StageError> {
         });
     }
 
-    // No sidecar. `.tar` is a container (extract first); everything else is a
-    // raw artifact handed to the reader registry via `load_raw` -- no vendor
-    // shape decided here.
-    match (shape.loc, shape.name) {
-        (_, NameKind::Raw) => Ok(Resolved::Raw {
-            uri: uri.trim_end_matches('/').to_string(),
-        }),
-        (LocKind::Local, NameKind::Tar) => Ok(Resolved::Tar {
-            spec: SourceSpec::LocalTar {
-                path: PathBuf::from(uri),
-            },
-        }),
-        (LocKind::Remote, NameKind::Tar) => {
-            let (loc, key) = crate::uri::split_uri(uri)?;
-            Ok(Resolved::Tar {
-                spec: SourceSpec::S3Tar { loc, key },
-            })
-        }
-        (_, NameKind::Idx) => unreachable!("handled above"),
-    }
+    // No sidecar: a raw artifact. Its source (in place, object store, tar)
+    // follows from the URI's shape; which reader opens it is the registry's
+    // call, not this one.
+    Ok(Resolved::Raw(RawInput::from_uri(uri)?))
 }
 
 /// Build a `StorageLocation` that ROOTS at the `.idx` directory itself.
@@ -119,6 +92,7 @@ fn sidecar_ready(sidecar_uri: &str) -> Result<bool, StageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source::RawSource;
     use tempfile::TempDir;
 
     /// Build a fake `.idx` directory that passes the sidecar probe: it must
@@ -154,21 +128,19 @@ mod tests {
         let dotd = dir.path().join("sample.d");
         std::fs::create_dir(&dotd).unwrap();
         let r = resolve(dotd.to_str().unwrap()).unwrap();
-        assert!(matches!(r, Resolved::Raw { .. }));
+        assert!(matches!(r, Resolved::Raw(_)));
     }
 
     #[test]
-    fn local_tar_without_sidecar_becomes_tar() {
+    fn local_tar_without_sidecar_becomes_a_tarred_raw_input() {
         let dir = TempDir::new().unwrap();
         let tar = dir.path().join("sample.d.tar");
         std::fs::write(&tar, b"fake").unwrap();
         let r = resolve(tar.to_str().unwrap()).unwrap();
-        assert!(matches!(
-            r,
-            Resolved::Tar {
-                spec: SourceSpec::LocalTar { .. }
-            }
-        ));
+        let Resolved::Raw(input) = r else {
+            panic!("a tar resolves to a raw input");
+        };
+        assert!(matches!(input.source(), RawSource::LocalTar { .. }));
     }
 
     #[test]
@@ -180,7 +152,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("sample.d.idx")).unwrap();
         let r = resolve(dotd.to_str().unwrap()).unwrap();
         assert!(
-            matches!(r, Resolved::Raw { .. }),
+            matches!(r, Resolved::Raw(_)),
             "empty .idx dir should not shortcut; got {:?}",
             r
         );
