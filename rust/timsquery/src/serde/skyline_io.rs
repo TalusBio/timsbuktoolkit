@@ -1,4 +1,3 @@
-use super::ParsedGroup;
 use super::precursor_extras::PrecursorExtras;
 use crate::OwnedTarget;
 use crate::ion::{
@@ -229,7 +228,8 @@ struct ParsingBuffers {
     fragment_labels: Vec<IonAnnot>,
 }
 
-/// Rows outside `scope`'s filter are dropped before their fragments are parsed.
+/// A group is decided on its first row; only an admitted group's rows are
+/// kept.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
     scope: &mut LibraryScope,
@@ -250,49 +250,71 @@ pub fn read_targets<T: AsRef<Path>>(
     );
 
     let mut elution_groups = Vec::new();
-    let mut current_group: Vec<SkylineLibraryRow> = Vec::with_capacity(20);
     let mut buffers = ParsingBuffers {
         fragment_labels: Vec::with_capacity(20),
     };
     let mut group_id = 0u64;
+    let mut open: Option<OpenGroup> = None;
+    // A group takes a minted id when it has a product-ion row, whether or not
+    // it was admitted, so the rows kept carry the ids an unfiltered read gives
+    // them.
+    let mut close = |open: OpenGroup, group_id: &mut u64| -> Result<(), SkylineReadingError> {
+        match open.rows {
+            Some(rows) => {
+                if let Some(eg) = parse_precursor_group(*group_id, &rows, &mut buffers)? {
+                    elution_groups.push(eg);
+                    *group_id += 1;
+                }
+            }
+            None if open.any_product => *group_id += 1,
+            None => {}
+        }
+        Ok(())
+    };
 
     for result in rdr.deserialize() {
         let row: SkylineLibraryRow = result?;
-
-        if let Some(last_row) = current_group.first()
-            && !row.is_same_precursor(last_row)
+        if open
+            .as_ref()
+            .is_some_and(|open| !row.is_same_precursor(&open.first))
         {
-            match parse_precursor_group(group_id, &current_group, &mut buffers, scope)? {
-                ParsedGroup::Kept(eg) => {
-                    elution_groups.push(eg);
-                    group_id += 1;
-                }
-                ParsedGroup::Dropped => group_id += 1,
-                ParsedGroup::Skipped => {}
-            }
-            current_group.clear();
+            close(open.take().expect("checked above"), &mut group_id)?;
         }
-
-        current_group.push(row);
+        let open = open.get_or_insert_with(|| {
+            // Skyline transition lists carry no RT, so a row widens nothing.
+            let admitted = scope.admits_precursor(row.precursor_mz, None);
+            OpenGroup {
+                first: row.clone(),
+                rows: admitted.then(Vec::new),
+                any_product: false,
+            }
+        });
+        open.any_product |= !row.is_precursor_row();
+        if let Some(rows) = &mut open.rows {
+            rows.push(row);
+        }
     }
-
-    if !current_group.is_empty()
-        && let ParsedGroup::Kept(eg) =
-            parse_precursor_group(group_id, &current_group, &mut buffers, scope)?
-    {
-        elution_groups.push(eg);
+    if let Some(open) = open {
+        close(open, &mut group_id)?;
     }
 
     info!("Parsed {} elution groups", elution_groups.len());
     Ok(elution_groups)
 }
 
+/// The precursor group being read: its first row, its rows when admitted, and
+/// whether any of them is a product ion.
+struct OpenGroup {
+    first: SkylineLibraryRow,
+    rows: Option<Vec<SkylineLibraryRow>>,
+    any_product: bool,
+}
+
 fn parse_precursor_group(
     id: u64,
     rows: &[SkylineLibraryRow],
     buffers: &mut ParsingBuffers,
-    scope: &mut LibraryScope,
-) -> Result<ParsedGroup<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SkylinePrecursorParsingError> {
+) -> Result<Option<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SkylinePrecursorParsingError> {
     if rows.is_empty() {
         error!("Empty precursor group encountered on {id}");
         return Err(SkylinePrecursorParsingError::Other);
@@ -309,15 +331,11 @@ fn parse_precursor_group(
             "Skyline precursor group {} has no product-ion rows; skipping",
             id
         );
-        return Ok(ParsedGroup::Skipped);
+        return Ok(None);
     }
 
     let first_row = &rows[0];
     let precursor_mz = first_row.precursor_mz;
-    // Skyline transition lists carry no RT, so a dropped row widens nothing.
-    if !scope.admits_precursor(precursor_mz, None) {
-        return Ok(ParsedGroup::Dropped);
-    }
     let precursor_charge: u8 =
         first_row
             .precursor_charge
@@ -416,7 +434,7 @@ fn parse_precursor_group(
         is_decoy
     );
 
-    Ok(ParsedGroup::Kept((eg, precursor_extras)))
+    Ok(Some((eg, precursor_extras)))
 }
 
 #[cfg(test)]

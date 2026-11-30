@@ -86,105 +86,179 @@ impl From<ElutionGroupInputError> for TargetReadingError {
     }
 }
 
-#[derive(Debug)]
-pub enum ElutionGroupCollection {
-    StringLabels(Vec<OwnedTarget<String>>, Option<Vec<PrecursorExtras>>),
-    MzpafLabels(Vec<OwnedTarget<IonAnnot>>, Option<Vec<PrecursorExtras>>),
+/// Pushes the elements of a JSON array of targets into an arena one at a time:
+/// each element is converted and decided ([`TargetColumnsBuilder::admits_precursor`])
+/// before it is pushed, so an element outside the filter is never kept.
+struct TargetArraySeed<'b, E, T: crate::KeyLike, L: crate::KeyLike> {
+    geom: &'b mut TargetColumnsBuilder<L>,
+    to_target: &'b mut dyn FnMut(E) -> Result<OwnedTarget<T>, ElutionGroupInputError>,
+    to_label: fn(&T) -> L,
 }
 
-impl ElutionGroupCollection {
-    pub fn len(&self) -> usize {
-        match self {
-            ElutionGroupCollection::StringLabels(egs, _) => egs.len(),
-            ElutionGroupCollection::MzpafLabels(egs, _) => egs.len(),
-        }
+impl<'de, E, T, L> serde::de::DeserializeSeed<'de> for TargetArraySeed<'_, E, T, L>
+where
+    E: serde::Deserialize<'de>,
+    T: crate::KeyLike,
+    L: crate::KeyLike,
+{
+    type Value = ();
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de, E, T, L> serde::de::Visitor<'de> for TargetArraySeed<'_, E, T, L>
+where
+    E: serde::Deserialize<'de>,
+    T: crate::KeyLike,
+    L: crate::KeyLike,
+{
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("an array of targets")
     }
 
-    /// Keep only the groups `scope` admits. JSON deserializes the whole file
-    /// before any group can be decided, so this is as early as its rows can
-    /// be dropped. JSON carries no reader extras to keep in step.
-    fn retain_admitted(&mut self, scope: &mut LibraryScope) {
-        fn retain<T: crate::KeyLike>(
-            egs: &mut Vec<OwnedTarget<T>>,
-            extras: &Option<Vec<PrecursorExtras>>,
-            scope: &mut LibraryScope,
-        ) {
-            assert!(extras.is_none(), "JSON carries no reader extras");
-            egs.retain(|eg| scope.admits_precursor(eg.precursor_mz(), eg.rt()));
-        }
-        match self {
-            Self::StringLabels(egs, extras) => retain(egs, extras, scope),
-            Self::MzpafLabels(egs, extras) => retain(egs, extras, scope),
-        }
-    }
-
-    fn try_read_json(path: &Path) -> Result<Self, TargetReadingError> {
-        let file_content = std::fs::read_to_string(path).map_err(TargetReadingError::IoError)?;
-        info!("Read file content from {}", path.display());
-        // First try direct deserialization
-        if let Ok(egs) = Self::try_deser_direct(&file_content) {
-            info!("Successfully deserialized elution groups directly");
-            return Ok(egs);
-        }
-        // Next try deserialization via inputed format
-        match Self::try_deser_inputed(&file_content) {
-            Ok(egs) => {
-                info!("Successfully deserialized elution groups via inputed format");
-                Ok(egs)
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(element) = seq.next_element::<E>()? {
+            let eg = (self.to_target)(element)
+                .map_err(|e| serde::de::Error::custom(format!("{e:?}")))?;
+            if !self.geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
+                continue;
             }
-            Err(_) => Err(TargetReadingError::UnableToParseElutionGroups),
+            let frags: Vec<(L, f64)> = eg
+                .iter_fragments()
+                .map(|(label, mz)| ((self.to_label)(label), mz))
+                .collect();
+            self.geom.push_row(Row {
+                precursor_mz: eg.precursor_mz(),
+                charge: eg.precursor_charge(),
+                rt: eg.rt(),
+                mobility: eg.mobility_ook0(),
+                frags: &frags,
+                id: Some(eg.id().to_owned_id()),
+                ..Default::default()
+            });
         }
+        Ok(())
+    }
+}
+
+/// Stream `content`, a JSON array of `E`, into a fresh arena with `caps`.
+/// `None` when it is not one: the next schema is tried from scratch.
+fn stream_json_targets<'de, E, T, L>(
+    content: &'de str,
+    caps: TargetCapabilities,
+    precursor: crate::models::PrecursorFilter,
+    mut to_target: impl FnMut(E) -> Result<OwnedTarget<T>, ElutionGroupInputError>,
+    to_label: fn(&T) -> L,
+) -> Option<TargetColumnsBuilder<L>>
+where
+    E: serde::Deserialize<'de>,
+    T: crate::KeyLike,
+    L: crate::KeyLike,
+{
+    use serde::de::DeserializeSeed;
+    let mut geom = TargetColumnsBuilder::with_capabilities(caps).with_precursor_filter(precursor);
+    let mut deserializer = serde_json::Deserializer::from_str(content);
+    TargetArraySeed {
+        geom: &mut geom,
+        to_target: &mut to_target,
+        to_label,
+    }
+    .deserialize(&mut deserializer)
+    .ok()?;
+    deserializer.end().ok()?;
+    Some(geom)
+}
+
+/// Read a JSON target list: a direct `OwnedTarget` array, or the input schema
+/// ([`ElutionGroupInput`]). Ion annotations are tried before opaque strings.
+/// Integer label types are not tried: the arena has no variant for them, so
+/// claiming the input here only turned a loadable file into a rejection.
+fn read_json_targets(path: &Path, policy: LoadPolicy) -> Result<TargetTable, TargetReadingError> {
+    let content = std::fs::read_to_string(path).map_err(TargetReadingError::IoError)?;
+    info!("Read file content from {}", path.display());
+    let mzpaf = |geom: TargetColumnsBuilder<IonAnnot>| -> Result<TargetTable, TargetReadingError> {
+        Ok(TargetTable::Mzpaf {
+            geom: geom.seal(policy.decoys)?,
+            frag_intens: None,
+        })
+    };
+    // String-labelled arenas carry no ion chemistry and ship no decoys:
+    // sequence/fragment features unavailable, decoys off. Sealed `Never`
+    // regardless of what the caller asked for -- a derived decoy shifts the
+    // precursor but leaves an opaque fragment label untouched (`DecoyShift for
+    // Arc<str>` is the identity), so the variants would be scored against the
+    // target's own fragments.
+    let strings =
+        |geom: TargetColumnsBuilder<Arc<str>>| -> Result<TargetTable, TargetReadingError> {
+            Ok(TargetTable::Str {
+                geom: geom.seal(DecoyPolicy::Never)?,
+                frag_intens: None,
+            })
+        };
+    let ion_label = |label: &IonAnnot| *label;
+    let opaque_label = |label: &String| Arc::<str>::from(label.as_str());
+
+    debug!("Attempting direct deserialization of elution groups");
+    if let Some(geom) = stream_json_targets(
+        &content,
+        TargetCapabilities::default_diann(),
+        policy.precursor,
+        Ok::<OwnedTarget<IonAnnot>, _>,
+        ion_label,
+    ) {
+        info!("Successfully deserialized elution groups directly");
+        return mzpaf(geom);
+    }
+    if let Some(geom) = stream_json_targets(
+        &content,
+        TargetCapabilities::default_unlabeled(),
+        policy.precursor,
+        Ok::<OwnedTarget<String>, _>,
+        opaque_label,
+    ) {
+        info!("Successfully deserialized elution groups directly");
+        return strings(geom);
     }
 
-    fn try_deser_inputed(content: &str) -> Result<Self, TargetReadingError> {
-        debug!("Attempting deserialization of elution group inputs");
-        // Fragments with no labels at all. Minted as unknown-ion annotations
-        // (`?1`, `?2`, ...) rather than as integers: the arena has no
-        // integer-labelled variant, so integer labels were built and then
-        // thrown away, which made this input unloadable.
-        //
-        // Tried first because `fragment_labels: null` deserializes against
-        // every label type, so a later arm would claim it and mint the wrong
-        // kind.
-        if let Ok(eg_inputs) = serde_json::from_str::<Vec<ElutionGroupInput<IonAnnot>>>(content) {
-            if eg_inputs.first().is_some_and(|x| x.needs_fragment_labels()) {
-                debug!("Filling missing fragment labels with unknown-ion annotations");
-                let filled: Result<Vec<_>, _> = eg_inputs
-                    .into_iter()
-                    .map(|x| x.try_fill_labels_annot())
-                    .collect();
-                let out: Result<Vec<OwnedTarget<IonAnnot>>, ElutionGroupInputError> =
-                    filled?.into_iter().map(|x| x.try_into()).collect();
-                return Ok(ElutionGroupCollection::MzpafLabels(out?, None));
-            }
-            let out: Result<Vec<OwnedTarget<IonAnnot>>, ElutionGroupInputError> =
-                eg_inputs.into_iter().map(|x| x.try_into()).collect();
-            return Ok(ElutionGroupCollection::MzpafLabels(out?, None));
+    debug!("Attempting deserialization of elution group inputs");
+    // Fragments with no labels at all are minted unknown-ion annotations
+    // (`?1`, `?2`, ...) rather than integers: the arena has no integer-labelled
+    // variant. The first element decides whether labels are filled. Tried
+    // before string labels because `fragment_labels: null` deserializes against
+    // every label type, so a later arm would claim it and mint the wrong kind.
+    let mut fill = None;
+    let fill_labels = |input: ElutionGroupInput<IonAnnot>| {
+        if *fill.get_or_insert(input.needs_fragment_labels()) {
+            input.try_fill_labels_annot()?.try_into()
+        } else {
+            input.try_into()
         }
-        debug!("Attempting to deserialize elution group inputs with string labels");
-        if let Ok(eg_inputs) = serde_json::from_str::<Vec<ElutionGroupInput<String>>>(content) {
-            let out: Result<Vec<OwnedTarget<String>>, ElutionGroupInputError> =
-                eg_inputs.into_iter().map(|x| x.try_into()).collect();
-            return Ok(ElutionGroupCollection::StringLabels(out?, None));
-        }
-        Err(TargetReadingError::UnableToParseElutionGroups)
+    };
+    if let Some(geom) = stream_json_targets(
+        &content,
+        TargetCapabilities::default_diann(),
+        policy.precursor,
+        fill_labels,
+        ion_label,
+    ) {
+        info!("Successfully deserialized elution groups via inputed format");
+        return mzpaf(geom);
     }
-
-    fn try_deser_direct(content: &str) -> Result<Self, TargetReadingError> {
-        // Ion annotations first, then opaque strings. Integer label types are
-        // not tried: the arena has no variant for them, so claiming the input
-        // here only turned a loadable file into a rejection.
-        debug!("Attempting direct deserialization of elution groups");
-        debug!("Attempting to deserialize elution groups with mzpaf labels");
-        if let Ok(egs) = serde_json::from_str::<Vec<OwnedTarget<IonAnnot>>>(content) {
-            return Ok(ElutionGroupCollection::MzpafLabels(egs, None));
-        }
-        debug!("Attempting to deserialize elution groups with string labels");
-        if let Ok(egs) = serde_json::from_str::<Vec<OwnedTarget<String>>>(content) {
-            return Ok(ElutionGroupCollection::StringLabels(egs, None));
-        }
-        Err(TargetReadingError::UnableToParseElutionGroups)
+    if let Some(geom) = stream_json_targets(
+        &content,
+        TargetCapabilities::default_unlabeled(),
+        policy.precursor,
+        |input: ElutionGroupInput<String>| input.try_into(),
+        opaque_label,
+    ) {
+        info!("Successfully deserialized elution groups via inputed format");
+        return strings(geom);
     }
+    Err(TargetReadingError::UnableToParseElutionGroups)
 }
 
 /// The label-typed columnar library store returned by [`read_targets`].
@@ -287,102 +361,14 @@ impl TargetTable {
             frag_intens: Some(frag_intens),
         })
     }
-
-    /// Adapt the legacy [`ElutionGroupCollection`] (produced by the non-speclib
-    /// readers) into the arena. `IonAnnot`-labelled groups become
-    /// [`TargetTable::Mzpaf`]; string-labelled groups become
-    /// [`TargetTable::Str`]. Integer-labelled groups have no arena variant (no
-    /// live consumer) and are rejected.
-    ///
-    /// Every group in `egc` was already admitted by `scope`, which the reader
-    /// decided its rows with before building them; the arena takes it over.
-    ///
-    /// When the reader supplied per-precursor extras (DIA-NN/Skyline/
-    /// Spectronaut all carry `relative_intensities`, `modified`/`stripped`
-    /// sequences and an `is_decoy` flag), the reference intensities are threaded
-    /// into the `frag_intens` sidecar so the timsseek bridge can score against
-    /// them; sequences and the decoy flag are threaded into the arena too. When
-    /// no extras were supplied (e.g. plain `IonAnnot` JSON, which only exercises
-    /// the extraction/geometry path), `frag_intens` stays `None` -- matching the
-    /// historical behavior where timsseek rejected that shape.
-    fn from_elution_groups(
-        egc: ElutionGroupCollection,
-        policy: LoadPolicy,
-        scope: LibraryScope,
-    ) -> Result<Self, TargetReadingError> {
-        match egc {
-            ElutionGroupCollection::MzpafLabels(egs, Some(extras)) => {
-                Self::mzpaf_with_intensities(policy, scope, egs, extras)
-            }
-            ElutionGroupCollection::MzpafLabels(egs, None) => {
-                let mut geom =
-                    TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
-                        .with_scope(scope);
-                for eg in &egs {
-                    let frags: Vec<(IonAnnot, f64)> =
-                        eg.iter_fragments().map(|(l, mz)| (*l, mz)).collect();
-                    geom.push_row(Row {
-                        precursor_mz: eg.precursor_mz(),
-                        charge: eg.precursor_charge(),
-                        rt: eg.rt(),
-                        mobility: eg.mobility_ook0(),
-                        frags: &frags,
-                        id: Some(eg.id().to_owned_id()),
-                        ..Default::default()
-                    });
-                }
-                let geom = geom.seal(policy.decoys)?;
-                Ok(TargetTable::Mzpaf {
-                    geom,
-                    frag_intens: None,
-                })
-            }
-            ElutionGroupCollection::StringLabels(egs, _) => {
-                // String-labelled arenas carry no ion chemistry and ship no
-                // decoys: sequence/fragment features unavailable, decoys off.
-                // Sealed `Never` regardless of what the caller asked for -- a
-                // derived decoy shifts the precursor but leaves an opaque
-                // fragment label untouched (`DecoyShift for Arc<str>` is the
-                // identity), so the variants would be scored against the
-                // target's own fragments.
-                let mut geom = TargetColumnsBuilder::with_capabilities(
-                    TargetCapabilities::default_unlabeled(),
-                )
-                .with_scope(scope);
-                for eg in &egs {
-                    let frags: Vec<(Arc<str>, f64)> = eg
-                        .iter_fragments()
-                        .map(|(l, mz)| (Arc::<str>::from(l.as_str()), mz))
-                        .collect();
-                    geom.push_row(Row {
-                        precursor_mz: eg.precursor_mz(),
-                        charge: eg.precursor_charge(),
-                        rt: eg.rt(),
-                        mobility: eg.mobility_ook0(),
-                        frags: &frags,
-                        id: Some(eg.id().to_owned_id()),
-                        ..Default::default()
-                    });
-                }
-                let geom = geom.seal(DecoyPolicy::Never)?;
-                Ok(TargetTable::Str {
-                    geom,
-                    frag_intens: None,
-                })
-            }
-        }
-    }
 }
 
 /// A single spectral-library format reader. Adding a format is one struct and
 /// one line in [`registry`], rather than an enum, a method and an ordered
 /// try-chain.
 ///
-/// `read` returns the arena, not an intermediate. Formats that declare decoy
-/// groups have no way to express them through
-/// [`ElutionGroupCollection`], so returning that instead forced two of them to
-/// bypass the registry through hardcoded `if sniff(..)` blocks; the ones that
-/// do go through it call [`TargetTable::from_elution_groups`] themselves.
+/// `read` returns the arena, not an intermediate, so a reader decides each row
+/// before it keeps anything of it.
 pub trait LibraryReader: Send + Sync {
     fn name(&self) -> &'static str;
     /// Cheap probe: header bytes / extension / first data row. Must not read the
@@ -412,11 +398,7 @@ impl LibraryReader for DiannParquetReader {
             TargetReadingError::UnableToParseElutionGroups
         })?;
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
-        TargetTable::from_elution_groups(
-            ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy,
-            scope,
-        )
+        TargetTable::mzpaf_with_intensities(policy, scope, egs, extras)
     }
 }
 
@@ -436,11 +418,7 @@ impl LibraryReader for DiannTsvReader {
             TargetReadingError::UnableToParseElutionGroups
         })?;
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
-        TargetTable::from_elution_groups(
-            ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy,
-            scope,
-        )
+        TargetTable::mzpaf_with_intensities(policy, scope, egs, extras)
     }
 }
 
@@ -460,11 +438,7 @@ impl LibraryReader for SpectronautReader {
             TargetReadingError::UnableToParseElutionGroups
         })?;
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
-        TargetTable::from_elution_groups(
-            ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy,
-            scope,
-        )
+        TargetTable::mzpaf_with_intensities(policy, scope, egs, extras)
     }
 }
 
@@ -484,11 +458,7 @@ impl LibraryReader for SkylineReader {
             TargetReadingError::UnableToParseElutionGroups
         })?;
         let (egs, extras): (Vec<_>, Vec<_>) = egs.into_iter().unzip();
-        TargetTable::from_elution_groups(
-            ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
-            policy,
-            scope,
-        )
+        TargetTable::mzpaf_with_intensities(policy, scope, egs, extras)
     }
 }
 
@@ -592,14 +562,7 @@ pub fn read_targets_with<T: AsRef<Path>>(
     // JSON is what is left to try; its own error is reported only if no reader
     // got further, since a `.speclib` desync says more than "not valid JSON".
     info!("Dispatching library read to json (terminal)");
-    match ElutionGroupCollection::try_read_json(path) {
-        Ok(mut egs) => {
-            let mut scope = LibraryScope::new(policy.precursor);
-            egs.retain_admitted(&mut scope);
-            TargetTable::from_elution_groups(egs, policy, scope)
-        }
-        Err(e) => Err(last_err.unwrap_or(e)),
-    }
+    read_json_targets(path, policy).map_err(|e| last_err.unwrap_or(e))
 }
 
 #[cfg(test)]

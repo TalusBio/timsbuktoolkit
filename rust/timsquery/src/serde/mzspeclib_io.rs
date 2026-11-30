@@ -263,9 +263,7 @@ fn is_gzip(input: &mut impl BufRead) -> io::Result<bool> {
 
 /// Read a library into a sealed arena.
 ///
-/// Builds the arena directly rather than going through
-/// [`ElutionGroupCollection`](super::library_file::ElutionGroupCollection),
-/// because the decoy groups a library declares have no representation there.
+/// Builds the arena directly, so the decoy groups a library declares reach it.
 pub fn read_mzspeclib_library_file(
     path: &Path,
     policy: LoadPolicy,
