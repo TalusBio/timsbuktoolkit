@@ -163,9 +163,10 @@ impl CycleTable {
         // holds `next` entries.
         let cycle_count = usize::try_from(next).expect("u32 fits usize");
         if cycle_count > MAX_CYCLE_COUNT {
+            // Report acquisition cycles: slot 0 is reserved, not a cycle.
             return Err(CycleError::TooManyCycles {
-                cycles: cycle_count,
-                max: MAX_CYCLE_COUNT,
+                cycles: usize::try_from(n_complete).expect("u32 fits usize"),
+                max: MAX_CYCLE_COUNT - 1,
             });
         }
         let total = last - first + 1;
@@ -284,10 +285,8 @@ mod tests {
         let error = CycleTable::build(&run(MAX_CYCLE_COUNT, &[])).unwrap_err();
         assert!(matches!(
             error,
-            CycleError::TooManyCycles {
-                cycles,
-                max: MAX_CYCLE_COUNT
-            } if cycles == MAX_CYCLE_COUNT + 1
+            CycleError::TooManyCycles { cycles, max }
+                if cycles == MAX_CYCLE_COUNT && max == MAX_CYCLE_COUNT - 1
         ));
     }
 
