@@ -75,6 +75,9 @@ seconds; normalized library indices require calibration first. Python target
 
 `run_report.json` records the resolved `scoring_plan` once for the search library,
 plus `calibration_scoring_plan` when a separate calibration library is supplied.
+Both, with `speclib_entries` and `speclib_precursor_mz_range`, describe the library
+the last input was searched against: a batch input that needs a wider precursor
+filter reloads it.
 These are the same plans serialized in Parquet metadata: sequence-operation
 coverage, precursor-isotope method/reasons, fragment-isotope availability, and
 `decoys` (requested policy, resolved strategy, reason, stored-decoy count).

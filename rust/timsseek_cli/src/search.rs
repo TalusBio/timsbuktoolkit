@@ -671,8 +671,6 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
 
     run_report.load_speclib_ms = load_speclib_ms;
     run_report.load_calib_lib_ms = load_calib_lib_ms;
-    run_report.speclib_entries = speclib.len();
-    run_report.calib_lib_entries = calib_lib.as_ref().map_or(0, |l| l.len());
 
     // A run with no library file is traceable only through the provenance of
     // what it predicted, so the record is rewritten once there is one to add.
@@ -838,8 +836,14 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     }
 
     // Read off the library the last input searched: a reload under a wider
-    // precursor filter can change library-wide decisions.
+    // precursor filter changes its rows and can change library-wide decisions.
     run_report.scoring_plan = Some(speclib.scoring_plan());
+    run_report.speclib_entries = speclib.len();
+    run_report.calib_lib_entries = calib_lib.as_ref().map_or(0, |l| l.len());
+    run_report.speclib_precursor_mz_range = match speclib.scope().filter {
+        PrecursorFilter::Unrestricted => None,
+        PrecursorFilter::Within(range) => Some([range.start(), range.end()]),
+    };
     run_report.calibration_scoring_plan = calib_lib.as_ref().map(|library| library.scoring_plan());
     let finalize_step = TimedStep::begin("Finalize run");
     // Must happen before serialization so the report self-describes where to
