@@ -202,6 +202,7 @@ impl StorageProvider {
         block_on_or_in_place(
             async move { store.head(&full).await.map_err(SerializationError::from) },
         )
+        .map_err(|error| with_key_hint(error, key))
     }
 
     /// Check whether an object exists. Returns `Ok(false)` for NotFound,
@@ -223,6 +224,7 @@ impl StorageProvider {
             let bytes = got.bytes().await.map_err(SerializationError::from)?;
             Ok(bytes)
         })
+        .map_err(|error| with_key_hint(error, key))
     }
 
     /// Fetch a specific byte range. Errors on short read -- S3 returns 416 on
@@ -261,6 +263,7 @@ impl StorageProvider {
             }
             Ok(bytes)
         })
+        .map_err(|error| with_key_hint(error, key))
     }
 
     /// Stream a specific byte range directly to a local file, ticking the
@@ -311,6 +314,7 @@ impl StorageProvider {
             }
             Ok(())
         })
+        .map_err(|error| with_key_hint(error, key))
     }
 
     /// Build a fully-qualified `ObjectPath` from a caller-provided key, applying
@@ -323,13 +327,37 @@ impl StorageProvider {
     /// `LocalFileSystem` still rejects a file name ending in `#<digits>` (its
     /// staging-file suffix).
     pub(crate) fn qualified_path(&self, key: &str) -> Result<ObjectPath, SerializationError> {
-        let key = ObjectPath::parse(key).map_err(object_store::Error::from)?;
+        let key_path = ObjectPath::parse(key).map_err(|error| {
+            invalid_key(
+                key,
+                &format!(
+                    "{error}. A key may not contain an empty segment (`//`), a `.` or `..` \
+                     segment, or a control character"
+                ),
+            )
+        })?;
+        if self.is_local
+            && let Some(name) = key_path.filename()
+            && has_staging_suffix(name)
+        {
+            return Err(invalid_key(
+                key,
+                &format!(
+                    "the file name `{name}` ends in `#` followed by digits, which object_store's \
+                     local filesystem reserves for its temporary files; rename the file"
+                ),
+            ));
+        }
         if self.prefix.is_empty() {
-            Ok(key)
+            Ok(key_path)
         } else {
-            let prefix =
-                ObjectPath::from_url_path(&self.prefix).map_err(object_store::Error::from)?;
-            Ok(prefix.parts().chain(key.parts()).collect())
+            let prefix = ObjectPath::from_url_path(&self.prefix).map_err(|error| {
+                invalid_key(
+                    &self.prefix,
+                    &format!("cannot decode the URL prefix: {error}"),
+                )
+            })?;
+            Ok(prefix.parts().chain(key_path.parts()).collect())
         }
     }
 
@@ -453,7 +481,12 @@ impl StorageProvider {
                     std::io::ErrorKind::Other
                 };
 
-                let msg = format!("Failed to read object at path {}: {}", object_path, e);
+                let mut msg = format!("Failed to read object at path {}: {}", object_path, e);
+                if error_kind == std::io::ErrorKind::NotFound
+                    && let Some(hint) = percent_escape_hint(path)
+                {
+                    msg = format!("{msg}; {hint}");
+                }
                 return Err(SerializationError::Io(
                     if error_kind == std::io::ErrorKind::Other {
                         std::io::Error::other(msg)
@@ -531,6 +564,7 @@ impl StorageProvider {
             }
             Ok(())
         })
+        .map_err(|error| with_key_hint(error, key))
     }
 
     /// Get the underlying ObjectStore
@@ -615,6 +649,76 @@ impl StorageProvider {
 
             Ok(columns)
         })
+    }
+}
+
+/// An error for a storage key that cannot name an object, saying why.
+fn invalid_key(key: &str, reason: &str) -> SerializationError {
+    SerializationError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("storage key `{key}`: {reason}"),
+    ))
+}
+
+/// Whether `LocalFileSystem` rejects `name`: the text after its first `#` is
+/// all digits, the suffix it gives its staging files (mirrors object_store's
+/// `is_valid_file_path`).
+fn has_staging_suffix(name: &str) -> bool {
+    match name.split_once('#') {
+        Some((_, suffix)) => !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// A hint for a key that was not found and holds percent-escapes (`%20`):
+/// keys are used as written, so an escaped spelling names a different object.
+fn percent_escape_hint(key: &str) -> Option<String> {
+    let decoded = percent_decode(key)?;
+    (decoded != key).then(|| {
+        format!(
+            "the key contains percent-escapes, and keys are used as written, not URL-decoded; \
+             if the object is named `{decoded}`, pass that name"
+        )
+    })
+}
+
+/// Decode `%XX` escapes; `None` when the result is not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Add [`percent_escape_hint`] to a not-found error for `key`. The error keeps
+/// its variant, so `exists` still reads it as absent.
+fn with_key_hint(error: SerializationError, key: &str) -> SerializationError {
+    match error {
+        SerializationError::ObjectStore(object_store::Error::NotFound { path, source }) => {
+            let source = match percent_escape_hint(key) {
+                Some(hint) => format!("{source}; {hint}").into(),
+                None => source,
+            };
+            SerializationError::ObjectStore(object_store::Error::NotFound { path, source })
+        }
+        other => other,
     }
 }
 
@@ -877,5 +981,36 @@ mod s3_layer0_tests {
             metrics: None,
         };
         assert_eq!(p.head("lib #1 %41.bin").unwrap().size, 4u64);
+    }
+
+    /// Keys that cannot name an object fail with the reason, before any I/O.
+    #[test]
+    fn invalid_keys_say_why() {
+        let (dir, p) = local_provider();
+        std::fs::write(dir.path().join("lib#1"), [0u8; 2]).unwrap();
+        let staging = p.head("lib#1").unwrap_err().to_string();
+        assert!(
+            staging.contains("reserves for its temporary files"),
+            "{staging}"
+        );
+        let empty = p.head("a//b.bin").unwrap_err().to_string();
+        assert!(empty.contains("empty segment (`//`)"), "{empty}");
+        // `#` before a non-digit suffix is a normal name.
+        std::fs::write(dir.path().join("lib#1a"), [0u8; 2]).unwrap();
+        assert_eq!(p.head("lib#1a").unwrap().size, 2u64);
+    }
+
+    /// A missing key spelled with percent-escapes points at the decoded name,
+    /// and `exists` still reads it as absent.
+    #[test]
+    fn missing_escaped_key_suggests_the_decoded_name() {
+        let (dir, p) = local_provider();
+        std::fs::write(dir.path().join("hela lib.bin"), [0u8; 2]).unwrap();
+        let message = p.head("hela%20lib.bin").unwrap_err().to_string();
+        assert!(message.contains("pass that name"), "{message}");
+        assert!(message.contains("`hela lib.bin`"), "{message}");
+        assert!(!p.exists("hela%20lib.bin").unwrap());
+        let plain = p.head("absent.bin").unwrap_err().to_string();
+        assert!(!plain.contains("percent-escapes"), "{plain}");
     }
 }
