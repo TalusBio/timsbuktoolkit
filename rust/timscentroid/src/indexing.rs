@@ -1410,10 +1410,11 @@ fn sort_buckets_by_cycle<T: RTIndex>(
 ) -> Vec<TupleRange<f32>> {
     assert_eq!(columns.len(), order.len());
     let cycle_index = columns.cycle_index();
+    let scratch_capacity = bucket_size.min(order.len());
     let ranges: Vec<TupleRange<f32>> = order
         .par_chunks_mut(bucket_size)
         .map_init(
-            || Vec::with_capacity(bucket_size),
+            || Vec::with_capacity(scratch_capacity),
             |scratch: &mut Vec<BucketSortKey>, chunk| {
                 let start = chunk.first().unwrap().0;
                 let end = chunk.last().unwrap().0;
