@@ -232,8 +232,10 @@ pub struct TargetColumns<L: KeyLike> {
     /// The precursor filter rows were pushed through, how many it rejected,
     /// and the RT extent of every row seen. The filter is set by
     /// [`TargetColumnsBuilder::with_precursor_filter`]; rejected rows are
-    /// counted by [`TargetColumnsBuilder::admits_precursor`], and the RT extent
-    /// covers the rows it rejected plus every row pushed.
+    /// counted by [`TargetColumnsBuilder::admits_precursor`]. The RT extent
+    /// covers every row it decided on (or [`TargetColumnsBuilder::saw_row_rt`]
+    /// recorded), plus every row pushed, so an arena built without either
+    /// still spans its own rows.
     pub(crate) scope: LibraryScope,
     // per-target scalars, len = n_rows; addressed by `RowIdx`, never by a
     // caller-supplied id (those live in `source_ids`)
@@ -314,6 +316,14 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
     pub fn with_recorded_rt_range(mut self, range: (f32, f32)) -> Self {
         self.inner.scope.cover_rt_range(range);
         self
+    }
+
+    /// Widen the library RT extent by a row a source saw but filtered
+    /// upstream (a prediction cut to the range), before anything else decides
+    /// on the row. A reader that filters calls [`Self::admits_precursor`],
+    /// which does this for every row it decides on.
+    pub fn saw_row_rt(&mut self, rt: f32) {
+        self.inner.scope.cover_rt(rt);
     }
 
     /// [`LibraryScope::admits_precursor`] on this arena's scope.

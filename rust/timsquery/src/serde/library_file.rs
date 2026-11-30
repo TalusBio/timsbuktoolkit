@@ -102,23 +102,15 @@ impl ElutionGroupCollection {
 
     /// Keep only the groups `scope` admits. JSON deserializes the whole file
     /// before any group can be decided, so this is as early as its rows can
-    /// be dropped; extras, when present, are dropped with their groups.
+    /// be dropped. JSON carries no reader extras to keep in step.
     fn retain_admitted(&mut self, scope: &mut LibraryScope) {
         fn retain<T: crate::KeyLike>(
             egs: &mut Vec<OwnedTarget<T>>,
-            extras: &mut Option<Vec<PrecursorExtras>>,
+            extras: &Option<Vec<PrecursorExtras>>,
             scope: &mut LibraryScope,
         ) {
-            let keep: Vec<bool> = egs
-                .iter()
-                .map(|eg| scope.admits_precursor(eg.precursor_mz(), eg.rt()))
-                .collect();
-            let mut kept = keep.iter();
-            egs.retain(|_| *kept.next().expect("one decision per group"));
-            if let Some(extras) = extras {
-                let mut kept = keep.iter();
-                extras.retain(|_| *kept.next().expect("one decision per group"));
-            }
+            assert!(extras.is_none(), "JSON carries no reader extras");
+            egs.retain(|eg| scope.admits_precursor(eg.precursor_mz(), eg.rt()));
         }
         match self {
             Self::StringLabels(egs, extras) => retain(egs, extras, scope),
@@ -884,5 +876,42 @@ mod tests {
         let ids: Vec<String> = geom.rows().map(|r| geom.output_id(r).to_string()).collect();
         assert_eq!(ids, ["1"]);
         assert_eq!(geom.scope().rows_dropped, 1);
+    }
+
+    /// The library RT extent spans every row the read decided on, whatever the
+    /// filter or the decoy policy then did with it: a shipped decoy that
+    /// `Force` discards spans its RT whether or not the filter admitted it.
+    #[test]
+    fn the_rt_extent_does_not_depend_on_the_filter_or_the_decoy_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lib.tsv");
+        let header = "ModifiedPeptide\tStrippedPeptide\tPrecursorMz\tPrecursorCharge\t\
+                      Tr_recalibrated\tIonMobility\tProteinID\tDecoy\tFragmentMz\t\
+                      RelativeIntensity\tFragmentType\tFragmentNumber\tFragmentCharge\t\
+                      FragmentLossType";
+        let target = "_PEPTIDEK_\tPEPTIDEK\t500.0\t2\t1.0\t0.8\tP1\t0\t300.0\t1.0\ty\t3\t1\tnoloss";
+        let decoy =
+            "_KEDITPEPK_\tKEDITPEPK\t600.0\t2\t10.0\t0.8\tP1\t1\t300.0\t1.0\ty\t3\t1\tnoloss";
+        std::fs::write(&path, format!("{header}\n{target}\n{decoy}\n")).unwrap();
+        let force = |precursor| crate::models::capabilities::LoadPolicy {
+            decoys: super::DecoyPolicy::Force,
+            precursor,
+            ..Default::default()
+        };
+        let range = |policy| {
+            let super::TargetTable::Mzpaf { geom, .. } =
+                super::read_targets_with(&path, policy).unwrap()
+            else {
+                panic!("ion-annotated");
+            };
+            assert_eq!(geom.n_rows(), 1, "Force keeps only the target");
+            geom.scope().library_rt_range
+        };
+        let full = Some((60.0, 600.0));
+        assert_eq!(
+            range(force(crate::models::PrecursorFilter::Unrestricted)),
+            full
+        );
+        assert_eq!(range(force(only(500.0).precursor)), full);
     }
 }

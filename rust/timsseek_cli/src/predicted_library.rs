@@ -342,7 +342,9 @@ impl ArenaRows {
 
     fn push(&mut self, row: PredictedRow, normalized_axis: &timsquery::RtAxis) {
         self.received += 1;
-        // Count every prediction, including decoys excluded by the policy.
+        // Count every prediction, and span its RT, including decoys excluded
+        // by the policy: the library RT extent must not depend on it.
+        self.geom.saw_row_rt(row.rt_value);
         if !self.decoys.accepts(row.is_decoy) {
             return;
         }

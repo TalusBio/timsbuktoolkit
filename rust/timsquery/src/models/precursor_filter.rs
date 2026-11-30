@@ -119,22 +119,23 @@ impl LibraryScope {
     }
 
     /// Whether a row with this monoisotopic precursor m/z passes the filter:
-    /// the one place a load decides on a row. A rejected row is counted as
-    /// dropped and its library RT still widens the RT extent (an admitted
-    /// row's is covered when it is pushed), so a reader calls it once per row,
-    /// before building any of the row, and keeps the row only on `true`.
+    /// the one place a load decides on a row. Every row's library RT widens
+    /// the RT extent here, whatever the filter or a later decoy policy does
+    /// with the row, so the extent is the full library's. A rejected row is
+    /// counted as dropped. A reader calls it once per row, before building any
+    /// of the row, and keeps the row only on `true`.
     pub fn admits_precursor(
         &mut self,
         precursor_mz: f64,
         rt: Option<crate::models::RtCoordinate<'_>>,
     ) -> bool {
+        if let Some(rt) = rt {
+            self.cover_rt(rt.value.0);
+        }
         let admitted = self.filter.admits(precursor_mz);
         if !admitted {
             assert_ne!(self.filter, PrecursorFilter::Unrestricted);
             self.rows_dropped += 1;
-            if let Some(rt) = rt {
-                self.cover_rt(rt.value.0);
-            }
         }
         admitted
     }
