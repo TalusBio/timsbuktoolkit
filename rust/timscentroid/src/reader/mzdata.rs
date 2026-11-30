@@ -4,17 +4,18 @@
 //! [`MobilityKind`] (`Absent`, or `Unsupported` for FAIMS/drift) and the query
 //! engine takes the mobility-less path. See `.plans/mzml-support-design.md` §3.
 //!
-//! Single sequential pass. Centroided input only (profile is error-logged and
-//! the file skipped). MS1↔MS2 are reconciled on a shared integer cycle: each
-//! MS1 and the MS2 window-sweep that follows it (until the next MS1) share one
-//! cycle index, whose RT is the MS1 scan start time.
+//! A metadata pass, then one decode pass per peak group (see [`from_mzml_file`]).
+//! Centroided input only (profile is error-logged and the file skipped).
+//! MS1↔MS2 are reconciled on a shared integer cycle: each MS1 and the MS2
+//! window-sweep that follows it (until the next MS1) share one cycle index,
+//! whose RT is the MS1 scan start time.
 
 use std::collections::HashMap;
-use std::io::BufReader;
 use std::path::Path;
 
 use half::f16;
 use http::Uri;
+use mzdata::io::DetailLevel;
 use mzdata::io::mzml::MzMLReader;
 use mzdata::prelude::*;
 use tracing::warn;
@@ -31,9 +32,9 @@ use crate::centroiding::IndexingCentroidingConfig;
 use crate::dimension::MobilityKind;
 use crate::geometry::QuadrupoleIsolationScheme;
 use crate::indexing::{
-    IndexedPeak,
     IndexedPeakGroup,
     IndexedTimstofPeaks,
+    PeakColumns,
 };
 use crate::rt_mapping::{
     CycleToRTMapping,
@@ -41,6 +42,7 @@ use crate::rt_mapping::{
     RTIndex,
     WindowCycleIndex,
 };
+use crate::utils::MobInt;
 
 /// CV accessions for the ion-mobility-type scan param.
 const ACC_INVERSE_REDUCED_IM: u32 = 1002815; // 1/K0 -- searchable
@@ -136,29 +138,179 @@ fn window_bounds(win: &mzdata::spectrum::IsolationWindow) -> Option<(f32, f32)> 
     Some((lo, hi))
 }
 
-/// Accumulates the peaks of one distinct isolation window across all cycles.
-struct WindowAccum {
+/// One spectrum the build pass decodes: its position in the file's spectrum
+/// index and the cycle it belongs to.
+#[derive(Debug, Clone, Copy)]
+struct SpectrumRef {
+    position: u32,
+    cycle: u32,
+}
+
+/// One distinct isolation window: the spectra that sampled it, in file order.
+struct WindowLayout {
     mz_start: f32,
     mz_end: f32,
-    peaks: Vec<IndexedPeak<WindowCycleIndex>>,
+    spectra: Vec<SpectrumRef>,
     frame_present: Vec<bool>,
+}
+
+/// Everything the metadata pass learns about a run before any peak is decoded.
+struct MzmlLayout {
+    /// `None` when no spectrum carried a scan.
+    mobility_kind: Option<MobilityKind>,
+    cycle_rts_ms: Vec<u32>,
+    ms1_spectra: Vec<SpectrumRef>,
+    windows: Vec<WindowLayout>,
 }
 
 /// Build an `IndexedTimstofPeaks` from an mzML file. Peer to
 /// `IndexedTimstofPeaks::from_timstof_file`.
+///
+/// Two passes, so that only one peak group is ever held in build form:
+/// 1. `scan_layout` reads spectrum metadata only (no binary arrays decoded)
+///    and assigns every spectrum to MS1 or an isolation window, with its cycle.
+/// 2. Each group's spectra are then re-read through the file's spectrum index,
+///    decoded into a scratch buffer reused across groups, and sorted into an
+///    exactly sized group. Spectra of different windows interleave in the file,
+///    so a single pass would have to hold every group's peaks at once.
 pub fn from_mzml_file(
     path: &Path,
     _cfg: &IndexingCentroidingConfig,
 ) -> Result<IndexedTimstofPeaks, ReadError> {
-    let file = std::fs::File::open(path)?;
-    let reader = MzMLReader::new(BufReader::new(file));
+    let MzmlLayout {
+        mobility_kind,
+        cycle_rts_ms,
+        ms1_spectra,
+        windows,
+    } = scan_layout(path)?;
 
-    let mut mobility_kind: Option<MobilityKind> = None;
-    let mut ms1_peaks: Vec<IndexedPeak<MS1CycleIndex>> = Vec::new();
-    let mut cycle_rts_ms: Vec<u32> = Vec::new();
-    // window key (rounded lower,upper) → slot in `windows`
+    let mobility_kind = mobility_kind.unwrap_or(MobilityKind::Absent);
+    if !matches!(mobility_kind, MobilityKind::Ook0) {
+        warn!(
+            "mzML mobility axis is not TIMS 1/K0 ({mobility_kind:?}); \
+             the mobility filter and score feature are disabled for this run"
+        );
+    }
+
+    if cycle_rts_ms.is_empty() {
+        return Err(ReadError::Build(format!(
+            "{path:?} yielded no MS1 cycles/peaks; nothing to index"
+        )));
+    }
+    // `CycleToRTMapping` binary-searches the RT array, so non-monotonic RTs
+    // would silently return wrong cycle indices. Refuse loudly instead.
+    if let Some(w) = cycle_rts_ms.windows(2).find(|w| w[1] < w[0]) {
+        return Err(ReadError::Build(format!(
+            "{path:?}: cycle RTs are not monotonically increasing ({} ms then {} ms); \
+             spectra are out of acquisition order",
+            w[0], w[1]
+        )));
+    }
+    warn_on_overlapping_windows(&windows);
+
+    // The spectrum index comes from the `indexedmzML` footer, or mzdata scans
+    // the file for it when the footer is missing.
+    let mut reader = MzMLReader::new_indexed(std::fs::File::open(path)?);
+    let ms1_group = {
+        let mut scratch = PeakColumns::<MS1CycleIndex>::with_capacity(0);
+        decode_spectra(&mut reader, &ms1_spectra, &mut scratch, path)?;
+        if scratch.is_empty() {
+            return Err(ReadError::Build(format!(
+                "{path:?} yielded no MS1 cycles/peaks; nothing to index"
+            )));
+        }
+        let (group, _stats) = IndexedPeakGroup::new_from_scratch(
+            &scratch,
+            CycleToRTMapping::new(cycle_rts_ms.clone()),
+            BUCKET_SIZE,
+        );
+        group
+    };
+
+    let ms2_window_groups = build_window_groups(&mut reader, windows, &cycle_rts_ms, path)?;
+    if ms2_window_groups.is_empty() {
+        warn!(
+            "mzML {path:?} produced no MS2 window groups; only MS1 will be queryable \
+             (is this a DIA file?)"
+        );
+    }
+
+    Ok(IndexedTimstofPeaks {
+        ms2_window_groups,
+        ms1_peaks: ms1_group,
+        mobility_kind,
+        // mzML cycles are not validated (see crate::cycles); nothing is dropped.
+        dropped_cycles: Vec::new(),
+    })
+}
+
+/// Decode and sort one window group at a time. The scratch buffer grows to the
+/// largest group and is reused, so build memory beyond the finished groups is
+/// one group's peaks plus its sort permutation.
+fn build_window_groups(
+    reader: &mut MzMLReader<std::fs::File>,
+    windows: Vec<WindowLayout>,
+    cycle_rts_ms: &[u32],
+    path: &Path,
+) -> Result<
+    Vec<(
+        QuadrupoleIsolationScheme,
+        IndexedPeakGroup<WindowCycleIndex>,
+    )>,
+    ReadError,
+> {
+    let mut ms2_window_groups = Vec::with_capacity(windows.len());
+    let mut scratch = PeakColumns::<WindowCycleIndex>::with_capacity(0);
+    for window in windows {
+        let WindowLayout {
+            mz_start,
+            mz_end,
+            spectra,
+            mut frame_present,
+        } = window;
+        decode_spectra(reader, &spectra, &mut scratch, path)?;
+        if scratch.is_empty() {
+            continue; // a window whose spectra carry no peaks indexes nothing
+        }
+        // A single isolation window → one ring, with a non-degenerate IM AABB
+        // strictly enclosing the sentinel so `simplify_vw_preserve` cannot
+        // collapse coincident IM corners.
+        let scheme = QuadrupoleIsolationScheme::from_xxyy(std::iter::once((
+            mz_start as f64,
+            mz_end as f64,
+            0.0,
+            2.0,
+        )));
+        frame_present.resize(cycle_rts_ms.len(), false);
+        let (group, _stats) = IndexedPeakGroup::new_from_scratch(
+            &scratch,
+            CycleToRTMapping::new(cycle_rts_ms.to_vec()),
+            BUCKET_SIZE,
+        );
+        ms2_window_groups.push((scheme, group.with_frame_presence(frame_present)));
+    }
+    assert!(ms2_window_groups.len() <= ms2_window_groups.capacity());
+    Ok(ms2_window_groups)
+}
+
+/// Metadata-only pass: which spectra form MS1 and each isolation window, and
+/// the cycle → RT axis. Peak arrays are skipped, not decoded.
+///
+/// A cycle starts at each MS1; the MS2 window sweep that follows it (until the
+/// next MS1) shares its cycle index, whose RT is the MS1 scan start time.
+fn scan_layout(path: &Path) -> Result<MzmlLayout, ReadError> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = MzMLReader::new(file);
+    reader.set_detail_level(DetailLevel::MetadataOnly);
+
+    let mut layout = MzmlLayout {
+        mobility_kind: None,
+        cycle_rts_ms: Vec::new(),
+        ms1_spectra: Vec::new(),
+        windows: Vec::new(),
+    };
+    // window key (rounded lower,upper) → slot in `layout.windows`
     let mut window_index: HashMap<(i64, i64), usize> = HashMap::new();
-    let mut windows: Vec<WindowAccum> = Vec::new();
     let mut cycle: Option<u32> = None;
     let mut warned_ms2_before_ms1 = false;
     let mut warned_unknown_window = false;
@@ -170,11 +322,17 @@ pub fn from_mzml_file(
                  (on-the-fly centroiding is not implemented)"
             )));
         }
-        if mobility_kind.is_none() {
+        if layout.mobility_kind.is_none() {
             // Latch on the first spectrum that actually carries a scan, so a
             // scanless leading spectrum can't wrongly lock in `Absent`.
-            mobility_kind = detect_mobility_kind(&spec);
+            layout.mobility_kind = detect_mobility_kind(&spec);
         }
+        let position = u32::try_from(spec.index()).map_err(|_| {
+            ReadError::Build(format!(
+                "{path:?}: spectrum index {} exceeds u32",
+                spec.index()
+            ))
+        })?;
 
         if spec.ms_level() == 1 {
             let rt_min = spec.start_time();
@@ -187,8 +345,8 @@ pub fn from_mzml_file(
             let c = cycle.map_or(0, |c| c + 1);
             cycle = Some(c);
             let rt_ms = (rt_min * 60_000.0).round().max(0.0) as u32;
-            cycle_rts_ms.push(rt_ms);
-            push_peaks(&spec, MS1CycleIndex::new(c), &mut ms1_peaks);
+            layout.cycle_rts_ms.push(rt_ms);
+            layout.ms1_spectra.push(SpectrumRef { position, cycle: c });
         } else {
             let Some(c) = cycle else {
                 if !warned_ms2_before_ms1 {
@@ -207,116 +365,95 @@ pub fn from_mzml_file(
                 }
                 continue;
             };
-            // Dedup windows by their bounds at millidalton (1e-3 m/z) precision --
-            // fine enough to keep genuinely distinct DIA windows apart, coarse
-            // enough that float jitter maps a recurring window to one bin.
-            let key = (
-                (mz_start as f64 * 1000.0).round() as i64,
-                (mz_end as f64 * 1000.0).round() as i64,
-            );
-            let slot = *window_index.entry(key).or_insert_with(|| {
-                windows.push(WindowAccum {
-                    mz_start,
-                    mz_end,
-                    peaks: Vec::new(),
-                    frame_present: Vec::with_capacity(cycle_rts_ms.len()),
+            let windows = &mut layout.windows;
+            let cycle_count = layout.cycle_rts_ms.len();
+            let slot = *window_index
+                .entry(window_key(mz_start, mz_end))
+                .or_insert_with(|| {
+                    windows.push(WindowLayout {
+                        mz_start,
+                        mz_end,
+                        spectra: Vec::new(),
+                        frame_present: Vec::with_capacity(cycle_count),
+                    });
+                    windows.len() - 1
                 });
-                windows.len() - 1
-            });
             let window = &mut windows[slot];
             let cycle_idx = c as usize;
             if window.frame_present.len() <= cycle_idx {
                 window.frame_present.resize(cycle_idx + 1, false);
             }
             window.frame_present[cycle_idx] = true;
-            push_peaks(&spec, WindowCycleIndex::new(c), &mut window.peaks);
+            window.spectra.push(SpectrumRef { position, cycle: c });
         }
     }
+    Ok(layout)
+}
 
-    let mobility_kind = mobility_kind.unwrap_or(MobilityKind::Absent);
-    if !matches!(mobility_kind, MobilityKind::Ook0) {
-        warn!(
-            "mzML mobility axis is not TIMS 1/K0 ({mobility_kind:?}); \
-             the mobility filter and score feature are disabled for this run"
-        );
-    }
+/// Dedup windows by their bounds at millidalton (1e-3 m/z) precision -- fine
+/// enough to keep genuinely distinct DIA windows apart, coarse enough that float
+/// jitter maps a recurring window to one bin.
+fn window_key(mz_start: f32, mz_end: f32) -> (i64, i64) {
+    (
+        (mz_start as f64 * 1000.0).round() as i64,
+        (mz_end as f64 * 1000.0).round() as i64,
+    )
+}
 
-    if cycle_rts_ms.is_empty() || ms1_peaks.is_empty() {
-        return Err(ReadError::Build(format!(
-            "{path:?} yielded no MS1 cycles/peaks; nothing to index"
-        )));
-    }
-    // `CycleToRTMapping` binary-searches the RT array, so non-monotonic RTs
-    // would silently return wrong cycle indices. Refuse loudly instead.
-    if let Some(w) = cycle_rts_ms.windows(2).find(|w| w[1] < w[0]) {
-        return Err(ReadError::Build(format!(
-            "{path:?}: cycle RTs are not monotonically increasing ({} ms then {} ms); \
-             spectra are out of acquisition order",
-            w[0], w[1]
-        )));
-    }
-    warn_on_overlapping_windows(&windows);
-
-    let (ms1_group, _stats) = IndexedPeakGroup::new(
-        ms1_peaks,
-        CycleToRTMapping::new(cycle_rts_ms.clone()),
-        BUCKET_SIZE,
-    );
-
-    let mut ms2_window_groups = Vec::with_capacity(windows.len());
-    for mut w in windows {
-        if w.peaks.is_empty() {
-            continue; // IndexedPeakGroup::new cannot handle an empty peak list
+/// Re-read `spectra` through the spectrum index and decode their peaks into
+/// `scratch` (cleared first), in the given order.
+fn decode_spectra<T: RTIndex>(
+    reader: &mut MzMLReader<std::fs::File>,
+    spectra: &[SpectrumRef],
+    scratch: &mut PeakColumns<T>,
+    path: &Path,
+) -> Result<(), ReadError> {
+    scratch.clear();
+    let mobility = mobility_sentinel();
+    for spectrum in spectra {
+        let position = usize::try_from(spectrum.position).expect("u32 fits usize");
+        let spec = reader.get_spectrum_by_index(position).ok_or_else(|| {
+            ReadError::Build(format!(
+                "{path:?}: spectrum {position} could not be read back through the spectrum \
+                 index"
+            ))
+        })?;
+        // Pass 1 numbered spectra by their `index` attribute; the offset index
+        // must point at the same spectrum or peaks would land in the wrong group.
+        if spec.index() != position {
+            return Err(ReadError::Build(format!(
+                "{path:?}: the spectrum index entry {position} holds spectrum index {}; \
+                 the mzML index does not match the spectrum list",
+                spec.index()
+            )));
         }
-        // A single isolation window → one ring, with a non-degenerate IM AABB
-        // strictly enclosing the sentinel so `simplify_vw_preserve` cannot
-        // collapse coincident IM corners.
-        let scheme = QuadrupoleIsolationScheme::from_xxyy(std::iter::once((
-            w.mz_start as f64,
-            w.mz_end as f64,
-            0.0,
-            2.0,
-        )));
-        w.frame_present.resize(cycle_rts_ms.len(), false);
-        let (group, _stats) = IndexedPeakGroup::new(
-            w.peaks,
-            CycleToRTMapping::new(cycle_rts_ms.clone()),
-            BUCKET_SIZE,
-        );
-        ms2_window_groups.push((scheme, group.with_frame_presence(w.frame_present)));
+        push_peaks(&spec, T::new(spectrum.cycle), mobility, scratch);
     }
+    Ok(())
+}
 
-    if ms2_window_groups.is_empty() {
-        warn!(
-            "mzML {path:?} produced no MS2 window groups; only MS1 will be queryable \
-             (is this a DIA file?)"
-        );
-    }
-
-    Ok(IndexedTimstofPeaks {
-        ms2_window_groups,
-        ms1_peaks: ms1_group,
-        mobility_kind,
-        // mzML cycles are not validated (see crate::cycles); nothing is dropped.
-        dropped_cycles: Vec::new(),
-    })
+/// The mobility placeholder as a validated column value.
+fn mobility_sentinel() -> MobInt {
+    MobInt::from_f16(f16::from_f32(MOBILITY_SENTINEL)).expect("sentinel is non-negative")
 }
 
 /// Push a spectrum's centroid peaks into `out`, dropping non-finite m/z and
 /// clamping negative intensities (both would trip `IndexedPeakGroup::new`).
-fn push_peaks<T: RTIndex>(spec: &impl SpectrumLike, cycle_index: T, out: &mut Vec<IndexedPeak<T>>) {
-    for p in spec.peaks().iter() {
+fn push_peaks<T: RTIndex>(
+    spec: &impl SpectrumLike,
+    cycle_index: T,
+    mobility: MobInt,
+    out: &mut PeakColumns<T>,
+) {
+    let peaks = spec.peaks();
+    out.reserve(peaks.len());
+    for p in peaks.iter() {
         let mz = p.mz;
         if !mz.is_finite() {
             continue;
         }
         let intensity = p.intensity.max(0.0);
-        out.push(IndexedPeak {
-            mz: mz as f32,
-            intensity,
-            mobility_ook0: f16::from_f32(MOBILITY_SENTINEL),
-            cycle_index,
-        });
+        out.push(mz as f32, intensity, mobility, cycle_index);
     }
 }
 
@@ -324,7 +461,7 @@ fn push_peaks<T: RTIndex>(spec: &impl SpectrumLike, cycle_index: T, out: &mut Ve
 /// windows SHARE an edge (`upper == next.lower`), which is NOT an overlap -- only
 /// a strict interior intersection (`a.lo < b.hi && b.lo < a.hi`) counts, so a
 /// normal contiguous DIA scheme does not trip it.
-fn first_overlapping_pair(windows: &[WindowAccum]) -> Option<(usize, usize)> {
+fn first_overlapping_pair(windows: &[WindowLayout]) -> Option<(usize, usize)> {
     for (i, a) in windows.iter().enumerate() {
         for (j, b) in windows.iter().enumerate().skip(i + 1) {
             if a.mz_start < b.mz_end && b.mz_start < a.mz_end {
@@ -335,7 +472,7 @@ fn first_overlapping_pair(windows: &[WindowAccum]) -> Option<(usize, usize)> {
     None
 }
 
-fn warn_on_overlapping_windows(windows: &[WindowAccum]) {
+fn warn_on_overlapping_windows(windows: &[WindowLayout]) {
     if let Some((i, j)) = first_overlapping_pair(windows) {
         let (a, b) = (&windows[i], &windows[j]);
         warn!(
@@ -354,11 +491,11 @@ mod tests {
         IsolationWindowState,
     };
 
-    fn win(mz_start: f32, mz_end: f32) -> WindowAccum {
-        WindowAccum {
+    fn win(mz_start: f32, mz_end: f32) -> WindowLayout {
+        WindowLayout {
             mz_start,
             mz_end,
-            peaks: Vec::new(),
+            spectra: Vec::new(),
             frame_present: Vec::new(),
         }
     }
