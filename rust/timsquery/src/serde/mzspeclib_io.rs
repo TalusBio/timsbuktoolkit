@@ -320,7 +320,18 @@ fn read_counting_degradation(
         .read_into(&mut record)
         .map_err(|e| TargetReadingError::SpeclibParse(e.to_string()))?
     {
+        // Outside the acquisition: decided on the record, before its peaks are
+        // converted, so a dropped spectrum is never materialized, validated or
+        // counted, and its key never reaches the arena.
         let rt = record_rt(&record, &normalized_axis)?;
+        let precursor_mz = record_precursor_mz(&record)
+            .map_err(|e| {
+                TargetReadingError::SpeclibParse(format!("spectrum {:?}: {e}", record.key()))
+            })?
+            .unwrap_or(0.0);
+        if !geom.admits_precursor(precursor_mz, rt) {
+            continue;
+        }
         let spectrum = record
             .materialize()
             .map_err(|e| TargetReadingError::SpeclibParse(e.to_string()))?;
@@ -334,11 +345,6 @@ fn read_counting_degradation(
         // Dropped here, so the decoy's peaks are never pushed and its group
         // never interns.
         if !policy.decoys.accepts(row.is_decoy) {
-            continue;
-        }
-        // Outside the acquisition: never pushed, so neither its peaks nor its
-        // key reach the arena.
-        if !geom.admits_precursor(row.precursor_mz, rt) {
             continue;
         }
         // Counted past that filter rather than inside the extract, because the
@@ -708,6 +714,57 @@ fn precursor_mz(
         })
         .or_else(|| analyte_precursor_mz(peptidoform))
         .unwrap_or(0.0)
+}
+
+/// [`precursor_mz`] read off the unmaterialized record: the same ladder over
+/// the attributes it would materialize into, so a reader can decide on a row
+/// before converting its peaks. `None` when the record names no m/z and carries
+/// no peptidoform to derive one from.
+fn record_precursor_mz(record: &SpectrumRecord<'_>) -> Result<Option<f64>, String> {
+    let attrs = record.attributes().map_err(|error| error.to_string())?;
+    let mut selected = None;
+    let mut isolation = None;
+    for attr in attrs.iter().filter(|attr| attr.group_id().is_none()) {
+        match attr.accession() {
+            Some(SELECTED_ION_MZ) => {
+                let value: AttributeValue = attr
+                    .raw_value()
+                    .parse()
+                    .map_err(|error| format!("selected ion m/z: {error}"))?;
+                selected = Some(
+                    value
+                        .scalar()
+                        .to_f64()
+                        .map_err(|error| format!("selected ion m/z: {error}"))?,
+                );
+            }
+            Some(EXPERIMENTAL_PRECURSOR_MZ | ISOLATION_WINDOW_TARGET_MZ) => {
+                let value: AttributeValue = attr
+                    .raw_value()
+                    .parse()
+                    .map_err(|error| format!("isolation window m/z: {error}"))?;
+                isolation = Some(
+                    value
+                        .scalar()
+                        .to_f32()
+                        .map_err(|error| format!("isolation window m/z: {error}"))?,
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(mz) = explicit_precursor_mz(selected, isolation) {
+        return Ok(Some(mz));
+    }
+    let peptidoform = match record.analytes().map_err(|error| error.to_string())? {
+        [analyte] => match &analyte.target {
+            AnalyteTarget::PeptidoformIon(ion) => Some(ion),
+            AnalyteTarget::MolecularFormula(_) | AnalyteTarget::Unknown(_) => None,
+        },
+        [] => None,
+        _ => return Err("multiple analytes".to_owned()),
+    };
+    Ok(analyte_precursor_mz(peptidoform))
 }
 
 fn explicit_precursor_mz(selected: Option<f64>, isolation: Option<f32>) -> Option<f64> {
@@ -2290,5 +2347,27 @@ mod tests {
                 assert_eq!(geom.scope().library_rt_range, full_range, "{output:?}");
             }
         }
+    }
+
+    /// A spectrum outside the filter is decided on its record, before it is
+    /// materialized: its unparseable peak fails the unfiltered load and never
+    /// reaches the filtered one.
+    #[test]
+    fn a_spectrum_outside_the_filter_is_never_materialized() {
+        let (_dir, path) = precursor_library(&[(500.0, 2), (1300.0, 2)]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (kept, dropped) = text.split_at(text.find("<Spectrum=2>").unwrap());
+        std::fs::write(
+            &path,
+            format!("{kept}{}", dropped.replace("\ty3\n", "\tnot-an-ion\n")),
+        )
+        .unwrap();
+        assert!(read_mzspeclib_library_file(&path, LoadPolicy::default()).is_err());
+
+        let only_500 = crate::models::PrecursorFilter::Within(fragmented(500.0, 500.0));
+        let table = read_filtered(&path, only_500);
+        let (ids, geom) = ids_and_sidecar(&table);
+        assert_eq!(ids, ["p0"]);
+        assert_eq!(geom.scope().rows_dropped, 1);
     }
 }

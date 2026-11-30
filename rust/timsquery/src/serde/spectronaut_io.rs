@@ -1,9 +1,15 @@
+use super::ParsedGroup;
 use super::precursor_extras::PrecursorExtras;
 use crate::OwnedTarget;
 use crate::ion::{
     IonAnnot,
     IonParsingError,
     UnknownIonCounter,
+};
+use crate::models::{
+    LibraryScope,
+    RtAxis,
+    RtCoordinate,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -201,8 +207,10 @@ struct ParsingBuffers {
     fragment_labels: Vec<IonAnnot>,
 }
 
+/// Rows outside `scope`'s filter are dropped before their fragments are parsed.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SpectronautReadingError> {
     let file_handle = std::fs::File::open(file.as_ref())?;
 
@@ -227,9 +235,13 @@ pub fn read_targets<T: AsRef<Path>>(
             && !row.is_same_precursor(last_row)
         {
             // New group found, parse the collected group
-            if let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)? {
-                elution_groups.push(eg);
-                group_id += 1;
+            match parse_precursor_group(group_id, &current_group, &mut buffers, scope)? {
+                ParsedGroup::Kept(eg) => {
+                    elution_groups.push(eg);
+                    group_id += 1;
+                }
+                ParsedGroup::Dropped => group_id += 1,
+                ParsedGroup::Skipped => {}
             }
 
             current_group.clear();
@@ -240,7 +252,8 @@ pub fn read_targets<T: AsRef<Path>>(
 
     // Process the last group
     if !current_group.is_empty()
-        && let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)?
+        && let ParsedGroup::Kept(eg) =
+            parse_precursor_group(group_id, &current_group, &mut buffers, scope)?
     {
         elution_groups.push(eg);
     }
@@ -253,7 +266,9 @@ fn parse_precursor_group(
     id: u64,
     rows: &[SpectronautLibraryRow],
     buffers: &mut ParsingBuffers,
-) -> Result<Option<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SpectronautPrecursorParsingError> {
+    scope: &mut LibraryScope,
+) -> Result<ParsedGroup<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SpectronautPrecursorParsingError>
+{
     if rows.is_empty() {
         error!("Empty precursor group encountered on {id}");
         return Err(SpectronautPrecursorParsingError::Other);
@@ -269,7 +284,7 @@ fn parse_precursor_group(
             "All fragments excluded for precursor group {}, skipping",
             id
         );
-        return Ok(None);
+        return Ok(ParsedGroup::Skipped);
     }
 
     let first_row = &rows[0];
@@ -279,6 +294,13 @@ fn parse_precursor_group(
     // Convert to seconds
     let rt_seconds = first_row.irt as f32;
     let precursor_mz = first_row.precursor_mz;
+    let rt = RtCoordinate {
+        value: calibrt::LibraryRT(rt_seconds),
+        axis: &RtAxis::NormalizedIndex { scale: None },
+    };
+    if !scope.admits_precursor(precursor_mz, Some(rt)) {
+        return Ok(ParsedGroup::Dropped);
+    }
     let precursor_charge: u8 =
         first_row
             .precursor_charge
@@ -371,7 +393,7 @@ fn parse_precursor_group(
         .try_build()
         .unwrap();
 
-    Ok(Some((eg, precursor_extras)))
+    Ok(ParsedGroup::Kept((eg, precursor_extras)))
 }
 
 #[cfg(test)]
@@ -434,7 +456,7 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let result = read_targets(&file_path);
+        let result = read_targets(&file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read library file: {:?}",
@@ -456,7 +478,8 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let mut elution_groups = read_targets(file_path).expect("Failed to read library");
+        let mut elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
         elution_groups.sort_by(|a, b| {
             a.0.rt()
                 .unwrap()
@@ -500,7 +523,8 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let elution_groups = read_targets(file_path).expect("Failed to read library");
+        let elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
 
         // Find the KTVTAMDVVYALKR precursor (first one)
         let (eg, extras) = &elution_groups[0];
@@ -540,7 +564,8 @@ mod tests {
             .join("spectronaut_io_files")
             .join("sample_lib.tsv");
 
-        let elution_groups = read_targets(file_path).expect("Failed to read library");
+        let elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
 
         for (_, extras) in &elution_groups {
             // All Spectronaut library entries should be targets (not decoys)

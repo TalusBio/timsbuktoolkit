@@ -27,3 +27,14 @@ pub use mzspeclib_io::{
 };
 pub use precursor_extras::PrecursorExtras;
 pub use spectronaut_io::LibrarySniffError;
+
+/// What a text reader made of one precursor group.
+pub(crate) enum ParsedGroup<T> {
+    /// Built; takes the next minted id.
+    Kept(T),
+    /// Outside the precursor filter: never built, but takes its minted id, so
+    /// the rows kept carry the ids an unfiltered read gives them.
+    Dropped,
+    /// Not a target (no usable fragment): takes no id.
+    Skipped,
+}

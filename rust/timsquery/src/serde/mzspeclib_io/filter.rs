@@ -35,24 +35,18 @@ use tempfile::NamedTempFile;
 use crate::models::RtAxis;
 
 use super::{
-    AnalyteTarget,
     AttributeValue,
-    EXPERIMENTAL_PRECURSOR_MZ,
-    ISOLATION_WINDOW_TARGET_MZ,
     LIBRARY_RT_RANGE,
     MSSPECULATOR_DECOY_GROUP,
     MzSpecLibLibrary,
-    ParamValue,
     RELATED_SPECTRUM_KEYS,
-    SELECTED_ION_MZ,
     SpectrumRecord,
     Value,
-    analyte_precursor_mz,
-    explicit_precursor_mz,
     is_gzip,
     ms_accession,
     normalized_rt_axis,
     ontologies,
+    record_precursor_mz,
     record_rt,
     recorded_rt_ranges,
     subsumes_decoy,
@@ -519,44 +513,9 @@ fn spectrum_filter_fields(
     if let Some(error) = record.resolution_diagnostics()?.next() {
         return Err(spectrum_error(key, error.to_string()));
     }
-    let mut selected = None;
-    let mut isolation = None;
-    for attr in attrs.iter().filter(|attr| attr.group_id().is_none()) {
-        match attr.accession() {
-            Some(SELECTED_ION_MZ) => {
-                let value: AttributeValue = attr
-                    .raw_value()
-                    .parse()
-                    .map_err(|error| spectrum_error(key, format!("selected ion m/z: {error}")))?;
-                selected =
-                    Some(value.scalar().to_f64().map_err(|error| {
-                        spectrum_error(key, format!("selected ion m/z: {error}"))
-                    })?);
-            }
-            Some(EXPERIMENTAL_PRECURSOR_MZ | ISOLATION_WINDOW_TARGET_MZ) => {
-                let value: AttributeValue = attr.raw_value().parse().map_err(|error| {
-                    spectrum_error(key, format!("isolation window m/z: {error}"))
-                })?;
-                isolation = Some(value.scalar().to_f32().map_err(|error| {
-                    spectrum_error(key, format!("isolation window m/z: {error}"))
-                })?);
-            }
-            _ => {}
-        }
-    }
-    let mz = if let Some(mz) = explicit_precursor_mz(selected, isolation) {
-        mz
-    } else {
-        let peptidoform = match record.analytes()? {
-            [analyte] => match &analyte.target {
-                AnalyteTarget::PeptidoformIon(ion) => Some(ion),
-                AnalyteTarget::MolecularFormula(_) | AnalyteTarget::Unknown(_) => None,
-            },
-            [] => None,
-            _ => return Err(spectrum_error(key, "multiple analytes")),
-        };
-        analyte_precursor_mz(peptidoform).unwrap_or(0.0)
-    };
+    let mz = record_precursor_mz(record)
+        .map_err(|reason| spectrum_error(key, reason))?
+        .unwrap_or(0.0);
     if !mz.is_finite() || mz <= 0.0 {
         return Err(spectrum_error(
             key,

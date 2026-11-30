@@ -1,3 +1,4 @@
+use super::ParsedGroup;
 use super::precursor_extras::PrecursorExtras;
 use crate::OwnedTarget;
 use crate::ion::{
@@ -5,7 +6,11 @@ use crate::ion::{
     IonParsingError,
     UnknownIonCounter,
 };
-use crate::models::OwnedSourceId;
+use crate::models::{
+    LibraryScope,
+    OwnedSourceId,
+    RtCoordinate,
+};
 use arrow::array::{
     Float32Array,
     Float64Array,
@@ -291,8 +296,10 @@ struct ParquetColumnData<'a> {
     precursor_ids: Option<&'a [String]>,
 }
 
+/// Rows outside `scope`'s filter are dropped before their fragments are parsed.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, DiannReadingError> {
     let file_handle = std::fs::File::open(file.as_ref())?;
 
@@ -330,8 +337,11 @@ pub fn read_targets<T: AsRef<Path>>(
             && !row.is_same_precursor(last_row)
         {
             // New group found, parse the collected group
-            let eg = parse_precursor_group(group_id, naming, &current_group, &mut buffers)?;
-            elution_groups.push(eg);
+            if let ParsedGroup::Kept(eg) =
+                parse_precursor_group(group_id, naming, &current_group, &mut buffers, scope)?
+            {
+                elution_groups.push(eg);
+            }
 
             // Start new group
             group_id += 1;
@@ -342,8 +352,10 @@ pub fn read_targets<T: AsRef<Path>>(
     }
 
     // Process the last group
-    if !current_group.is_empty() {
-        let eg = parse_precursor_group(group_id, naming, &current_group, &mut buffers)?;
+    if !current_group.is_empty()
+        && let ParsedGroup::Kept(eg) =
+            parse_precursor_group(group_id, naming, &current_group, &mut buffers, scope)?
+    {
         elution_groups.push(eg);
     }
 
@@ -401,7 +413,8 @@ fn parse_precursor_group(
     naming: Naming,
     rows: &[DiannLibraryRow],
     buffers: &mut ParsingBuffers,
-) -> Result<(OwnedTarget<IonAnnot>, PrecursorExtras), DiannPrecursorParsingError> {
+    scope: &mut LibraryScope,
+) -> Result<ParsedGroup<(OwnedTarget<IonAnnot>, PrecursorExtras)>, DiannPrecursorParsingError> {
     if rows.is_empty() {
         error!("Empty precursor group encountered on {id}");
         return Err(DiannPrecursorParsingError::Other);
@@ -415,6 +428,9 @@ fn parse_precursor_group(
     // or actual minutes - either way we convert to seconds here
     let rt_seconds = first_row.tr_recalibrated as f32 * 60.0;
     let precursor_mz = first_row.precursor_mz;
+    if !scope.admits_precursor(precursor_mz, Some(RtCoordinate::seconds(rt_seconds))) {
+        return Ok(ParsedGroup::Dropped);
+    }
     let precursor_charge: u8 =
         first_row
             .precursor_charge
@@ -517,12 +533,15 @@ fn parse_precursor_group(
         .try_build()
         .unwrap();
 
-    Ok((eg, precursor_extras))
+    Ok(ParsedGroup::Kept((eg, precursor_extras)))
 }
 
 /// Read a DIA-NN spectral library from a parquet file (DiaNN 2.2+ format)
+///
+/// Rows outside `scope`'s filter are dropped before their fragments are parsed.
 pub fn read_parquet_library_file<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, DiannReadingError> {
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -700,14 +719,16 @@ pub fn read_parquet_library_file<T: AsRef<Path>>(
 
         if is_new_precursor {
             // Parse the collected group
-            let eg = parse_precursor_group_from_parquet(
+            if let ParsedGroup::Kept(eg) = parse_precursor_group_from_parquet(
                 group_id,
                 naming,
                 &current_group_indices,
                 &columns,
                 &mut buffers,
-            )?;
-            elution_groups.push(eg);
+                scope,
+            )? {
+                elution_groups.push(eg);
+            }
 
             group_id += 1;
             current_group_indices.clear();
@@ -717,14 +738,16 @@ pub fn read_parquet_library_file<T: AsRef<Path>>(
     }
 
     // Process the last group
-    if !current_group_indices.is_empty() {
-        let eg = parse_precursor_group_from_parquet(
+    if !current_group_indices.is_empty()
+        && let ParsedGroup::Kept(eg) = parse_precursor_group_from_parquet(
             group_id,
             naming,
             &current_group_indices,
             &columns,
             &mut buffers,
-        )?;
+            scope,
+        )?
+    {
         elution_groups.push(eg);
     }
 
@@ -741,7 +764,8 @@ fn parse_precursor_group_from_parquet(
     indices: &[usize],
     columns: &ParquetColumnData,
     buffers: &mut ParsingBuffers,
-) -> Result<(OwnedTarget<IonAnnot>, PrecursorExtras), DiannPrecursorParsingError> {
+    scope: &mut LibraryScope,
+) -> Result<ParsedGroup<(OwnedTarget<IonAnnot>, PrecursorExtras)>, DiannPrecursorParsingError> {
     if indices.is_empty() {
         error!("Empty precursor group encountered on {id}");
         return Err(DiannPrecursorParsingError::Other);
@@ -753,6 +777,9 @@ fn parse_precursor_group_from_parquet(
     // RT is in minutes in parquet format, convert to seconds
     let rt_seconds = columns.rts[first_idx] * 60.0;
     let precursor_mz = columns.precursor_mzs[first_idx] as f64;
+    if !scope.admits_precursor(precursor_mz, Some(RtCoordinate::seconds(rt_seconds))) {
+        return Ok(ParsedGroup::Dropped);
+    }
     let precursor_charge: u8 = columns.precursor_charges[first_idx].try_into().map_err(
         |e: std::num::TryFromIntError| {
             error!("Failed to convert PrecursorCharge to u8: {:?}", e);
@@ -855,7 +882,7 @@ fn parse_precursor_group_from_parquet(
         .try_build()
         .unwrap();
 
-    Ok((eg, precursor_extras))
+    Ok(ParsedGroup::Kept((eg, precursor_extras)))
 }
 
 #[cfg(test)]
@@ -886,7 +913,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
 
         // Both named: the file's own names reach the targets.
         let ok = write(&with_names.replace("{second_id}", "AAAAAAALQAK2"));
-        let egs = read_targets(ok.path()).expect("a fully named library loads");
+        let egs = read_targets(ok.path(), &mut LibraryScope::default())
+            .expect("a fully named library loads");
         assert_eq!(egs.len(), 2);
         assert_eq!(egs[1].0.id(), SourceId::Text("AAAAAAALQAK2"));
 
@@ -894,7 +922,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
         let blank = write(&with_names.replace("{second_id}", ""));
         assert!(
             matches!(
-                read_targets(blank.path()),
+                read_targets(blank.path(), &mut LibraryScope::default()),
                 Err(DiannReadingError::PrecursorParsing(
                     DiannPrecursorParsingError::UnnamedPrecursor
                 ))
@@ -911,7 +939,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("tests")
             .join("diann_io_files")
             .join("sample_lib.txt");
-        let egs = read_targets(path).expect("reads");
+        let egs = read_targets(path, &mut LibraryScope::default()).expect("reads");
         assert_eq!(egs.len(), 2, "fixture should hold two precursors");
         for (i, (eg, _)) in egs.iter().enumerate() {
             assert_eq!(eg.id(), SourceId::Numeric(i as u64));
@@ -946,7 +974,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_lib.txt");
 
-        let result = read_targets(file_path);
+        let result = read_targets(file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read library file: {:?}",
@@ -988,7 +1016,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_lib.txt");
 
-        let mut elution_groups = read_targets(file_path).expect("Failed to read library");
+        let mut elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
         elution_groups.sort_by(|a, b| a.0.rt_seconds().partial_cmp(&b.0.rt_seconds()).unwrap());
 
         // More specific assertions if we can identify groups by ID or other means:
@@ -1027,7 +1056,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_lib.txt");
 
-        let _elution_groups = read_targets(file_path).expect("Failed to read library");
+        let _elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
         // TODO ... implement the actual assertions
     }
 
@@ -1047,7 +1077,8 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
         );
 
         // This test mainly checks that the name aliases wotk correctly
-        let _elution_groups = read_targets(file_path).expect("Failed to read library");
+        let _elution_groups =
+            read_targets(file_path, &mut LibraryScope::default()).expect("Failed to read library");
     }
 
     #[test]
@@ -1070,7 +1101,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("sample_pq_speclib.parquet");
 
-        let result = read_parquet_library_file(file_path);
+        let result = read_parquet_library_file(file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read parquet library file: {:?}",
@@ -1113,7 +1144,7 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
             .join("diann_io_files")
             .join("carafe_pq_speclib.parquet");
 
-        let result = read_parquet_library_file(file_path);
+        let result = read_parquet_library_file(file_path, &mut LibraryScope::default());
         assert!(
             result.is_ok(),
             "Failed to read Carafe parquet library file: {:?}",

@@ -291,13 +291,20 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
     /// before it pushes a row or any of the row's sidecar values. A source
     /// that applied the filter upstream (a prediction cut to the range) only
     /// records it here.
+    pub fn with_precursor_filter(self, filter: PrecursorFilter) -> Self {
+        self.with_scope(LibraryScope::new(filter))
+    }
+
+    /// Take over `scope`, which a reader already decided its rows with
+    /// ([`LibraryScope::admits_precursor`]) before it built any: every row
+    /// pushed from here on was admitted by it.
     ///
     /// # Panics
     /// When rows were already pushed: they would have bypassed the filter.
-    pub fn with_precursor_filter(mut self, filter: PrecursorFilter) -> Self {
-        assert_eq!(self.inner.n_rows(), 0, "set the filter before any row");
-        assert_eq!(self.inner.scope.rows_dropped, 0);
-        self.inner.scope.filter = filter;
+    pub fn with_scope(mut self, scope: LibraryScope) -> Self {
+        assert_eq!(self.inner.n_rows(), 0, "set the scope before any row");
+        assert_eq!(self.inner.scope, LibraryScope::default());
+        self.inner.scope = scope;
         self
     }
 
@@ -309,26 +316,13 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
         self
     }
 
-    /// Whether a row with this monoisotopic precursor m/z passes the filter.
-    /// A rejected row is counted as dropped and its library RT still widens
-    /// the library's RT extent, so call it once per row and push only on
-    /// `true`.
+    /// [`LibraryScope::admits_precursor`] on this arena's scope.
     pub fn admits_precursor(
         &mut self,
         precursor_mz: f64,
         rt: Option<crate::models::RtCoordinate<'_>>,
     ) -> bool {
-        let scope = &mut self.inner.scope;
-        let admitted = scope.filter.admits(precursor_mz);
-        if !admitted {
-            assert_ne!(scope.filter, PrecursorFilter::Unrestricted);
-            scope.rows_dropped += 1;
-            // An admitted row is covered when it is pushed.
-            if let Some(rt) = rt {
-                scope.cover_rt(rt.value.0);
-            }
-        }
-        admitted
+        self.inner.scope.admits_precursor(precursor_mz, rt)
     }
 
     pub fn push_row(&mut self, row: Row<'_, L>) {

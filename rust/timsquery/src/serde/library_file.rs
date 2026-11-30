@@ -32,6 +32,7 @@ use crate::models::capabilities::{
     LoadPolicy,
 };
 use crate::models::{
+    LibraryScope,
     Row,
     SourceIdError,
     TargetBuildError,
@@ -96,6 +97,32 @@ impl ElutionGroupCollection {
         match self {
             ElutionGroupCollection::StringLabels(egs, _) => egs.len(),
             ElutionGroupCollection::MzpafLabels(egs, _) => egs.len(),
+        }
+    }
+
+    /// Keep only the groups `scope` admits. JSON deserializes the whole file
+    /// before any group can be decided, so this is as early as its rows can
+    /// be dropped; extras, when present, are dropped with their groups.
+    fn retain_admitted(&mut self, scope: &mut LibraryScope) {
+        fn retain<T: crate::KeyLike>(
+            egs: &mut Vec<OwnedTarget<T>>,
+            extras: &mut Option<Vec<PrecursorExtras>>,
+            scope: &mut LibraryScope,
+        ) {
+            let keep: Vec<bool> = egs
+                .iter()
+                .map(|eg| scope.admits_precursor(eg.precursor_mz(), eg.rt()))
+                .collect();
+            let mut kept = keep.iter();
+            egs.retain(|_| *kept.next().expect("one decision per group"));
+            if let Some(extras) = extras {
+                let mut kept = keep.iter();
+                extras.retain(|_| *kept.next().expect("one decision per group"));
+            }
+        }
+        match self {
+            Self::StringLabels(egs, extras) => retain(egs, extras, scope),
+            Self::MzpafLabels(egs, extras) => retain(egs, extras, scope),
         }
     }
 
@@ -205,6 +232,7 @@ impl TargetTable {
     /// modified sequence.
     fn mzpaf_with_intensities(
         policy: LoadPolicy,
+        scope: LibraryScope,
         egs: Vec<OwnedTarget<IonAnnot>>,
         rows: Vec<PrecursorExtras>,
     ) -> Result<Self, TargetReadingError> {
@@ -217,18 +245,13 @@ impl TargetTable {
         }
 
         let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
-            .with_precursor_filter(policy.precursor);
+            .with_scope(scope);
         let mut frag_intens: Vec<f32> = Vec::new();
 
         for (eg, row) in egs.iter().zip(rows) {
-            // The one filter point for every format that reaches the arena
-            // through this adapter. Dropping a shipped decoy here rather than
-            // after sealing means its fragments are never parsed and the
-            // arena's own `MassShift` downgrade never sees it.
+            // Dropping a shipped decoy here rather than after sealing means
+            // the arena's own `MassShift` downgrade never sees it.
             if !policy.decoys.accepts(row.is_decoy) {
-                continue;
-            }
-            if !geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
                 continue;
             }
             // Reference intensities keyed by fragment label (see fn docs).
@@ -279,6 +302,9 @@ impl TargetTable {
     /// [`TargetTable::Str`]. Integer-labelled groups have no arena variant (no
     /// live consumer) and are rejected.
     ///
+    /// Every group in `egc` was already admitted by `scope`, which the reader
+    /// decided its rows with before building them; the arena takes it over.
+    ///
     /// When the reader supplied per-precursor extras (DIA-NN/Skyline/
     /// Spectronaut all carry `relative_intensities`, `modified`/`stripped`
     /// sequences and an `is_decoy` flag), the reference intensities are threaded
@@ -290,19 +316,17 @@ impl TargetTable {
     fn from_elution_groups(
         egc: ElutionGroupCollection,
         policy: LoadPolicy,
+        scope: LibraryScope,
     ) -> Result<Self, TargetReadingError> {
         match egc {
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)) => {
-                Self::mzpaf_with_intensities(policy, egs, extras)
+                Self::mzpaf_with_intensities(policy, scope, egs, extras)
             }
             ElutionGroupCollection::MzpafLabels(egs, None) => {
                 let mut geom =
                     TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
-                        .with_precursor_filter(policy.precursor);
+                        .with_scope(scope);
                 for eg in &egs {
-                    if !geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
-                        continue;
-                    }
                     let frags: Vec<(IonAnnot, f64)> =
                         eg.iter_fragments().map(|(l, mz)| (*l, mz)).collect();
                     geom.push_row(Row {
@@ -332,11 +356,8 @@ impl TargetTable {
                 let mut geom = TargetColumnsBuilder::with_capabilities(
                     TargetCapabilities::default_unlabeled(),
                 )
-                .with_precursor_filter(policy.precursor);
+                .with_scope(scope);
                 for eg in &egs {
-                    if !geom.admits_precursor(eg.precursor_mz(), eg.rt()) {
-                        continue;
-                    }
                     let frags: Vec<(Arc<str>, f64)> = eg
                         .iter_fragments()
                         .map(|(l, mz)| (Arc::<str>::from(l.as_str()), mz))
@@ -393,7 +414,8 @@ impl LibraryReader for DiannParquetReader {
     }
 
     fn read(&self, path: &Path, policy: LoadPolicy) -> Result<TargetTable, TargetReadingError> {
-        let egs = read_diann_parquet(path).map_err(|e| {
+        let mut scope = LibraryScope::new(policy.precursor);
+        let egs = read_diann_parquet(path, &mut scope).map_err(|e| {
             warn!("Failed to read DIA-NN parquet library file: {:?}", e);
             TargetReadingError::UnableToParseElutionGroups
         })?;
@@ -401,6 +423,7 @@ impl LibraryReader for DiannParquetReader {
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
             policy,
+            scope,
         )
     }
 }
@@ -415,7 +438,8 @@ impl LibraryReader for DiannTsvReader {
     }
 
     fn read(&self, path: &Path, policy: LoadPolicy) -> Result<TargetTable, TargetReadingError> {
-        let egs = read_diann_tsv(path).map_err(|e| {
+        let mut scope = LibraryScope::new(policy.precursor);
+        let egs = read_diann_tsv(path, &mut scope).map_err(|e| {
             warn!("Failed to read DIA-NN TSV library file: {:?}", e);
             TargetReadingError::UnableToParseElutionGroups
         })?;
@@ -423,6 +447,7 @@ impl LibraryReader for DiannTsvReader {
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
             policy,
+            scope,
         )
     }
 }
@@ -437,7 +462,8 @@ impl LibraryReader for SpectronautReader {
     }
 
     fn read(&self, path: &Path, policy: LoadPolicy) -> Result<TargetTable, TargetReadingError> {
-        let egs = read_spectronaut_tsv(path).map_err(|e| {
+        let mut scope = LibraryScope::new(policy.precursor);
+        let egs = read_spectronaut_tsv(path, &mut scope).map_err(|e| {
             warn!("Failed to read Spectronaut TSV library file: {:?}", e);
             TargetReadingError::UnableToParseElutionGroups
         })?;
@@ -445,6 +471,7 @@ impl LibraryReader for SpectronautReader {
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
             policy,
+            scope,
         )
     }
 }
@@ -459,7 +486,8 @@ impl LibraryReader for SkylineReader {
     }
 
     fn read(&self, path: &Path, policy: LoadPolicy) -> Result<TargetTable, TargetReadingError> {
-        let egs = read_skyline_csv(path).map_err(|e| {
+        let mut scope = LibraryScope::new(policy.precursor);
+        let egs = read_skyline_csv(path, &mut scope).map_err(|e| {
             warn!("Failed to read Skyline transition list: {:?}", e);
             TargetReadingError::UnableToParseElutionGroups
         })?;
@@ -467,6 +495,7 @@ impl LibraryReader for SkylineReader {
         TargetTable::from_elution_groups(
             ElutionGroupCollection::MzpafLabels(egs, Some(extras)),
             policy,
+            scope,
         )
     }
 }
@@ -572,7 +601,11 @@ pub fn read_targets_with<T: AsRef<Path>>(
     // got further, since a `.speclib` desync says more than "not valid JSON".
     info!("Dispatching library read to json (terminal)");
     match ElutionGroupCollection::try_read_json(path) {
-        Ok(egs) => TargetTable::from_elution_groups(egs, policy),
+        Ok(mut egs) => {
+            let mut scope = LibraryScope::new(policy.precursor);
+            egs.retain_admitted(&mut scope);
+            TargetTable::from_elution_groups(egs, policy, scope)
+        }
         Err(e) => Err(last_err.unwrap_or(e)),
     }
 }
@@ -738,5 +771,118 @@ mod tests {
             "GREEWESAALQNANTK3"
         );
         assert_eq!(arena_ids(&fixture("carafe_pq_speclib.parquet"))[0], "0");
+    }
+
+    /// A filter keeping only `mz` (a plain mono range; no padding).
+    fn only(mz: f64) -> crate::models::capabilities::LoadPolicy {
+        crate::models::capabilities::LoadPolicy {
+            precursor: crate::models::PrecursorFilter::Within(
+                crate::utils::TupleRange::try_new(mz, mz).unwrap(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    /// `fixture` with `charge_column` set to an out-of-range 999 on every row
+    /// of every precursor but the first, so those precursors cannot be built.
+    /// Returns the copy and the first precursor's m/z.
+    fn other_precursors_broken(
+        fixture: &Path,
+        delimiter: char,
+        mz_column: &str,
+        charge_column: &str,
+    ) -> (tempfile::TempDir, PathBuf, f64) {
+        let text = std::fs::read_to_string(fixture).unwrap();
+        let mut lines = text.lines();
+        let header = lines.next().unwrap();
+        let columns: Vec<&str> = header.split(delimiter).collect();
+        let at = |name: &str| columns.iter().position(|c| *c == name).unwrap();
+        let (mz_at, charge_at) = (at(mz_column), at(charge_column));
+        let mut kept_mz = None;
+        let mut out = vec![header.to_owned()];
+        for line in lines.filter(|line| !line.is_empty()) {
+            let mut cells: Vec<String> = line.split(delimiter).map(str::to_owned).collect();
+            let mz = cells[mz_at].clone();
+            if *kept_mz.get_or_insert_with(|| mz.clone()) != mz {
+                cells[charge_at] = "999".to_owned();
+            }
+            out.push(cells.join(&delimiter.to_string()));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(fixture.file_name().unwrap());
+        std::fs::write(&path, out.join("\n") + "\n").unwrap();
+        (dir, path, kept_mz.unwrap().parse().unwrap())
+    }
+
+    /// A precursor outside the filter is decided on its m/z before its
+    /// fragments are parsed: its invalid fragment charge fails the unfiltered
+    /// load and never reaches the filtered one.
+    #[test]
+    fn text_readers_drop_rows_before_parsing_their_fragments() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+        for (fixture, delimiter, mz_column, charge_column) in [
+            (
+                "diann_io_files/sample_lib.txt",
+                '\t',
+                "PrecursorMz",
+                "FragmentCharge",
+            ),
+            (
+                "spectronaut_io_files/sample_lib.tsv",
+                '\t',
+                "PrecursorMz",
+                "FragmentCharge",
+            ),
+            (
+                "skyline_io_files/sample_transition_list.csv",
+                ',',
+                "Precursor Mz",
+                "Product Charge",
+            ),
+        ] {
+            let (_dir, path, kept_mz) =
+                other_precursors_broken(&root.join(fixture), delimiter, mz_column, charge_column);
+            assert!(
+                super::read_targets(&path).is_err(),
+                "{fixture}: the broken rows fail an unfiltered load"
+            );
+            let super::TargetTable::Mzpaf { geom, .. } =
+                super::read_targets_with(&path, only(kept_mz)).expect(fixture)
+            else {
+                panic!("{fixture}: ion-annotated");
+            };
+            assert!(geom.n_rows() > 0, "{fixture}");
+            assert!(
+                geom.rows().all(|row| geom.precursor_mz(row) == kept_mz),
+                "{fixture}"
+            );
+            assert!(geom.scope().rows_dropped > 0, "{fixture}");
+        }
+    }
+
+    /// JSON is deserialized whole, so its rows are dropped right after, before
+    /// any reaches the arena.
+    #[test]
+    fn json_rows_outside_the_filter_never_reach_the_arena() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("targets.json");
+        let entry = |id: u64, mz: f64| {
+            serde_json::json!({"id": id, "mobility": 0.8, "rt_seconds": 120.0,
+                "precursor_mz": mz, "precursor_charge": 2, "fragments": [300.0],
+                "fragment_labels": ["y3"], "precursor_labels": [0]})
+        };
+        std::fs::write(
+            &path,
+            serde_json::to_string(&[entry(1, 500.0), entry(2, 900.0)]).unwrap(),
+        )
+        .unwrap();
+        let super::TargetTable::Mzpaf { geom, .. } =
+            super::read_targets_with(&path, only(500.0)).unwrap()
+        else {
+            panic!("ion-annotated");
+        };
+        let ids: Vec<String> = geom.rows().map(|r| geom.output_id(r).to_string()).collect();
+        assert_eq!(ids, ["1"]);
+        assert_eq!(geom.scope().rows_dropped, 1);
     }
 }

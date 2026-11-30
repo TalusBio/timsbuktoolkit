@@ -110,6 +110,35 @@ pub struct LibraryScope {
 }
 
 impl LibraryScope {
+    /// A scope that reads rows through `filter`, with nothing seen yet.
+    pub fn new(filter: PrecursorFilter) -> Self {
+        Self {
+            filter,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a row with this monoisotopic precursor m/z passes the filter:
+    /// the one place a load decides on a row. A rejected row is counted as
+    /// dropped and its library RT still widens the RT extent (an admitted
+    /// row's is covered when it is pushed), so a reader calls it once per row,
+    /// before building any of the row, and keeps the row only on `true`.
+    pub fn admits_precursor(
+        &mut self,
+        precursor_mz: f64,
+        rt: Option<crate::models::RtCoordinate<'_>>,
+    ) -> bool {
+        let admitted = self.filter.admits(precursor_mz);
+        if !admitted {
+            assert_ne!(self.filter, PrecursorFilter::Unrestricted);
+            self.rows_dropped += 1;
+            if let Some(rt) = rt {
+                self.cover_rt(rt.value.0);
+            }
+        }
+        admitted
+    }
+
     /// Widen the RT extent to cover `rt`. Non-finite values are skipped: the
     /// arena rejects them at seal, and they bound nothing.
     pub fn cover_rt(&mut self, rt: f32) {

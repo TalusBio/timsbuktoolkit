@@ -1,3 +1,4 @@
+use super::ParsedGroup;
 use super::precursor_extras::PrecursorExtras;
 use crate::OwnedTarget;
 use crate::ion::{
@@ -5,6 +6,7 @@ use crate::ion::{
     IonParsingError,
     UnknownIonCounter,
 };
+use crate::models::LibraryScope;
 use serde::{
     Deserialize,
     Deserializer,
@@ -227,8 +229,10 @@ struct ParsingBuffers {
     fragment_labels: Vec<IonAnnot>,
 }
 
+/// Rows outside `scope`'s filter are dropped before their fragments are parsed.
 pub fn read_targets<T: AsRef<Path>>(
     file: T,
+    scope: &mut LibraryScope,
 ) -> Result<Vec<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SkylineReadingError> {
     let file_handle = std::fs::File::open(file.as_ref())?;
 
@@ -258,9 +262,13 @@ pub fn read_targets<T: AsRef<Path>>(
         if let Some(last_row) = current_group.first()
             && !row.is_same_precursor(last_row)
         {
-            if let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)? {
-                elution_groups.push(eg);
-                group_id += 1;
+            match parse_precursor_group(group_id, &current_group, &mut buffers, scope)? {
+                ParsedGroup::Kept(eg) => {
+                    elution_groups.push(eg);
+                    group_id += 1;
+                }
+                ParsedGroup::Dropped => group_id += 1,
+                ParsedGroup::Skipped => {}
             }
             current_group.clear();
         }
@@ -269,7 +277,8 @@ pub fn read_targets<T: AsRef<Path>>(
     }
 
     if !current_group.is_empty()
-        && let Some(eg) = parse_precursor_group(group_id, &current_group, &mut buffers)?
+        && let ParsedGroup::Kept(eg) =
+            parse_precursor_group(group_id, &current_group, &mut buffers, scope)?
     {
         elution_groups.push(eg);
     }
@@ -282,7 +291,8 @@ fn parse_precursor_group(
     id: u64,
     rows: &[SkylineLibraryRow],
     buffers: &mut ParsingBuffers,
-) -> Result<Option<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SkylinePrecursorParsingError> {
+    scope: &mut LibraryScope,
+) -> Result<ParsedGroup<(OwnedTarget<IonAnnot>, PrecursorExtras)>, SkylinePrecursorParsingError> {
     if rows.is_empty() {
         error!("Empty precursor group encountered on {id}");
         return Err(SkylinePrecursorParsingError::Other);
@@ -299,11 +309,15 @@ fn parse_precursor_group(
             "Skyline precursor group {} has no product-ion rows; skipping",
             id
         );
-        return Ok(None);
+        return Ok(ParsedGroup::Skipped);
     }
 
     let first_row = &rows[0];
     let precursor_mz = first_row.precursor_mz;
+    // Skyline transition lists carry no RT, so a dropped row widens nothing.
+    if !scope.admits_precursor(precursor_mz, None) {
+        return Ok(ParsedGroup::Dropped);
+    }
     let precursor_charge: u8 =
         first_row
             .precursor_charge
@@ -402,7 +416,7 @@ fn parse_precursor_group(
         is_decoy
     );
 
-    Ok(Some((eg, precursor_extras)))
+    Ok(ParsedGroup::Kept((eg, precursor_extras)))
 }
 
 #[cfg(test)]
@@ -458,7 +472,8 @@ mod tests {
 
     #[test]
     fn test_read_targets() {
-        let elution_groups = read_targets(fixture_path()).expect("Failed to read Skyline library");
+        let elution_groups = read_targets(fixture_path(), &mut LibraryScope::default())
+            .expect("Failed to read Skyline library");
 
         // Fixture has 14 distinct PRTC peptides
         assert_eq!(elution_groups.len(), 14, "Expected 14 elution groups");
@@ -491,7 +506,8 @@ mod tests {
 
     #[test]
     fn test_precursor_isotope_rows_are_skipped() {
-        let elution_groups = read_targets(fixture_path()).expect("Failed to read library");
+        let elution_groups = read_targets(fixture_path(), &mut LibraryScope::default())
+            .expect("Failed to read library");
 
         // SSAAPPPPPR has 3 precursor rows + 4 y fragments in the fixture
         let ssaa = elution_groups
@@ -508,7 +524,8 @@ mod tests {
     #[test]
     fn test_library_intensity_na_handling() {
         // All intensities in the fixture are #N/A -> default to 1.0
-        let elution_groups = read_targets(fixture_path()).expect("Failed to read library");
+        let elution_groups = read_targets(fixture_path(), &mut LibraryScope::default())
+            .expect("Failed to read library");
         for (_, extras) in &elution_groups {
             for (_lab, intensity) in &extras.relative_intensities {
                 assert!(
