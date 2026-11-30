@@ -352,6 +352,7 @@ impl<'a> PrecursorTrace<'a> {
         if self.selection.requests.is_empty() {
             output.write_record(TRACE_COLUMNS)?;
         }
+        let mut group_ids = HashMap::with_capacity(self.selection.keys.len());
         for request in &self.selection.requests {
             // A peptide/charge may match multiple rows. Prefer targets, then
             // the furthest progress, then the highest main score.
@@ -402,12 +403,17 @@ impl<'a> PrecursorTrace<'a> {
                 let (last_stage, dropped_stage, reason, lost_competition, winner) =
                     fate(phase3, end, raw);
                 let rt = phase3.rt_window;
-                let elution_group_id = u64::try_from(groups.len()).expect("group count fits u64");
-                groups.push(elution_group(
-                    &library.item_at(*flat),
-                    elution_group_id,
-                    phase3.apex_rt_seconds,
-                ));
+                // A stored decoy requested on its own and paired with its target is
+                // written twice; it keeps one group.
+                let elution_group_id = *group_ids.entry(*flat).or_insert_with(|| {
+                    let id = u64::try_from(groups.len()).expect("group count fits u64");
+                    groups.push(elution_group(
+                        &library.item_at(*flat),
+                        id,
+                        phase3.apex_rt_seconds,
+                    ));
+                    id
+                });
                 output.serialize(TraceRow {
                     elution_group_id: Some(elution_group_id),
                     in_library: "y",
