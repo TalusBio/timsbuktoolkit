@@ -32,11 +32,14 @@ use sha2::{
 };
 use tempfile::NamedTempFile;
 
+use crate::models::RtAxis;
+
 use super::{
     AnalyteTarget,
     AttributeValue,
     EXPERIMENTAL_PRECURSOR_MZ,
     ISOLATION_WINDOW_TARGET_MZ,
+    LIBRARY_RT_RANGE,
     MSSPECULATOR_DECOY_GROUP,
     MzSpecLibLibrary,
     ParamValue,
@@ -48,7 +51,10 @@ use super::{
     explicit_precursor_mz,
     is_gzip,
     ms_accession,
+    normalized_rt_axis,
     ontologies,
+    record_rt,
+    recorded_rt_ranges,
     subsumes_decoy,
 };
 
@@ -101,6 +107,8 @@ pub enum FilterLibraryError {
     DanglingRelatedKey { key: u32, related_key: u32 },
     #[error("unsupported spectrum key reference: {0}")]
     UnsupportedKeyReference(&'static str),
+    #[error("mzSpecLib header: {0}")]
+    Header(String),
     #[error("mzSpecLib parse error: {0}")]
     Parse(#[from] RecordError),
     #[error("decoy group index: {0}")]
@@ -111,6 +119,11 @@ pub enum FilterLibraryError {
 
 /// Stream mzSpecLib text to a temporary file and publish it after all groups pass validation.
 /// Provenance hashes the source file's exact bytes, including compression if present.
+///
+/// The output header records the applied range and the library-RT extent of every spectrum
+/// read, kept or not, widened by any extent the input already recorded. That extent is known
+/// only after the last spectrum, so the spectra are staged first and the header is written in
+/// front of them: as its own gzip member when the input is gzipped.
 ///
 /// # Errors
 /// Returns an error for unsupported input, a split group, or a read/write failure.
@@ -155,7 +168,6 @@ pub fn filter_mzspeclib(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut staged = NamedTempFile::new_in(output_dir)?;
     let mut parser = MzSpecLibLibrary::open(
         io::Cursor::new(prefix.text.as_bytes()).chain(decoded),
         Some(input.to_path_buf()),
@@ -166,6 +178,7 @@ pub fn filter_mzspeclib(
     for set in header.attribute_sets() {
         reject_key_references(set.attributes(), false)?;
     }
+    // Two new groups: the range, then the RT extent.
     let group = header
         .attributes()
         .iter()
@@ -174,16 +187,21 @@ pub fn filter_mzspeclib(
         .max()
         .unwrap_or(0)
         .checked_add(1)
-        .filter(|group| u32::try_from(*group).is_ok())
+        .filter(|group| {
+            group
+                .checked_add(1)
+                .is_some_and(|last| u32::try_from(last).is_ok())
+        })
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "no free library attribute group",
             )
         })?;
+    let recorded = recorded_rt_ranges(header).map_err(FilterLibraryError::Header)?;
     let index_file = NamedTempFile::new_in(output_dir)?;
-    let filter = |writer: &mut dyn Write| {
-        prefix.write(writer, group, range, &fingerprint)?;
+    let mut spectra = NamedTempFile::new_in(output_dir)?;
+    let (counts, seen_rt_range) = encoded(spectra.as_file_mut(), gzip, |writer| {
         filter_records(
             &mut parser,
             writer,
@@ -193,22 +211,48 @@ pub fn filter_mzspeclib(
             range,
             progress,
         )
-    };
-    let counts = {
-        let mut buffered = BufWriter::with_capacity(BUFFER_BYTES, staged.as_file_mut());
-        if gzip {
-            let mut writer = GzEncoder::new(buffered, Compression::fast());
-            let counts = filter(&mut writer)?;
-            writer.finish()?.flush()?;
-            counts
-        } else {
-            let counts = filter(&mut buffered)?;
-            buffered.flush()?;
-            counts
-        }
-    };
+    })?;
+    let library_rt_range = recorded
+        .iter()
+        .map(|recorded| recorded.range)
+        .chain(seen_rt_range)
+        .reduce(|(lo, hi), (lower, upper)| (lo.min(lower), hi.max(upper)));
+    let replaced: Vec<u64> = recorded.iter().map(|recorded| recorded.group).collect();
+    let mut staged = NamedTempFile::new_in(output_dir)?;
+    encoded(staged.as_file_mut(), gzip, |writer| {
+        prefix.write(
+            writer,
+            group,
+            range,
+            &fingerprint,
+            library_rt_range,
+            &replaced,
+        )?;
+        Ok(())
+    })?;
+    spectra.rewind()?;
+    io::copy(spectra.as_file_mut(), staged.as_file_mut())?;
     staged.persist(output).map_err(|error| error.error)?;
     Ok(counts)
+}
+
+/// Run `write` against `file`, gzip-encoded as one member when `gzip`, then flush.
+fn encoded<T>(
+    file: &mut File,
+    gzip: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<T, FilterLibraryError>,
+) -> Result<T, FilterLibraryError> {
+    let mut buffered = BufWriter::with_capacity(BUFFER_BYTES, file);
+    let written = if gzip {
+        let mut writer = GzEncoder::new(&mut buffered, Compression::fast());
+        let written = write(&mut writer)?;
+        writer.finish()?;
+        written
+    } else {
+        write(&mut buffered)?
+    };
+    buffered.flush()?;
+    Ok(written)
 }
 
 struct HeaderPrefix {
@@ -269,12 +313,18 @@ fn read_header(reader: &mut impl BufRead) -> Result<HeaderPrefix, FilterLibraryE
 }
 
 impl HeaderPrefix {
+    /// The input header with the range appended as attribute group `group`
+    /// and `library_rt_range`, when known, as group `group + 1`. The groups in
+    /// `replaced` held the input's recorded RT extents, which the new one
+    /// covers, so they are left out.
     fn write(
         &self,
         writer: &mut dyn Write,
         group: u64,
         range: PrecursorMzRange,
         fingerprint: &str,
+        library_rt_range: Option<(f32, f32)>,
+        replaced: &[u64],
     ) -> io::Result<()> {
         let (library, sets) = self.text[..self.header_end].split_at(self.attribute_end);
         let newline = if library.starts_with("<mzSpecLib>\r\n") {
@@ -282,6 +332,11 @@ impl HeaderPrefix {
         } else {
             "\n"
         };
+        let replaced: Vec<String> = replaced.iter().map(|group| format!("[{group}]")).collect();
+        let library: String = library
+            .split_inclusive('\n')
+            .filter(|line| !replaced.iter().any(|tag| line.starts_with(tag.as_str())))
+            .collect();
         writer.write_all(library.as_bytes())?;
         if !library.ends_with('\n') {
             writer.write_all(newline.as_bytes())?;
@@ -292,6 +347,14 @@ impl HeaderPrefix {
              [{group}]MS:1003276|other attribute value={}:{} source_sha256={fingerprint}{newline}",
             range.lower, range.upper,
         )?;
+        if let Some((lower, upper)) = library_rt_range {
+            let group = group + 1;
+            write!(
+                writer,
+                "[{group}]MS:1003275|other attribute name={LIBRARY_RT_RANGE}{newline}\
+                 [{group}]MS:1003276|other attribute value={lower}:{upper}{newline}",
+            )?;
+        }
         writer.write_all(sets.as_bytes())
     }
 }
@@ -304,7 +367,7 @@ fn filter_records(
     first_tag_bytes: usize,
     range: PrecursorMzRange,
     mut progress: impl FnMut(FilterCounts),
-) -> Result<FilterCounts, FilterLibraryError> {
+) -> Result<(FilterCounts, Option<(f32, f32)>), FilterLibraryError> {
     let mut index = Connection::open(index_path)?;
     index.execute_batch(
         "PRAGMA journal_mode=OFF;
@@ -324,9 +387,11 @@ fn filter_records(
         "INSERT INTO groups VALUES (?1, ?2) ON CONFLICT (id) DO UPDATE SET
          kept = excluded.kept WHERE groups.kept = excluded.kept",
     )?;
+    let normalized_axis = normalized_rt_axis(parser.header());
     let mut reader = parser.reader();
     let mut frame = reader.empty_frame();
     let mut counts = FilterCounts::default();
+    let mut rt_range: Option<(f32, f32)> = None;
     loop {
         // The parser buffers the full first tag and the prefix of each later tag.
         // Allow a prefix of lookahead, then check the frame without that prefix.
@@ -351,7 +416,11 @@ fn filter_records(
             mz,
             direct_group,
             related_key,
-        } = spectrum_filter_fields(record, key)?;
+            rt,
+        } = spectrum_filter_fields(record, key, &normalized_axis)?;
+        if let Some(rt) = rt {
+            rt_range = Some(rt_range.map_or((rt, rt), |(lo, hi)| (lo.min(rt), hi.max(rt))));
+        }
         let kept = (range.lower..=range.upper).contains(&mz);
         let group = direct_group.or_else(|| related_key.map(u64::from));
         spectrum_insert
@@ -386,7 +455,7 @@ fn filter_records(
     drop(link_insert);
     validate_related_groups(&transaction)?;
     transaction.commit()?;
-    Ok(counts)
+    Ok((counts, rt_range))
 }
 
 fn validate_related_groups(index: &Connection) -> Result<(), FilterLibraryError> {
@@ -430,11 +499,14 @@ struct SpectrumFields {
     mz: f64,
     direct_group: Option<u64>,
     related_key: Option<u32>,
+    /// The library RT the search reader would store for this spectrum.
+    rt: Option<f32>,
 }
 
 fn spectrum_filter_fields(
     record: &SpectrumRecord<'_>,
     key: u32,
+    normalized_axis: &RtAxis,
 ) -> Result<SpectrumFields, FilterLibraryError> {
     let attrs = record.attributes()?;
     reject_key_references(attrs, true)?;
@@ -512,10 +584,14 @@ fn spectrum_filter_fields(
             }
         }
     }
+    let rt = record_rt(record, normalized_axis)
+        .map_err(|error| spectrum_error(key, format!("{error:?}")))?
+        .map(|rt| rt.value.0);
     Ok(SpectrumFields {
         mz,
         direct_group,
         related_key,
+        rt,
     })
 }
 

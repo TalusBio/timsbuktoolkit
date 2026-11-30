@@ -29,8 +29,8 @@ pub use capabilities::{
     TargetCapabilities,
 };
 pub use precursor_filter::{
+    LibraryScope,
     PrecursorFilter,
-    PrecursorFilterOutcome,
     precursor_in_fragmented_range,
 };
 pub use query_handle::{

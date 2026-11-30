@@ -101,13 +101,50 @@ impl PrecursorFilter {
     }
 }
 
-/// What a filtered load dropped, carried by the sealed arena so the caller can
-/// report it.
+/// What a load kept of its library, and what the whole library spans.
+///
+/// Carried by the sealed arena. `library_rt_range` covers every row the load
+/// saw, kept or dropped, so anything sized by the library's RT extent (Phase 1
+/// calibrant bands, convergence sampling) is the same whichever filter the rows
+/// were read through.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct PrecursorFilterOutcome {
+pub struct LibraryScope {
     pub filter: PrecursorFilter,
     /// Rows the filter rejected. Zero under [`PrecursorFilter::Unrestricted`].
     pub rows_dropped: u64,
+    /// Finite library-RT extent over every row seen, admitted or dropped,
+    /// widened by any range the file recorded for the library it was cut
+    /// from. `None` when no row carried a library RT.
+    pub library_rt_range: Option<(f32, f32)>,
+}
+
+impl LibraryScope {
+    /// Widen the RT extent to cover `rt`. Non-finite values are skipped: the
+    /// arena rejects them at seal, and they bound nothing.
+    pub fn cover_rt(&mut self, rt: f32) {
+        if !rt.is_finite() {
+            return;
+        }
+        self.cover_rt_range((rt, rt));
+    }
+
+    /// Widen the RT extent to cover an ordered range.
+    pub fn cover_rt_range(&mut self, (lower, upper): (f32, f32)) {
+        assert!(lower <= upper, "lower={lower} upper={upper}");
+        self.library_rt_range = Some(match self.library_rt_range {
+            Some((lo, hi)) => (lo.min(lower), hi.max(upper)),
+            None => (lower, upper),
+        });
+    }
+
+    /// Fold a shard read through the same filter into this one.
+    pub fn merge(&mut self, other: Self) {
+        assert_eq!(self.filter, other.filter);
+        self.rows_dropped += other.rows_dropped;
+        if let Some(range) = other.library_rt_range {
+            self.cover_rt_range(range);
+        }
+    }
 }
 
 #[cfg(test)]

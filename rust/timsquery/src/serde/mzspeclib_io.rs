@@ -141,6 +141,50 @@ const EXPERIMENTAL_PRECURSOR_MZ: mzcv::Curie = mzcv::curie!(MS:1003208);
 const ISOLATION_WINDOW_TARGET_MZ: mzcv::Curie = mzcv::curie!(MS:1000827);
 const RELATED_SPECTRUM_KEYS: mzcv::Curie = mzcv::curie!(MS:1003259);
 
+/// Library attribute (a `MS:1003275|other attribute name` /
+/// `MS:1003276|other attribute value` pair) holding `LO:HI`, the library-RT
+/// extent of the full library a filtered file was cut from, on the axis this
+/// reader stores. [`filter_mzspeclib`] writes it; the reader starts the arena's
+/// RT extent from it, so a filtered file spans what the full one does.
+const LIBRARY_RT_RANGE: &str = "timsseek:library_rt_range";
+
+/// One recorded [`LIBRARY_RT_RANGE`] and the attribute group holding it.
+struct RecordedRtRange {
+    group: u64,
+    range: (f32, f32),
+}
+
+/// Every recorded [`LIBRARY_RT_RANGE`] in the header.
+fn recorded_rt_ranges(header: HeaderView<'_>) -> Result<Vec<RecordedRtRange>, String> {
+    header
+        .attributes()
+        .by_accession(mzcv::curie!(MS:1003275))
+        .filter(|attr| attr.raw_value() == LIBRARY_RT_RANGE)
+        .map(|attr| {
+            let group = attr
+                .group_id()
+                .ok_or_else(|| format!("{LIBRARY_RT_RANGE} has no attribute group"))?;
+            let value = attr
+                .group()
+                .and_then(|group| group.by_accession(mzcv::curie!(MS:1003276)).next())
+                .ok_or_else(|| format!("{LIBRARY_RT_RANGE} has no value"))?;
+            let range = parse_rt_range(value.raw_value()).ok_or_else(|| {
+                format!("{LIBRARY_RT_RANGE} {:?} is not LO:HI", value.raw_value())
+            })?;
+            Ok(RecordedRtRange {
+                group: group.number(),
+                range,
+            })
+        })
+        .collect()
+}
+
+fn parse_rt_range(text: &str) -> Option<(f32, f32)> {
+    let (lower, upper) = text.split_once(':')?;
+    let (lower, upper): (f32, f32) = (lower.parse().ok()?, upper.parse().ok()?);
+    (lower.is_finite() && upper.is_finite() && lower <= upper).then_some((lower, upper))
+}
+
 mod filter;
 pub use filter::{
     FilterCounts,
@@ -250,6 +294,11 @@ fn read_counting_degradation(
 
     let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann())
         .with_precursor_filter(policy.precursor);
+    for RecordedRtRange { range, .. } in recorded_rt_ranges(parser.header())
+        .map_err(|e| TargetReadingError::SpeclibParse(format!("mzSpecLib header: {e}")))?
+    {
+        geom = geom.with_recorded_rt_range(range);
+    }
     let mut frag_intens: Vec<f32> = Vec::new();
     let mut spectrum_keys = Vec::new();
     let mut related_keys = HashSet::new();
@@ -289,7 +338,7 @@ fn read_counting_degradation(
         }
         // Outside the acquisition: never pushed, so neither its peaks nor its
         // key reach the arena.
-        if !geom.admits_precursor(row.precursor_mz, row.charge) {
+        if !geom.admits_precursor(row.precursor_mz, row.charge, rt) {
             continue;
         }
         // Counted past that filter rather than inside the extract, because the
@@ -2124,8 +2173,8 @@ mod tests {
         let table = read_filtered(&path, filter);
         let (ids, geom) = ids_and_sidecar(&table);
         assert_eq!(ids, ["p1", "p2"]);
-        assert_eq!(geom.precursor_filter().filter, filter);
-        assert_eq!(geom.precursor_filter().rows_dropped, 2);
+        assert_eq!(geom.scope().filter, filter);
+        assert_eq!(geom.scope().rows_dropped, 2);
     }
 
     /// A row just past the edge is dropped by the bare range and kept once the
@@ -2145,10 +2194,7 @@ mod tests {
             crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 5.0, 5.0),
         );
         assert_eq!(ids_and_sidecar(&padded).0, ["p0", "p1"]);
-        assert_eq!(
-            ids_and_sidecar(&padded).1.precursor_filter().rows_dropped,
-            0
-        );
+        assert_eq!(ids_and_sidecar(&padded).1.scope().rows_dropped, 0);
     }
 
     /// No range known (the probe failed): every row is read.
@@ -2158,7 +2204,7 @@ mod tests {
         let table = read_filtered(&path, crate::models::PrecursorFilter::Unrestricted);
         let (ids, geom) = ids_and_sidecar(&table);
         assert_eq!(ids, ["p0", "p1", "p2"]);
-        assert_eq!(geom.precursor_filter().rows_dropped, 0);
+        assert_eq!(geom.scope().rows_dropped, 0);
     }
 
     /// The load keeps a superset of what the search scores: every entry
@@ -2204,8 +2250,45 @@ mod tests {
             }
         }
         assert!(scored > 0);
-        let dropped = trimmed.precursor_filter().rows_dropped;
+        let dropped = trimmed.scope().rows_dropped;
         assert!(dropped > 0, "the sweep reaches past the decoy reach");
         assert_eq!(kept.len() as u64 + dropped, all.n_rows() as u64);
+    }
+
+    /// `filter_mzspeclib` records the full library's RT extent, so the
+    /// filtered file reads back with the extent of the file it was cut from,
+    /// gzipped or not, and filtering it again keeps that extent.
+    #[test]
+    fn a_filtered_file_records_the_full_library_rt_range() {
+        use std::io::Write;
+
+        let source = fixture("msspeculator_built.mzspeclib.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let gzipped = dir.path().join("built.mzspeclib.txt.gz");
+        let mut encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&gzipped).unwrap(),
+            flate2::Compression::fast(),
+        );
+        encoder.write_all(&std::fs::read(&source).unwrap()).unwrap();
+        encoder.finish().unwrap();
+        let unrestricted = crate::models::PrecursorFilter::Unrestricted;
+        let full = read_filtered(&source, unrestricted);
+        let (all, full_geom) = ids_and_sidecar(&full);
+        let full_range = full_geom.scope().library_rt_range;
+        assert!(full_range.is_some());
+        let range: PrecursorMzRange = "500:600".parse().unwrap();
+
+        for input in [source.clone(), gzipped] {
+            let once = dir.path().join("once.mzspeclib.txt");
+            let twice = dir.path().join("twice.mzspeclib.txt");
+            filter_mzspeclib(&input, &once, range, |_| {}).unwrap();
+            filter_mzspeclib(&once, &twice, range, |_| {}).unwrap();
+            for output in [&once, &twice] {
+                let table = read_filtered(output, unrestricted);
+                let (kept, geom) = ids_and_sidecar(&table);
+                assert!(!kept.is_empty() && kept.len() < all.len(), "{output:?}");
+                assert_eq!(geom.scope().library_rt_range, full_range, "{output:?}");
+            }
+        }
     }
 }

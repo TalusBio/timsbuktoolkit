@@ -659,8 +659,7 @@ fn residue_count(stripped: &str) -> usize {
 /// empty identity in either position is a no-op on capabilities.
 fn append_arena(dst: &mut TargetColumnsBuilder<IonAnnot>, src: TargetColumnsBuilder<IonAnnot>) {
     let (dst, mut src) = (&mut dst.inner, src.inner);
-    assert_eq!(dst.precursor_filter.filter, src.precursor_filter.filter);
-    dst.precursor_filter.rows_dropped += src.precursor_filter.rows_dropped;
+    dst.scope.merge(src.scope);
     // Bases captured BEFORE the backing arenas are appended.
     let frag_base = dst.frag_labels.len();
 
@@ -731,8 +730,14 @@ fn map_entry(
             "entry {name:?}: precursor charge {charge} out of range 1..=255 (corrupt record?)"
         )));
     }
+    // Library iRT is dimensionless here; keep it raw (no minute->second
+    // scaling) -- Phase 1 RT tolerance is unrestricted.
+    let rt = Some(crate::models::RtCoordinate {
+        value: calibrt::LibraryRT(pep.i_rt()),
+        axis: &crate::models::RtAxis::NormalizedIndex { scale: None },
+    });
     // Outside the acquisition: return before any fragment or intensity is pushed.
-    if !geom.admits_precursor(pep.mz() as f64, charge as u8) {
+    if !geom.admits_precursor(pep.mz() as f64, charge as u8, rt) {
         return Ok(());
     }
     let charge_suffix = charge.to_string();
@@ -872,12 +877,7 @@ fn map_entry(
     geom.push_row(Row {
         precursor_mz: pep.mz() as f64,
         charge: charge as u8,
-        // Library iRT is dimensionless here; keep it raw (no minute->second
-        // scaling) -- Phase 1 RT tolerance is unrestricted.
-        rt: Some(crate::models::RtCoordinate {
-            value: calibrt::LibraryRT(pep.i_rt()),
-            axis: &crate::models::RtAxis::NormalizedIndex { scale: None },
-        }),
+        rt,
         mobility: pep.i_im(),
         frags: &frags,
         analyte: crate::chemistry::analyte::Analyte::from_sequence(&modified_peptide).as_input(),

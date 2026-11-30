@@ -105,17 +105,13 @@ impl ReferenceLibrary {
         flats
     }
 
-    /// Finite library-RT extent across every scored variant.
+    /// Finite library-RT extent of the library these rows were read from,
+    /// including rows the precursor filter dropped and any extent the file
+    /// recorded for the library it was cut from. Phase 1 sizes its calibrant
+    /// bands, convergence range and curve samples by it, so they do not move
+    /// with the filter. Every variant of a row shares the row's library RT.
     pub fn rt_range(&self) -> Option<(f32, f32)> {
-        self.iter()
-            .filter_map(|q| q.library_rt().map(|r| r.0))
-            .filter(|rt| rt.is_finite())
-            .fold(None, |range, rt| {
-                Some(match range {
-                    Some((lo, hi)) => (lo.min(rt), hi.max(rt)),
-                    None => (rt, rt),
-                })
-            })
+        self.geom.scope().library_rt_range
     }
 
     /// Validate retained fragments and their aligned reference intensities, then
@@ -502,18 +498,20 @@ impl ReferenceLibrary {
         self.geom.n_fragments() as f64 / n_rows as f64
     }
 
-    /// The precursor filter the rows were read through, and what it dropped.
-    pub fn precursor_filter(&self) -> timsquery::models::PrecursorFilterOutcome {
-        self.geom.precursor_filter()
+    /// The precursor filter the rows were read through, what it dropped, and
+    /// the library's RT extent.
+    pub fn scope(&self) -> timsquery::models::LibraryScope {
+        self.geom.scope()
     }
 
     /// One line per load: how many stored rows the acquisition's fragmented
     /// range kept and dropped, or that no range was applied.
     fn report_precursor_filter(&self) {
-        let timsquery::models::PrecursorFilterOutcome {
+        let timsquery::models::LibraryScope {
             filter,
             rows_dropped,
-        } = self.precursor_filter();
+            library_rt_range: _,
+        } = self.scope();
         let rows_kept = self.geom.n_rows();
         match filter {
             timsquery::models::PrecursorFilter::Unrestricted => {
@@ -1037,6 +1035,50 @@ mod load_tests {
             assert_eq!(retired_format(std::path::Path::new(name)), None, "{name}");
         }
     }
+    /// Phase 1 sizes its calibrant bands by `rt_range()`, so a precursor filter
+    /// that drops the extreme-RT rows must not shrink it.
+    #[test]
+    fn a_precursor_filter_does_not_move_the_library_rt_range() {
+        let path = timsquery_fixture("mzspeclib_files/msspeculator_built.mzspeclib.txt");
+        let full =
+            ReferenceLibrary::from_file(&path, crate::models::LoadPolicy::default()).unwrap();
+        let geom = full.geometry();
+        let earliest = geom
+            .rows()
+            .min_by(|a, b| {
+                geom.library_rt(*a)
+                    .unwrap()
+                    .0
+                    .total_cmp(&geom.library_rt(*b).unwrap().0)
+            })
+            .unwrap();
+        let mz = geom.precursor_mz(earliest);
+        let filter = timsquery::models::PrecursorFilter::padded(
+            timsquery::utils::TupleRange::try_new(mz, mz).unwrap(),
+            0.0,
+            0.0,
+        );
+        let filtered = ReferenceLibrary::from_file(
+            &path,
+            crate::models::LoadPolicy {
+                precursor: filter,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(filtered.geometry().n_rows() < geom.n_rows());
+        let kept_max = filtered
+            .geometry()
+            .rows()
+            .filter_map(|row| filtered.geometry().library_rt(row))
+            .map(|rt| rt.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let (_, full_max) = full.rt_range().unwrap();
+        assert!(kept_max < full_max, "the filter must drop the latest row");
+        assert_eq!(filtered.rt_range(), full.rt_range());
+    }
+
     /// Every format the registry reads, loaded through the one public entry
     /// point, asserting the shape invariant once.
     ///
