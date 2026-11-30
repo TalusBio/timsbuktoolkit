@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 array2d = { path = "../array2d" }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

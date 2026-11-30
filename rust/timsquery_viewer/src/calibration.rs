@@ -649,9 +649,9 @@ impl ViewerCalibrationState {
         self.snapshot_points.clear();
         self.calibration_state = None;
         // Reconstruct CalibrationState from the snapshot
-        if let Ok(cal) = calibrt::CalibrationState::from_snapshot(&saved.calibration) {
+        if let Ok(cal) = calibrt::CalibrationState::from_snapshot(saved.calibration()) {
             self.snapshot_points = saved
-                .calibration
+                .calibration()
                 .points
                 .iter()
                 .map(|p| (LibraryRT(p[0]), ObservedRTSeconds(p[1])))

@@ -76,7 +76,7 @@ fn main() {
 fn load_snapshot(path: &Path) -> Result<CalibrationSnapshot, String> {
     let (saved, _) = calibrt::SavedCalibration::<serde_json::Value>::read(path, None)
         .map_err(|error| error.to_string())?;
-    Ok(saved.calibration)
+    Ok(saved.calibration().clone())
 }
 
 /// Rejects the two shapes a syntactically valid `calibration.json` can still

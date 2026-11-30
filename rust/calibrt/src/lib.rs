@@ -17,9 +17,11 @@ pub use saved_calibration::{
     CalibrationFileError,
     CalibrationVersion,
     RecordedFit,
+    ResidualCodec,
     SavedCalibration,
     SavedFit,
     SavedRidgeColumn,
+    required_nullable,
 };
 pub use types::{
     LibraryRT,

@@ -64,10 +64,15 @@ The `version` key selects the schema: `calibrt::SavedCalibration` reads it
 first, then parses the body with that version's struct and converts it into the
 one in-memory type. An unknown or missing version, a body that does not match
 its version, or a self-contradicting v6 body is a typed `CalibrationFileError`.
-Writers always emit v6. v6 rejects unknown keys and requires every key;
-`residuals` may be `null`. Its `fit` is derived by refitting the snapshot at
-write time, so it always matches what a loader refits; loaders refit and never
-read it. `fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
+Writers always emit v6. v6 has wire types of its own, separate from the
+in-memory ones: every v6 struct rejects unknown keys and requires every key
+(nullable ones are written as `null`), and the residual block has a strict v6
+layout that refuses v4 spellings such as the shared `ms` tolerance or
+`errors.mz_ppm`. v4 and v5 keep their lenient decoding and are normalized when
+converted. The snapshot and the fit record are read-only on
+`SavedCalibration`; every write re-derives `fit` by refitting the snapshot, so
+a stale or edited fit in a loaded file is never written back. Loaders refit and
+never use `fit`. `fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per ridge column, and
