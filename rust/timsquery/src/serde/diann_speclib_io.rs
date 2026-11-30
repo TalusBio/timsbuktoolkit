@@ -533,10 +533,7 @@ fn local_source(path: &Path) -> Result<StorageSource, TargetReadingError> {
 }
 
 fn storage_error(error: SerializationError) -> TargetReadingError {
-    match error {
-        SerializationError::Io(error) => TargetReadingError::IoError(error),
-        other => TargetReadingError::IoError(std::io::Error::other(other.to_string())),
-    }
+    TargetReadingError::Storage(error)
 }
 
 fn bytes_u64(count: usize) -> u64 {

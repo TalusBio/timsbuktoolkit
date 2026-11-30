@@ -640,17 +640,23 @@ fn sniff_cached_index(location: &str) -> Result<bool, crate::errors::DataReading
         Ok(provider) => match provider.read_bytes("metadata.json") {
             Ok(_) => Ok(true),
             Err(e) => {
-                if let timscentroid::serialization::SerializationError::Io(io_err) = &e
-                    && io_err.kind() == std::io::ErrorKind::PermissionDenied
-                {
+                // Only a missing object means "no cached index". Anything else
+                // (denied credentials, an expired session token, which S3
+                // reports as a 400 rather than a 403, a network failure) would
+                // otherwise send a cached index down the raw-data path.
+                if e.is_not_found() {
+                    debug!("Cloud index sniff: {} -> not cached ({:?})", location, e);
+                    return Ok(false);
+                }
+                if e.is_access_denied() {
                     error!(
                         "Permission denied checking for cached index at {}: {:?}",
                         location, e
                     );
-                    return Err(crate::errors::DataReadingError::SerializationError(e));
+                } else {
+                    error!("Failed to check for cached index at {}: {:?}", location, e);
                 }
-                debug!("Cloud index sniff: {} -> not cached ({:?})", location, e);
-                Ok(false)
+                Err(crate::errors::DataReadingError::SerializationError(e))
             }
         },
         Err(e) => {

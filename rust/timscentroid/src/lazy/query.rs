@@ -42,7 +42,10 @@ use parquet::file::metadata::{
 };
 use parquet::file::statistics::Statistics;
 
-use crate::serialization::PeakSchema;
+use crate::serialization::{
+    PeakSchema,
+    SerializationError,
+};
 
 pub struct ParquetQuerier {
     storage: StorageProvider,
@@ -128,7 +131,7 @@ impl ParquetQuerier {
     pub async fn new_async(
         storage: StorageProvider,
         relative_path: &str,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self, SerializationError> {
         let object_store = storage.as_object_store();
         let object_path = storage.qualified_path(relative_path)?;
 
@@ -140,8 +143,7 @@ impl ParquetQuerier {
             ArrowReaderMetadata::load_async(&mut reader, Default::default()).await?;
 
         let schema = file_metadata.schema();
-        let peak_schema =
-            PeakSchema::validate(schema).map_err(|e| format!("Schema validation error: {}", e))?;
+        let peak_schema = PeakSchema::validate(schema)?;
 
         Ok(Self {
             storage,
@@ -155,10 +157,7 @@ impl ParquetQuerier {
     ///
     /// This is a blocking wrapper around `new_async()`. For better performance in async contexts,
     /// prefer using `new_async()` directly.
-    pub fn new(
-        storage: StorageProvider,
-        relative_path: &str,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(storage: StorageProvider, relative_path: &str) -> Result<Self, SerializationError> {
         RUNTIME.block_on(Self::new_async(storage, relative_path))
     }
 
@@ -177,7 +176,7 @@ impl ParquetQuerier {
         &self,
         mz_range: Range<f32>,
         ims_range: Option<Range<f16>>,
-    ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    ) -> Result<RecordBatch, SerializationError> {
         let object_store = self.storage.as_object_store();
         let object_path = self.storage.qualified_path(&self.relative_path)?;
 
@@ -260,7 +259,7 @@ impl ParquetQuerier {
         &self,
         mz_range: Range<f32>,
         ims_range: Option<Range<f16>>,
-    ) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    ) -> Result<RecordBatch, SerializationError> {
         RUNTIME.block_on(self.query_async(mz_range, ims_range))
     }
 }

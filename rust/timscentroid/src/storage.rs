@@ -64,7 +64,11 @@ use crate::instrumentation::{
     InstrumentedStore,
     StorageMetrics,
 };
-use crate::serialization::SerializationError;
+use crate::serialization::{
+    BufferedWriteStage,
+    InvalidKeyReason,
+    SerializationError,
+};
 use tracing::{
     debug,
     instrument,
@@ -202,7 +206,7 @@ impl StorageProvider {
         block_on_or_in_place(
             async move { store.head(&full).await.map_err(SerializationError::from) },
         )
-        .map_err(|error| with_key_hint(error, key))
+        .map_err(|error| with_key(error, key))
     }
 
     /// Check whether an object exists. Returns `Ok(false)` for NotFound,
@@ -210,8 +214,13 @@ impl StorageProvider {
     pub fn exists(&self, key: &str) -> Result<bool, SerializationError> {
         match self.head(key) {
             Ok(_) => Ok(true),
-            Err(SerializationError::ObjectStore(object_store::Error::NotFound { .. })) => Ok(false),
-            Err(e) => Err(e),
+            Err(error) => {
+                if error.is_not_found() {
+                    Ok(false)
+                } else {
+                    Err(error)
+                }
+            }
         }
     }
 
@@ -224,7 +233,7 @@ impl StorageProvider {
             let bytes = got.bytes().await.map_err(SerializationError::from)?;
             Ok(bytes)
         })
-        .map_err(|error| with_key_hint(error, key))
+        .map_err(|error| with_key(error, key))
     }
 
     /// Fetch a specific byte range. Errors on short read -- S3 returns 416 on
@@ -251,19 +260,17 @@ impl StorageProvider {
                 .await
                 .map_err(SerializationError::from)?;
             let bytes = got.bytes().await.map_err(SerializationError::from)?;
-            if (bytes.len() as u64) < expected {
-                return Err(SerializationError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "range_get short read: expected {} bytes, got {}",
-                        expected,
-                        bytes.len()
-                    ),
-                )));
+            let bytes_read = u64::try_from(bytes.len()).expect("usize fits u64");
+            if bytes_read < expected {
+                return Err(SerializationError::ShortRead {
+                    key: key.to_string(),
+                    bytes_expected: expected,
+                    bytes_read,
+                });
             }
             Ok(bytes)
         })
-        .map_err(|error| with_key_hint(error, key))
+        .map_err(|error| with_key(error, key))
     }
 
     /// Stream a specific byte range directly to a local file, ticking the
@@ -303,18 +310,20 @@ impl StorageProvider {
                 let chunk = chunk.map_err(SerializationError::from)?;
                 use std::io::Write;
                 file.write_all(&chunk)?;
-                bar.inc(chunk.len() as u64);
-                written += chunk.len() as u64;
+                let chunk_bytes = u64::try_from(chunk.len()).expect("usize fits u64");
+                bar.inc(chunk_bytes);
+                written += chunk_bytes;
             }
             if written < expected {
-                return Err(SerializationError::Io(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    format!("range_get_to_file short read: expected {expected}, got {written}"),
-                )));
+                return Err(SerializationError::ShortRead {
+                    key: key.to_string(),
+                    bytes_expected: expected,
+                    bytes_read: written,
+                });
             }
             Ok(())
         })
-        .map_err(|error| with_key_hint(error, key))
+        .map_err(|error| with_key(error, key))
     }
 
     /// Build a fully-qualified `ObjectPath` from a caller-provided key, applying
@@ -327,35 +336,31 @@ impl StorageProvider {
     /// `LocalFileSystem` still rejects a file name ending in `#<digits>` (its
     /// staging-file suffix).
     pub(crate) fn qualified_path(&self, key: &str) -> Result<ObjectPath, SerializationError> {
-        let key_path = ObjectPath::parse(key).map_err(|error| {
-            invalid_key(
-                key,
-                &format!(
-                    "{error}. A key may not contain an empty segment (`//`), a `.` or `..` \
-                     segment, or a control character"
-                ),
-            )
+        let key_path = ObjectPath::parse(key).map_err(|error| SerializationError::InvalidKey {
+            key: key.to_string(),
+            reason: invalid_key_reason(key, &error),
         })?;
         if self.is_local
             && let Some(name) = key_path.filename()
             && has_staging_suffix(name)
         {
-            return Err(invalid_key(
-                key,
-                &format!(
-                    "the file name `{name}` ends in `#` followed by digits, which object_store's \
-                     local filesystem reserves for its temporary files; rename the file"
-                ),
-            ));
+            return Err(SerializationError::InvalidKey {
+                key: key.to_string(),
+                reason: InvalidKeyReason::StagingSuffix {
+                    name: name.to_string(),
+                },
+            });
         }
         if self.prefix.is_empty() {
             Ok(key_path)
         } else {
-            let prefix = ObjectPath::from_url_path(&self.prefix).map_err(|error| {
-                invalid_key(
-                    &self.prefix,
-                    &format!("cannot decode the URL prefix: {error}"),
-                )
+            let prefix = ObjectPath::from_url_path(&self.prefix).map_err(|source| {
+                SerializationError::InvalidKey {
+                    key: self.prefix.clone(),
+                    reason: InvalidKeyReason::InvalidPrefix {
+                        source: Box::new(source),
+                    },
+                }
             })?;
             Ok(prefix.parts().chain(key_path.parts()).collect())
         }
@@ -456,28 +461,17 @@ impl StorageProvider {
     pub async fn read_bytes_async(&self, path: &str) -> Result<Vec<u8>, SerializationError> {
         let object_path = self.qualified_path(path)?;
         trace!("Object path: {:?}", object_path);
-        let result = match self.store.get(&object_path).await {
-            Ok(res) => res,
-            Err(e) => {
-                debug!("Error getting object: {:?}", e);
-                let error_kind = store_error_kind(&e);
-                let mut msg = format!("Failed to read object at path {}: {}", object_path, e);
-                if error_kind == std::io::ErrorKind::NotFound
-                    && let Some(hint) = percent_escape_hint(path)
-                {
-                    msg = format!("{msg}; {hint}");
-                }
-                return Err(SerializationError::Io(
-                    if error_kind == std::io::ErrorKind::Other {
-                        std::io::Error::other(msg)
-                    } else {
-                        std::io::Error::new(error_kind, msg)
-                    },
-                ));
-            }
+        let read = async {
+            let result = self.store.get(&object_path).await?;
+            result.bytes().await
         };
-        let bytes = result.bytes().await?;
-        Ok(bytes.to_vec())
+        match read.await {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(error) => {
+                debug!("Error getting object: {:?}", error);
+                Err(with_key(SerializationError::ObjectStore(error), path))
+            }
+        }
     }
 
     /// Read a file as bytes (blocking version)
@@ -488,8 +482,9 @@ impl StorageProvider {
     /// Read a file as string (async version)
     pub async fn read_to_string_async(&self, path: &str) -> Result<String, SerializationError> {
         let bytes = self.read_bytes_async(path).await?;
-        String::from_utf8(bytes).map_err(|e| {
-            SerializationError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        String::from_utf8(bytes).map_err(|source| SerializationError::NotUtf8 {
+            key: path.to_string(),
+            source,
         })
     }
 
@@ -506,14 +501,20 @@ impl StorageProvider {
         let store = self.store.clone();
         block_on_or_in_place(async move {
             let mut w = BufWriter::new(store, full);
-            w.write_all(&data).await.map_err(|e| {
-                SerializationError::Io(std::io::Error::other(format!("buffered write failed: {e}")))
-            })?;
-            w.shutdown().await.map_err(|e| {
-                SerializationError::Io(std::io::Error::other(format!(
-                    "buffered write shutdown failed: {e}"
-                )))
-            })?;
+            w.write_all(&data)
+                .await
+                .map_err(|source| SerializationError::BufferedWrite {
+                    key: path.to_string(),
+                    stage: BufferedWriteStage::Write,
+                    source,
+                })?;
+            w.shutdown()
+                .await
+                .map_err(|source| SerializationError::BufferedWrite {
+                    key: path.to_string(),
+                    stage: BufferedWriteStage::Shutdown,
+                    source,
+                })?;
             Ok(())
         })
     }
@@ -544,7 +545,7 @@ impl StorageProvider {
             }
             Ok(())
         })
-        .map_err(|error| with_key_hint(error, key))
+        .map_err(|error| with_key(error, key))
     }
 
     /// Get the underlying ObjectStore
@@ -633,46 +634,32 @@ impl StorageProvider {
     }
 }
 
-/// The `io::ErrorKind` for a failed object read. Typed variants decide first;
-/// only `Generic` errors, where the S3 client reports credential failures, are
-/// classified by their message. A key is never matched as text, so a name
-/// holding "Forbidden" cannot turn a missing object into a permission error.
-fn store_error_kind(error: &object_store::Error) -> std::io::ErrorKind {
-    use std::io::ErrorKind;
+/// The reason `ObjectPath::parse` rejected `key`. object_store hides which
+/// character a bad segment holds (`InvalidPart` has private fields), so the
+/// key's segments are checked here: a bad segment is either `.`/`..` or holds
+/// a control character.
+fn invalid_key_reason(key: &str, error: &object_store::path::Error) -> InvalidKeyReason {
     match error {
-        object_store::Error::NotFound { .. } => ErrorKind::NotFound,
-        object_store::Error::PermissionDenied { .. }
-        | object_store::Error::Unauthenticated { .. } => ErrorKind::PermissionDenied,
-        object_store::Error::Generic { source, .. } => {
-            let message = source.to_string();
-            let denied = [
-                "ExpiredToken",
-                "The provided token has expired",
-                "Access Denied",
-                "InvalidAccessKeyId",
-                "SignatureDoesNotMatch",
-                "Forbidden",
-                "status: 401",
-                "status: 403",
-            ];
-            if denied.iter().any(|needle| message.contains(needle)) {
-                ErrorKind::PermissionDenied
-            } else if message.contains("status: 404") {
-                ErrorKind::NotFound
+        object_store::path::Error::EmptySegment { .. } => InvalidKeyReason::EmptySegment,
+        object_store::path::Error::BadSegment { .. } => {
+            let has_dot_segment = key
+                .split('/')
+                .any(|segment| segment == "." || segment == "..");
+            if has_dot_segment {
+                InvalidKeyReason::DotSegment
             } else {
-                ErrorKind::Other
+                assert!(
+                    key.chars().any(|character| character.is_ascii_control()),
+                    "object_store rejected a segment of `{key}` that is neither `.`/`..` nor \
+                     holds a control character: {error}"
+                );
+                InvalidKeyReason::ControlCharacter
             }
         }
-        _ => ErrorKind::Other,
+        // `path::Error` is `#[non_exhaustive]`, so a wildcard is required.
+        // `Path::parse` returns only the two variants above.
+        other => panic!("ObjectPath::parse returned an unexpected error for `{key}`: {other}"),
     }
-}
-
-/// An error for a storage key that cannot name an object, saying why.
-fn invalid_key(key: &str, reason: &str) -> SerializationError {
-    SerializationError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        format!("storage key `{key}`: {reason}"),
-    ))
 }
 
 /// Whether `LocalFileSystem` rejects `name`: the text after its first `#` is
@@ -685,16 +672,11 @@ fn has_staging_suffix(name: &str) -> bool {
     }
 }
 
-/// A hint for a key that was not found and holds percent-escapes (`%20`):
+/// `key` with its percent-escapes decoded, when that differs from `key`:
 /// keys are used as written, so an escaped spelling names a different object.
-fn percent_escape_hint(key: &str) -> Option<String> {
+fn decoded_key(key: &str) -> Option<String> {
     let decoded = percent_decode(key)?;
-    (decoded != key).then(|| {
-        format!(
-            "the key contains percent-escapes, and keys are used as written, not URL-decoded; \
-             if the object is named `{decoded}`, pass that name"
-        )
-    })
+    (decoded != key).then_some(decoded)
 }
 
 /// Decode `%XX` escapes; `None` when the result is not UTF-8.
@@ -722,16 +704,17 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Add [`percent_escape_hint`] to a not-found error for `key`. The error keeps
-/// its variant, so `exists` still reads it as absent.
-fn with_key_hint(error: SerializationError, key: &str) -> SerializationError {
+/// Tie an object store not-found error to the caller's `key`, as
+/// [`SerializationError::KeyNotFound`], with the decoded spelling when the
+/// key holds percent-escapes. Other errors pass through unchanged.
+fn with_key(error: SerializationError, key: &str) -> SerializationError {
     match error {
-        SerializationError::ObjectStore(object_store::Error::NotFound { path, source }) => {
-            let source = match percent_escape_hint(key) {
-                Some(hint) => format!("{source}; {hint}").into(),
-                None => source,
-            };
-            SerializationError::ObjectStore(object_store::Error::NotFound { path, source })
+        SerializationError::ObjectStore(source @ object_store::Error::NotFound { .. }) => {
+            SerializationError::KeyNotFound {
+                key: key.to_string(),
+                decoded_key: decoded_key(key),
+                source: Box::new(source),
+            }
         }
         other => other,
     }
@@ -751,12 +734,11 @@ async fn parse_url(url: &url::Url) -> Result<Arc<dyn ObjectStore>, Serialization
             use aws_credential_types::provider::ProvideCredentials;
             use object_store::aws::AmazonS3Builder;
 
-            let bucket = url.host_str().ok_or_else(|| {
-                SerializationError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Missing bucket in S3 URL",
-                ))
-            })?;
+            let bucket = url
+                .host_str()
+                .ok_or_else(|| SerializationError::MissingBucket {
+                    url: url.to_string(),
+                })?;
             debug!("Creating S3 ObjectStore for bucket: {}", bucket);
 
             // 1. Load the AWS configuration from the environment (handles Profile, MFA, SSO, etc.)
@@ -766,11 +748,14 @@ async fn parse_url(url: &url::Url) -> Result<Arc<dyn ObjectStore>, Serialization
             //    (This executes the chain: Env Vars -> Profile -> Web Identity -> IMDS)
             let credentials_provider = sdk_config
                 .credentials_provider()
-                .expect("No credentials provider found");
-            let credentials = credentials_provider
-                .provide_credentials()
-                .await
-                .map_err(|e| SerializationError::Io(std::io::Error::other(e)))?;
+                .ok_or(SerializationError::NoCredentialsProvider)?;
+            let credentials =
+                credentials_provider
+                    .provide_credentials()
+                    .await
+                    .map_err(|source| SerializationError::Credentials {
+                        source: Box::new(source),
+                    })?;
 
             // 3. Initialize the builder using the resolved credentials
             let mut builder = AmazonS3Builder::new()
@@ -796,12 +781,11 @@ async fn parse_url(url: &url::Url) -> Result<Arc<dyn ObjectStore>, Serialization
         "gs" => {
             use object_store::gcp::GoogleCloudStorageBuilder;
 
-            let bucket = url.host_str().ok_or_else(|| {
-                SerializationError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Missing bucket in GCS URL",
-                ))
-            })?;
+            let bucket = url
+                .host_str()
+                .ok_or_else(|| SerializationError::MissingBucket {
+                    url: url.to_string(),
+                })?;
 
             Ok(Arc::new(
                 GoogleCloudStorageBuilder::from_env()
@@ -814,12 +798,11 @@ async fn parse_url(url: &url::Url) -> Result<Arc<dyn ObjectStore>, Serialization
         "az" | "azure" => {
             use object_store::azure::MicrosoftAzureBuilder;
 
-            let container = url.host_str().ok_or_else(|| {
-                SerializationError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Missing container in Azure URL",
-                ))
-            })?;
+            let container = url
+                .host_str()
+                .ok_or_else(|| SerializationError::MissingBucket {
+                    url: url.to_string(),
+                })?;
 
             Ok(Arc::new(
                 MicrosoftAzureBuilder::from_env()
@@ -828,27 +811,9 @@ async fn parse_url(url: &url::Url) -> Result<Arc<dyn ObjectStore>, Serialization
             ))
         }
 
-        scheme =>
-        {
-            #[allow(unreachable_code)]
-            Err(SerializationError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Unsupported URL scheme: '{}'. Available schemes: {}",
-                    scheme,
-                    {
-                        let schemes = ["file"];
-                        #[cfg(feature = "aws")]
-                        let schemes = [schemes.as_slice(), &["s3"]].concat();
-                        #[cfg(feature = "gcp")]
-                        let schemes = [schemes.as_slice(), &["gs"]].concat();
-                        #[cfg(feature = "azure")]
-                        let schemes = [schemes.as_slice(), &["az/azure"]].concat();
-                        schemes.join(", ")
-                    }
-                ),
-            )))
-        }
+        scheme => Err(SerializationError::UnsupportedScheme {
+            scheme: scheme.to_string(),
+        }),
     }
 }
 
@@ -913,7 +878,18 @@ mod s3_layer0_tests {
     fn range_get_errors_on_out_of_bounds() {
         let (_dir, p) = local_provider();
         p.write_bytes("a.bin", vec![0u8; 10]).unwrap();
-        assert!(p.range_get("a.bin", 0..100).is_err());
+        let error = p.range_get("a.bin", 0..100).unwrap_err();
+        let SerializationError::ShortRead {
+            key,
+            bytes_expected,
+            bytes_read,
+        } = error
+        else {
+            panic!("expected ShortRead, got {error}");
+        };
+        assert_eq!(key, "a.bin");
+        assert_eq!(bytes_expected, 100);
+        assert_eq!(bytes_read, 10);
     }
 
     #[test]
@@ -1003,49 +979,124 @@ mod s3_layer0_tests {
     fn invalid_keys_say_why() {
         let (dir, p) = local_provider();
         std::fs::write(dir.path().join("lib#1"), [0u8; 2]).unwrap();
-        let staging = p.head("lib#1").unwrap_err().to_string();
+        let error = p.head("lib#1").unwrap_err();
+        let SerializationError::InvalidKey {
+            key,
+            reason: InvalidKeyReason::StagingSuffix { name },
+        } = &error
+        else {
+            panic!("expected a staging-suffix InvalidKey, got {error}");
+        };
+        assert_eq!(key, "lib#1");
+        assert_eq!(name, "lib#1");
         assert!(
-            staging.contains("reserves for its temporary files"),
-            "{staging}"
+            error
+                .to_string()
+                .contains("reserves for its temporary files"),
+            "{error}"
         );
-        let empty = p.head("a//b.bin").unwrap_err().to_string();
-        assert!(empty.contains("empty segment (`//`)"), "{empty}");
+        let cases = [
+            ("a//b.bin", "EmptySegment"),
+            ("a/../b.bin", "DotSegment"),
+            ("a/./b.bin", "DotSegment"),
+            ("a/b\u{7}.bin", "ControlCharacter"),
+        ];
+        for (key, expected) in cases {
+            let error = p.head(key).unwrap_err();
+            let SerializationError::InvalidKey { reason, .. } = &error else {
+                panic!("expected InvalidKey for {key:?}, got {error}");
+            };
+            let got = match reason {
+                InvalidKeyReason::EmptySegment => "EmptySegment",
+                InvalidKeyReason::DotSegment => "DotSegment",
+                InvalidKeyReason::ControlCharacter => "ControlCharacter",
+                InvalidKeyReason::StagingSuffix { .. } => "StagingSuffix",
+                InvalidKeyReason::InvalidPrefix { .. } => "InvalidPrefix",
+            };
+            assert_eq!(got, expected, "{key:?}: {error}");
+        }
         // `#` before a non-digit suffix is a normal name.
         std::fs::write(dir.path().join("lib#1a"), [0u8; 2]).unwrap();
         assert_eq!(p.head("lib#1a").unwrap().size, 2u64);
     }
 
-    /// A missing key spelled with percent-escapes points at the decoded name,
+    /// A missing key spelled with percent-escapes carries the decoded name,
     /// and `exists` still reads it as absent.
     #[test]
     fn missing_escaped_key_suggests_the_decoded_name() {
         let (dir, p) = local_provider();
         std::fs::write(dir.path().join("hela lib.bin"), [0u8; 2]).unwrap();
-        let message = p.head("hela%20lib.bin").unwrap_err().to_string();
-        assert!(message.contains("pass that name"), "{message}");
-        assert!(message.contains("`hela lib.bin`"), "{message}");
+        let error = p.head("hela%20lib.bin").unwrap_err();
+        let SerializationError::KeyNotFound {
+            key, decoded_key, ..
+        } = &error
+        else {
+            panic!("expected KeyNotFound, got {error}");
+        };
+        assert_eq!(key, "hela%20lib.bin");
+        assert_eq!(decoded_key.as_deref(), Some("hela lib.bin"));
+        assert!(error.to_string().contains("pass that name"), "{error}");
         assert!(!p.exists("hela%20lib.bin").unwrap());
-        let read = p.read_bytes("hela%20lib.bin").unwrap_err().to_string();
-        assert!(read.contains("pass that name"), "{read}");
-        let plain = p.head("absent.bin").unwrap_err().to_string();
-        assert!(!plain.contains("percent-escapes"), "{plain}");
+        let error = p.read_bytes("hela%20lib.bin").unwrap_err();
+        let SerializationError::KeyNotFound { decoded_key, .. } = &error else {
+            panic!("expected KeyNotFound, got {error}");
+        };
+        assert_eq!(decoded_key.as_deref(), Some("hela lib.bin"));
+        let error = p.head("absent.bin").unwrap_err();
+        let SerializationError::KeyNotFound { decoded_key, .. } = &error else {
+            panic!("expected KeyNotFound, got {error}");
+        };
+        assert_eq!(decoded_key.as_deref(), None);
     }
 
     /// `read_bytes` classifies by error type, not message: a missing key whose
-    /// name holds a permission word is still not found, and keeps the hint.
+    /// name holds a permission word is still not found.
     #[test]
     fn read_bytes_missing_key_is_not_found_whatever_its_name() {
         let (_dir, p) = local_provider();
-        let error = p.read_bytes("Forbidden status: 403.bin").unwrap_err();
-        let SerializationError::Io(io) = &error else {
-            panic!("expected Io, got {error}");
+        for key in ["Forbidden status: 403.bin", "Access%20Denied.bin"] {
+            let error = p.read_bytes(key).unwrap_err();
+            assert!(error.is_not_found(), "{error}");
+            assert!(!error.is_access_denied(), "{error}");
+        }
+    }
+
+    /// Access denial is read from object_store's typed variants (S3 maps HTTP
+    /// 403 to `PermissionDenied` and 401 to `Unauthenticated`), never from a
+    /// message: a `Generic` error whose text reads like a denial is not one.
+    #[test]
+    fn access_denied_is_classified_by_variant() {
+        let source = || -> Box<dyn std::error::Error + Send + Sync> { "boom".into() };
+        let denied = SerializationError::ObjectStore(object_store::Error::PermissionDenied {
+            path: "bucket/metadata.json".to_string(),
+            source: source(),
+        });
+        assert!(denied.is_access_denied());
+        assert!(!denied.is_not_found());
+        let unauthenticated =
+            SerializationError::ObjectStore(object_store::Error::Unauthenticated {
+                path: "bucket/metadata.json".to_string(),
+                source: source(),
+            });
+        assert!(unauthenticated.is_access_denied());
+        let generic = SerializationError::ObjectStore(object_store::Error::Generic {
+            store: "S3",
+            source: "Access Denied, status: 403, ExpiredToken".into(),
+        });
+        assert!(!generic.is_access_denied());
+        assert!(!generic.is_not_found());
+        let missing = SerializationError::KeyNotFound {
+            key: "metadata.json".to_string(),
+            decoded_key: None,
+            source: Box::new(object_store::Error::NotFound {
+                path: "bucket/metadata.json".to_string(),
+                source: source(),
+            }),
         };
-        assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{error}");
-        let error = p.read_bytes("Access%20Denied.bin").unwrap_err();
-        let SerializationError::Io(io) = &error else {
-            panic!("expected Io, got {error}");
-        };
-        assert_eq!(io.kind(), std::io::ErrorKind::NotFound, "{error}");
-        assert!(error.to_string().contains("pass that name"), "{error}");
+        assert!(missing.is_not_found());
+        assert!(!missing.is_access_denied());
+        let io = SerializationError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(!io.is_access_denied());
+        assert!(std::error::Error::source(&denied).is_some());
     }
 }
