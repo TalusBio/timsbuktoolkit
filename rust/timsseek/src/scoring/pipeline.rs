@@ -1307,9 +1307,9 @@ impl<I: ScorerQueriable> Scorer<I> {
         library_rt_range: Option<(f32, f32)>,
         timings: &mut PrescoreTimings,
     ) -> StratifiedCalibrantHeaps {
-        let flats = self.phase1_gate(lib, flats.to_vec(), timings);
+        let slots = self.phase1_gate(lib, flats.to_vec(), timings);
         self.prescore_batches(lib, capacity_per_band, library_rt_range)
-            .score(&flats, timings)
+            .score(GatedBatch(&slots.0), timings)
     }
 
     /// The Phase-1 slots that pass [`Self::precursor_in_fragmented_range`], in
@@ -1323,7 +1323,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         lib: &ReferenceLibrary,
         flats: Vec<FlatIdx>,
         timings: &mut PrescoreTimings,
-    ) -> Vec<FlatIdx> {
+    ) -> GatedSlots {
         let gated: Vec<FlatIdx> = flats
             .into_iter()
             .filter(|&flat| {
@@ -1337,7 +1337,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             })
             .collect();
         timings.n_passed_filter += gated.len();
-        gated
+        GatedSlots(gated)
     }
 
     /// Create a scorer that keeps its scratch across Phase 1 batches.
@@ -1368,6 +1368,39 @@ impl<I: ScorerQueriable> Scorer<I> {
     }
 }
 
+/// Phase-1 slots that passed [`Scorer::phase1_gate`], in order. Only the gate
+/// makes one, so [`PrescoreBatch::score`] is never handed an ungated slot.
+pub struct GatedSlots(Vec<FlatIdx>);
+
+impl GatedSlots {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consecutive batches of at most `n` slots, in order.
+    pub fn batches(&self, n: usize) -> impl Iterator<Item = GatedBatch<'_>> {
+        self.0.chunks(n).map(GatedBatch)
+    }
+}
+
+/// A batch of [`GatedSlots`].
+#[derive(Clone, Copy)]
+pub struct GatedBatch<'a>(&'a [FlatIdx]);
+
+impl GatedBatch<'_> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
     /// Score a batch into bounded A/B, library-RT-stratified heaps.
     #[cfg_attr(
@@ -1376,15 +1409,17 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
     )]
     pub fn score(
         &mut self,
-        flats: &[FlatIdx],
+        batch: GatedBatch<'_>,
         timings: &mut PrescoreTimings,
     ) -> StratifiedCalibrantHeaps {
+        let flats = batch.0;
         let scorer = self.scorer;
         let library = self.library;
         let get_item = |f| library.item_at(f);
         // The flat index IS the global speclib index (see `Speclib::item_at`),
         // so it doubles as `CalibrantCandidate::speclib_index` -- no separate
-        // chunk offset needed. `flats` already passed `Scorer::phase1_gate`.
+        // chunk offset needed. `flats` passed `Scorer::phase1_gate`: a
+        // `GatedBatch` comes from nowhere else.
 
         let num_cycles = scorer.num_cycles();
         let rt = scorer.prescore_rt();

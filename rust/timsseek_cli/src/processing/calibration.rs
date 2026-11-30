@@ -675,10 +675,10 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
     // Order individual flat indices, not source-order chunks: libraries are
     // commonly ordered by RT, sequence, or decoy variant, and a prefix stop
     // must not inherit any of those structures.
-    for (batch_idx, batch) in ordered.chunks(chunk_size).enumerate().progress_with(pb) {
+    for (batch_idx, batch) in ordered.batches(chunk_size).enumerate().progress_with(pb) {
+        visited += batch.len();
         let batch_heaps = batch_scorer.score(batch, &mut timings);
         heaps.merge_in_place(batch_heaps);
-        visited += batch.len();
 
         calib_dash_hook::on_batch(&mut dash, batch_idx, heaps.iter());
         if visited < total
