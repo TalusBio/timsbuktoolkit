@@ -629,6 +629,7 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
     config: &CalibrationConfig,
     main_lookup: Option<&PrecursorFragmentLookup>,
     mapped_rt_range: Option<(f32, f32)>,
+    dump: Option<&timsseek::scoring::phase1_dump::Phase1Dump>,
 ) -> (
     Vec<CalibrantCandidate>,
     timsseek::scoring::PrescoreTimings,
@@ -670,7 +671,7 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
         }
     });
     let mut visited = 0usize;
-    let mut batch_scorer = pipeline.prescore_batches(speclib, capacity_per_band, rt_range);
+    let mut batch_scorer = pipeline.prescore_batches(speclib, capacity_per_band, rt_range, dump);
 
     // Order individual flat indices, not source-order chunks: libraries are
     // commonly ordered by RT, sequence, or decoy variant, and a prefix stop
@@ -1145,8 +1146,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn phase1_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
+    /// Two candidates on one precursor: fragment 300 is flat at every cycle
+    /// (the higher apex-profile value), fragment 350 one spike (the higher
+    /// lazyscore).
+    fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
         use timsquery::models::{
             DecoyStrategy,
             FragmentFeatureState,
@@ -1154,11 +1157,6 @@ mod tests {
             Row,
             TargetCapabilities,
             TargetColumnsBuilder,
-        };
-        use timsseek::scoring::pipeline::ScoringWorker;
-        use timsseek::scoring::{
-            CalibrantHeap,
-            PrescoreTimings,
         };
 
         // Annotated fragments, three isotopes, decoys as stored.
@@ -1185,8 +1183,6 @@ mod tests {
             frag_intens: Some(vec![1.0, 1.0]),
         })
         .unwrap();
-        // Fragment 300: flat at every cycle, the higher apex-profile value.
-        // Fragment 350: one spike, the higher lazyscore.
         let pipeline = Scorer {
             index: TestIndex {
                 rt: timscentroid::rt_mapping::CycleToRTMapping::new(
@@ -1205,6 +1201,18 @@ mod tests {
             fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
             denoise_traces: false,
         };
+        (library, pipeline)
+    }
+
+    #[test]
+    fn phase1_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
+        use timsseek::scoring::pipeline::ScoringWorker;
+        use timsseek::scoring::{
+            CalibrantHeap,
+            PrescoreTimings,
+        };
+
+        let (library, pipeline) = flat_and_spike_candidates();
         let mut flats = library.geometry().flats();
         let broad = flats.next().unwrap();
         let narrow = flats.next().unwrap();
@@ -1223,6 +1231,7 @@ mod tests {
             &[broad, narrow],
             2,
             library.rt_range(),
+            None,
             &mut timings,
         );
         let mut heap = CalibrantHeap::new(1);
@@ -1231,6 +1240,57 @@ mod tests {
             heap.push(candidate);
         }
         assert_eq!(heap.iter().next().unwrap().speclib_index, narrow);
+    }
+
+    #[test]
+    fn phase1_dump_writes_one_row_per_candidate() {
+        use timsseek::scoring::PrescoreTimings;
+        use timsseek::scoring::phase1_dump::{
+            IDENTITY_COLUMNS,
+            Phase1Dump,
+        };
+        use timsseek::scoring::phase1_record::Phase1Record;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phase1.tsv");
+        let dump = Phase1Dump::create(&path).unwrap();
+        assert!(
+            Phase1Dump::create(&path).is_err(),
+            "an existing dump is not overwritten"
+        );
+        let (library, pipeline) = flat_and_spike_candidates();
+        let flats: Vec<_> = library.geometry().flats().collect();
+        let mut timings = PrescoreTimings::default();
+        let heaps = pipeline.prescore_partitioned_batch(
+            &library,
+            &flats,
+            2,
+            library.rt_range(),
+            Some(&dump),
+            &mut timings,
+        );
+        dump.finish().unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+        assert_eq!(header[..IDENTITY_COLUMNS.len()], IDENTITY_COLUMNS);
+        assert_eq!(header[IDENTITY_COLUMNS.len()..], Phase1Record::COLUMNS);
+        let rows: Vec<Vec<&str>> = lines.map(|line| line.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 2);
+        let rank = header.iter().position(|&c| c == "calibrant_rank").unwrap();
+        let mut dumped: Vec<f32> = rows
+            .iter()
+            .map(|row| {
+                assert_eq!(row.len(), header.len());
+                assert_eq!((row[1], row[2], row[5]), ("2", "1", "ok"));
+                row[rank].parse().unwrap()
+            })
+            .collect();
+        let mut kept: Vec<f32> = heaps.iter().map(|c| c.score.get()).collect();
+        dumped.sort_by(f32::total_cmp);
+        kept.sort_by(f32::total_cmp);
+        assert_eq!(dumped, kept);
     }
 
     #[test]
@@ -1335,7 +1395,8 @@ mod tests {
             assert!(!calibration.has_rt_calibration());
             // Prescore actually visits RT-free rows rather than returning early.
             if library_rt.is_none() {
-                let (_, timings, _) = phase1_prescore(&lib, &pipeline, 10, &config, None, None);
+                let (_, timings, _) =
+                    phase1_prescore(&lib, &pipeline, 10, &config, None, None, None);
                 assert_eq!(timings.n_passed_filter, 1);
                 assert_eq!(pipeline.index.queries.lock().unwrap().len(), 2);
             }

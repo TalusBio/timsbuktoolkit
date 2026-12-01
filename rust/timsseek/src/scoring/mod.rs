@@ -7,6 +7,8 @@ mod denoise;
 pub mod extraction;
 pub mod offsets;
 pub mod parquet_writer;
+pub mod phase1_dump;
+pub mod phase1_record;
 pub mod pipeline;
 pub mod plan;
 pub mod results;

@@ -71,8 +71,13 @@ pub struct Config {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct DiagnosticsConfig {
-    /// Local TSV with modified sequence and charge.
+    /// Local TSV with modified sequence and charge. Also writes
+    /// `precursor_trace.elution_groups.json`, for `timsquery_cli query-index`
+    /// with `"rt": "Unrestricted"` (groups without a Phase 3 apex carry RT 0).
     pub trace_precursors: Option<std::path::PathBuf>,
+    /// Write every Phase-1 candidate to `phase1_candidates.tsv`.
+    #[serde(default)]
+    pub phase1_candidates: bool,
 }
 
 /// The slice of a configuration file `build-library` reads.
@@ -539,7 +544,7 @@ rt = "Unrestricted"
         assert!(c.output.is_none(), "[output] must be commented out");
         assert!(
             c.diagnostics.is_none(),
-            "[diagnostics] must be commented out"
+            "[diagnostics] must stay out of the template"
         );
         assert!(c.staging.is_none(), "[staging] must be commented out");
         assert!(c.library.is_none(), "[library] must be commented out");

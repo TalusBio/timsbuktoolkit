@@ -169,6 +169,23 @@ MINIO_TEST_BUCKET=tims-stage-ci \
 cargo test -p tims_stage --features aws --test minio_smoke
 ```
 
+## Search diagnostics
+
+Debug outputs for `timsseek_cli`, kept out of the default config template. Add to the run's config:
+
+```toml
+[diagnostics]
+trace_precursors = "precursors.tsv"  # local TSV, modified sequence and charge columns
+phase1_candidates = true             # default false
+```
+
+- `trace_precursors` writes `precursor_trace.tsv` and `precursor_trace.elution_groups.json` for
+  the listed precursors. The JSON feeds `timsquery_cli query-index` with `"rt": "Unrestricted"`
+  (groups without a Phase 3 apex carry RT 0).
+- `phase1_candidates` writes every Phase-1 candidate to `phase1_candidates.tsv`. Large.
+
+Both are written to a local output directory; they fail with an S3 `--output-uri`.
+
 ## Tracked scripts
 
 | Path | Purpose |
