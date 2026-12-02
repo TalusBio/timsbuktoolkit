@@ -4,11 +4,17 @@
 
 pub mod grid;
 mod pathfinding;
-mod saved_calibration;
+mod ridge;
+mod saved_fit;
 pub mod types;
-pub use saved_calibration::{
-    CALIBRATION_FORMAT_VERSION,
-    SavedCalibration,
+pub use ridge::{
+    RidgePlacement,
+    ridge_half_width_interp,
+    ridge_placement,
+};
+pub use saved_fit::{
+    SavedFit,
+    SavedRidgeColumn,
 };
 pub use types::{
     LibraryRT,
@@ -170,6 +176,9 @@ pub const CALIBRANT_WEIGHT: f64 = 1.0;
 pub struct RidgeMeasurement {
     /// Center library RT position.
     pub library: LibraryRT<f64>,
+    /// The grid column's library-RT bounds, `(low, high)`: the span this
+    /// measurement stands for.
+    pub library_bounds: (f64, f64),
     /// Half-width of the ridge in y-units (seconds).
     pub half_width: f64,
     /// Weight inside the ridge bounds.
@@ -226,12 +235,18 @@ impl RidgeSummary {
     }
 }
 
-/// Serializable snapshot of calibration data -- points + config.
-/// Used for save/load. Does not include the fitted curve (reconstructed on load).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A [`CalibrationState`]'s persistent form: its points and the exact grid they
+/// were binned on, so [`CalibrationState::from_snapshot`] rebuilds an equal
+/// state. Does not include the fitted curve (refit on load).
+///
+/// Unknown keys are rejected: an extra key could change what the others mean.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationSnapshot {
     pub points: Vec<[f64; 3]>, // [library, observed, weight]
     pub grid_size: usize,
+    pub x_range: (f64, f64),
+    pub y_range: (f64, f64),
     pub lookback: usize,
 }
 
@@ -463,6 +478,8 @@ impl CalibrationState {
                 .map(|p| [p.library, p.observed, p.weight])
                 .collect(),
             grid_size: self.grid_bins(),
+            x_range: self.grid.x_range,
+            y_range: self.grid.y_range,
             lookback: self.lookback,
         }
     }
@@ -472,6 +489,46 @@ impl CalibrationState {
     /// data" case consumers fall back from.
     pub fn ridge_widths(&self) -> &[RidgeMeasurement] {
         &self.ridge_widths
+    }
+
+    /// The current fit in its file form: the curve's nodes, the ridge columns,
+    /// and one on-ridge flag per [`Self::fit_points`] entry, placed by
+    /// [`ridge_placement`] -- the predicate Phase 2 drops calibrants by. `None`
+    /// without a curve.
+    pub fn saved_fit(&self) -> Option<SavedFit> {
+        let curve = self.curve.as_ref()?;
+        let on_ridge: Vec<bool> = self
+            .fit_points
+            .iter()
+            .map(|point| {
+                match ridge_placement(curve, &self.ridge_widths, point.library, point.observed) {
+                    RidgePlacement::Inside { .. } => true,
+                    RidgePlacement::Outside | RidgePlacement::Unpredictable => false,
+                }
+            })
+            .collect();
+        let fit = SavedFit {
+            path: curve
+                .points()
+                .iter()
+                .map(|p| [p.library, p.observed])
+                .collect(),
+            ridge: self
+                .ridge_widths
+                .iter()
+                .map(|m| SavedRidgeColumn {
+                    library_rt: m.library.0,
+                    library_rt_bounds: [m.library_bounds.0, m.library_bounds.1],
+                    half_width_seconds: m.half_width,
+                    ridge_weight: m.ridge_weight,
+                    column_weight: m.column_weight,
+                })
+                .collect(),
+            on_ridge,
+        };
+        assert!(fit.path.len() >= 2, "a curve has at least two nodes");
+        assert_eq!(fit.on_ridge.len(), self.fit_points.len());
+        Some(fit)
     }
 
     /// Measure the width of the evidence "mountain" around the fitted path.
@@ -488,6 +545,8 @@ impl CalibrationState {
         let bins = self.grid.bins;
         let y_span = self.grid.y_range.1 - self.grid.y_range.0;
         let cell_h = y_span / bins as f64;
+        let x_start = self.grid.x_range.0;
+        let cell_w = (self.grid.x_range.1 - x_start) / bins as f64;
 
         // Sync node weights into buffer A, then blur into buffer B
         self.grid.sync_weights();
@@ -543,6 +602,10 @@ impl CalibrationState {
 
             widths.push(RidgeMeasurement {
                 library: LibraryRT(self.grid.grid_cells()[path_idx].center.library),
+                library_bounds: (
+                    x_start + gx as f64 * cell_w,
+                    x_start + (gx + 1) as f64 * cell_w,
+                ),
                 half_width,
                 ridge_weight: total_weight,
                 column_weight,
@@ -561,13 +624,19 @@ impl CalibrationState {
         widths
     }
 
-    /// Reconstruct a CalibrationState from a snapshot.
+    /// Rebuild the state [`Self::snapshot`] was taken from: the same grid, the
+    /// same points in the same order, fit again. `Err(NoPoints)` for a snapshot
+    /// without points, which holds no fit to rebuild.
     pub fn from_snapshot(snapshot: &CalibrationSnapshot) -> Result<Self, CalibRtError> {
         if snapshot.points.is_empty() {
             return Err(CalibRtError::NoPoints);
         }
-        let (x_range, y_range) = point_ranges(snapshot.points.iter().map(|p| (p[0], p[1])))?;
-        let mut state = Self::new(snapshot.grid_size, x_range, y_range, snapshot.lookback)?;
+        let mut state = Self::new(
+            snapshot.grid_size,
+            snapshot.x_range,
+            snapshot.y_range,
+            snapshot.lookback,
+        )?;
         state.update(
             snapshot
                 .points
@@ -655,8 +724,12 @@ mod fit_tests {
             "weights survive into the snapshot"
         );
 
-        // Refitting the snapshot reproduces the curve it was taken from.
+        // Refitting the snapshot rebuilds the state it was taken from, on the
+        // grid's own bounds rather than the points' narrower extent.
         let rebuilt = CalibrationState::from_snapshot(&snap).unwrap();
+        assert_eq!(snap.x_range, (0.0, 10.0));
+        assert_eq!(rebuilt.snapshot(), snap);
+        assert_eq!(rebuilt.saved_fit(), s.saved_fit());
         let (orig, new) = (s.curve().unwrap(), rebuilt.curve().unwrap());
         assert_eq!(orig.points().len(), new.points().len());
         for x in [1.0, 3.3, 7.7] {
@@ -703,6 +776,7 @@ mod ridge_summary_tests {
     fn m(half_width: f64, ridge_weight: f64) -> RidgeMeasurement {
         RidgeMeasurement {
             library: LibraryRT(1.0),
+            library_bounds: (0.5, 1.5),
             half_width,
             ridge_weight,
             column_weight: ridge_weight * 2.0,

@@ -14,6 +14,5 @@ pub use app::{
 pub use frames::{
     CalibrantPoint,
     DEFAULT_RUN_BUDGET_BYTES,
-    REPLAY_BUDGET_BYTES,
 };
 pub use recording::FitRecording;

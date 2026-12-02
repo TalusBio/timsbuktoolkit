@@ -2,7 +2,6 @@ use crate::ScorerQueriable;
 use crate::scoring::pipeline::Scorer;
 pub use calibrt::{
     CALIBRANT_WEIGHT,
-    CALIBRATION_FORMAT_VERSION,
     CalibRtError,
     CalibrationCurve as RTCalibration,
     CalibrationSnapshot,
@@ -11,7 +10,10 @@ pub use calibrt::{
     ObservedRTSeconds,
     Point,
     RidgeMeasurement,
+    RidgePlacement,
     RidgeSummary,
+    ridge_half_width_interp,
+    ridge_placement,
 };
 use rand::rngs::StdRng;
 use rand::{
@@ -31,7 +33,14 @@ use timsquery::models::tolerance::{
     RtTolerance,
 };
 
+mod calibration_file;
 mod mz_fit;
+pub use calibration_file::{
+    CALIBRATION_FORMAT_VERSION,
+    CalibrationFileError,
+    CalibrationRecord,
+    SavedCalibration,
+};
 use mz_fit::{
     MZ_SIGMA_MULTIPLIER,
     fit_mixture,
@@ -132,7 +141,8 @@ pub fn rt_tolerance_from_ridge(half_width_seconds: f64, floor_minutes: f32) -> f
 
 /// Per-dimension residual statistics. `1.4826 * mad` is a robust stdev
 /// estimator (equals stdev for Gaussian data, resists outliers otherwise).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ErrorStats {
     pub mean: f32,
     pub stdev: f32,
@@ -173,11 +183,10 @@ impl ErrorStats {
 }
 
 /// Residual statistics per measurement dimension.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DimensionErrors {
-    #[serde(alias = "mz_ppm")]
     pub ms1_mz_ppm: ErrorStats,
-    #[serde(default)]
     pub ms2_mz_ppm: ErrorStats,
     pub mobility_pct: ErrorStats,
     pub rt_seconds: ErrorStats,
@@ -281,7 +290,8 @@ fn warn_mz_fallback(level: &str, outcome: MzFitOutcome, tolerance: MzTolerance) 
 }
 
 /// Uniform signed ppm bins. The final bin includes its upper edge.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MzErrorHistogram {
     pub start_ppm: f64,
     pub bin_width_ppm: f64,
@@ -327,13 +337,15 @@ impl MzErrorHistogram {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MzErrorHistograms {
     pub ms1: MzErrorHistogram,
     pub ms2: MzErrorHistogram,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MzFits {
     pub ms1: MzFitOutcome,
     pub ms2: MzFitOutcome,
@@ -341,6 +353,7 @@ pub struct MzFits {
 
 /// How tolerances are derived from `DimensionErrors`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DerivationParams {
     /// Model used for m/z. Mobility and RT use MAD.
     pub method: String,
@@ -349,6 +362,7 @@ pub struct DerivationParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SigmaTriplet {
     pub mz: f32,
     pub mobility: f32,
@@ -356,6 +370,7 @@ pub struct SigmaTriplet {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FloorsTriplet {
     pub mobility_pct: f32,
     pub rt_minutes: f32,
@@ -612,33 +627,35 @@ impl CalibrationResult {
         }
     }
 
-    /// Write the calibration where a viewer or the dashboard can read it.
+    /// Write the calibration where a viewer can read it.
     ///
-    /// The grid's snapshot is the record of the fit -- a reader refits it to get
-    /// the curve and the ridge widths back. Everything a search measured that the
-    /// grid does not know goes in [`ResidualBlock`].
+    /// The grid is the record of the fit: the file holds its snapshot, which a
+    /// reader rebuilds into the same grid, and the fit it holds. Everything a
+    /// search measured that the grid does not know goes in [`ResidualBlock`].
     pub fn save_json(
         &self,
         rt_range_seconds: [f64; 2],
         n_scored: usize,
         path: &std::path::Path,
     ) -> Result<(), String> {
-        SavedCalibration::new(
+        let residuals = ResidualBlock {
+            errors: self.errors.clone(),
+            mz_error_histograms: self.mz_error_histograms.clone(),
+            mz_fits: self.mz_fits,
+            poisson_gain: self.poisson_gain,
+            derivation: self.derivation.clone().unwrap_or_default(),
+            tolerance: self.unrestricted_rt_tolerance(),
+        };
+        CalibrationRecord {
+            state: &self.state,
             rt_range_seconds,
-            self.state.snapshot(),
-            self.rt_tolerance_minutes,
-            Some(ResidualBlock {
-                errors: self.errors.clone(),
-                mz_error_histograms: self.mz_error_histograms.clone(),
-                mz_fits: self.mz_fits,
-                poisson_gain: self.poisson_gain,
-                derivation: self.derivation.clone().unwrap_or_default(),
-                tolerance: self.unrestricted_rt_tolerance(),
-            }),
+            library_rt_axis: &self.library_rt_axis,
+            rt_tolerance_minutes: self.rt_tolerance_minutes,
+            residuals: Some(&residuals),
             n_scored,
-        )
-        .with_library_rt_axis(self.library_rt_axis.clone())
+        }
         .write(path)
+        .map_err(|error| error.to_string())
     }
 
     /// No measured dimensions: preserve configured windows and search all RT.
@@ -654,44 +671,24 @@ impl CalibrationResult {
     }
 }
 
-/// The calibration file format, carrying the residual block a search measures.
-pub type SavedCalibration = calibrt::SavedCalibration<ResidualBlock>;
-
 /// The residual statistics a search measures at its calibrant apexes, and the
 /// m/z and mobility windows derived from them.
+///
+/// Serializes as the `residuals` block of `calibration.json`, so a change here
+/// changes the file; the golden test in `calibration_file` pins its layout.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ResidualBlock {
     pub errors: DimensionErrors,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // `Option::deserialize` makes each nullable key required: v6 writes `null`.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub mz_error_histograms: Option<MzErrorHistograms>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub mz_fits: Option<MzFits>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub poisson_gain: Option<f64>,
     pub derivation: DerivationParams,
     pub tolerance: Tolerance,
-}
-
-/// Linearly interpolate the ridge half-width at a given library RT (seconds).
-/// Endpoints clamp; empty input returns None.
-pub fn ridge_half_width_interp(widths: &[RidgeMeasurement], library_rt_s: f64) -> Option<f64> {
-    if widths.is_empty() {
-        return None;
-    }
-    if library_rt_s <= widths[0].library.0 {
-        return Some(widths[0].half_width);
-    }
-    if library_rt_s >= widths[widths.len() - 1].library.0 {
-        return Some(widths[widths.len() - 1].half_width);
-    }
-    let pos = widths.partition_point(|m| m.library.0 < library_rt_s);
-    if pos == 0 {
-        return Some(widths[0].half_width);
-    }
-    let left = &widths[pos - 1];
-    let right = &widths[pos];
-    let t = (library_rt_s - left.library.0) / (right.library.0 - left.library.0).max(1e-9);
-    Some(left.half_width + t * (right.half_width - left.half_width))
 }
 
 #[cfg(test)]
@@ -752,8 +749,7 @@ mod tests {
             let path = dir.path().join("calibration.json");
             result.save_json([0.0, 600.0], 10, &path).unwrap();
             let (saved, _) = SavedCalibration::read(&path, None).unwrap();
-            assert_eq!(saved.version, "v5");
-            assert!(saved.calibration.points.is_empty());
+            assert!(saved.calibration().points.is_empty());
             let residuals = saved.residuals.unwrap();
             assert_eq!(residuals.tolerance.ms1, primary.ms1);
             assert_eq!(residuals.tolerance.ms2, primary.ms2);
@@ -902,6 +898,116 @@ mod tests {
         ));
     }
 
+    /// The engine writes the fit its own state holds: the file's record
+    /// equals what the search fit, and flags the calibrants Phase 2 drops.
+    /// Outliers far off the line make both flags occur.
+    #[test]
+    fn a_search_writes_the_fit_it_ran() {
+        let (grid_size, lookback) = (16, 4);
+        let line = (0..40).map(|i| (f64::from(i) * 10.0, 30.0 + f64::from(i) * 17.0));
+        let outliers = [(50.0, 600.0), (300.0, 40.0)];
+        let points: Vec<(f64, f64)> = line.chain(outliers).collect();
+        let mut state = CalibratedGrid::deferred(grid_size, lookback).unwrap();
+        state.refit(grid_size, points.iter().copied()).unwrap();
+        let original = CalibrationResult::new(state, 1.25, (7.5, 8.5), (2.5, 3.5)).unwrap();
+        let dir = save_fixture(&original);
+
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("calibration.json")).unwrap())
+                .unwrap();
+        let fit = original
+            .state()
+            .saved_fit()
+            .expect("the fixture fits a curve");
+        let mut recorded = serde_json::to_value(&fit).unwrap();
+        recorded["status"] = serde_json::json!("fitted");
+        assert_eq!(written["fit"], recorded);
+
+        let curve = original.state().curve().unwrap();
+        let widths = original.state().ridge_widths();
+        for (point, &on_ridge) in points.iter().zip(&fit.on_ridge) {
+            let placement = ridge_placement(curve, widths, point.0, point.1);
+            let inside = match placement {
+                RidgePlacement::Inside { .. } => true,
+                RidgePlacement::Outside | RidgePlacement::Unpredictable => false,
+            };
+            assert_eq!(on_ridge, inside, "{point:?}");
+        }
+        assert_eq!(fit.on_ridge[points.len() - 2..], [false, false], "outliers");
+        for column in &fit.ridge {
+            assert!(
+                column.library_rt_bounds[0] <= column.library_rt,
+                "{column:?}"
+            );
+            assert!(
+                column.library_rt < column.library_rt_bounds[1],
+                "{column:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_calibration_without_a_curve_records_no_curve() {
+        let mut calibration = sample_calibration();
+        calibration.state = CalibratedGrid::deferred(10, 3).unwrap();
+        let dir = save_fixture(&calibration);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("calibration.json")).unwrap())
+                .unwrap();
+        assert_eq!(written["fit"], serde_json::json!({"status": "no_curve"}));
+    }
+
+    /// A named edit of a written v6 file.
+    type Edit = (&'static str, fn(&mut serde_json::Value));
+
+    /// v6 residuals require every key and refuse keys v6 does not define,
+    /// including v4's `errors.mz_ppm`. The tolerance block goes through
+    /// `timsquery::Tolerance`'s own, more lenient, deserializer.
+    #[test]
+    fn v6_residuals_require_every_key_and_refuse_unknown_ones() {
+        let dir = save_fixture(&sample_calibration());
+        let path = dir.path().join("calibration.json");
+        let v6: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(SavedCalibration::from_json_str(&v6.to_string()).is_ok());
+
+        let edits: [Edit; 5] = [
+            ("v4 mz_ppm errors", |json| {
+                let errors = json["residuals"]["errors"].as_object_mut().unwrap();
+                let stats = errors.remove("ms1_mz_ppm").unwrap();
+                errors.insert("mz_ppm".to_string(), stats);
+            }),
+            ("missing ms2 errors", |json| {
+                json["residuals"]["errors"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("ms2_mz_ppm");
+            }),
+            ("mz_ppm floor", |json| {
+                json["residuals"]["derivation"]["floors"]["mz_ppm"] = serde_json::json!(5.0);
+            }),
+            ("missing nullable key", |json| {
+                json["residuals"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("poisson_gain");
+            }),
+            ("unknown stats key", |json| {
+                json["residuals"]["errors"]["rt_seconds"]["extra"] = serde_json::json!(1);
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut json = v6.clone();
+            edit(&mut json);
+            assert!(
+                matches!(
+                    SavedCalibration::from_json_str(&json.to_string()),
+                    Err(CalibrationFileError::Shape { .. })
+                ),
+                "{what}"
+            );
+        }
+    }
+
     #[test]
     fn a_saved_snapshot_refits_to_the_same_calibration() {
         let axis = timsquery::RtAxis::NormalizedIndex {
@@ -921,6 +1027,7 @@ mod tests {
 
         let residuals = saved
             .residuals
+            .as_ref()
             .expect("a search's calibration carries its residuals");
         assert_eq!(residuals.tolerance.ms1, MzTolerance::Ppm((7.5, 8.5)));
         assert_eq!(residuals.tolerance.ms2, residuals.tolerance.ms1);
@@ -933,7 +1040,7 @@ mod tests {
             original.errors().rt_seconds.n
         );
 
-        let refit = CalibratedGrid::from_snapshot(&saved.calibration).unwrap();
+        let refit = CalibratedGrid::from_snapshot(saved.calibration()).unwrap();
         assert_eq!(refit.fit_points(), original.state().fit_points());
 
         let reloaded =
@@ -1034,9 +1141,10 @@ mod tests {
         assert_eq!(nothing.rt_minutes, params.floors.rt_minutes);
     }
 
-    /// A file with no `residuals` block, as a tool that measures none writes it.
+    /// A file with `residuals: null`, as a tool that measures none writes it.
     /// Spelled out rather than round-tripped through our own writer, so the test
-    /// pins the layout a reader must accept.
+    /// pins the layout a reader must accept. Its `fit` record is skipped: readers
+    /// refit the snapshot.
     fn foreign_file(version: &str) -> String {
         format!(
             r#"{{
@@ -1047,10 +1155,14 @@ mod tests {
                 "points": [[0.0, 30.0, 1.0], [100.0, 200.0, 1.0],
                            [200.0, 370.0, 1.0], [300.0, 540.0, 1.0]],
                 "grid_size": 16,
+                "x_range": [0.0, 300.0],
+                "y_range": [30.0, 540.0],
                 "lookback": 4
               }},
               "rt_tolerance_minutes": 1.25,
-              "n_scored": 999
+              "residuals": null,
+              "n_scored": 999,
+              "fit": {{"status": "no_curve"}}
             }}"#
         )
     }
@@ -1070,7 +1182,7 @@ mod tests {
 
         assert!(saved.residuals.is_none());
         assert_eq!(saved.n_calibrants(), 4);
-        assert!(CalibratedGrid::from_snapshot(&saved.calibration).is_ok());
+        assert!(CalibratedGrid::from_snapshot(saved.calibration()).is_ok());
     }
 
     /// A foreign version must be refused rather than reinterpreted: the reader
@@ -1080,7 +1192,8 @@ mod tests {
     fn read_refuses_a_foreign_version() {
         let dir = write_foreign("v2");
         let err = SavedCalibration::read(&dir.path().join("calibration.json"), Some([0.0, 1200.0]))
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("v2") && err.contains(CALIBRATION_FORMAT_VERSION),
             "{err}"
@@ -1110,31 +1223,5 @@ mod tests {
         assert_eq!(sampler.samples()[1].len(), MZ_SAMPLES_PER_RUN);
         assert!(sampler.samples()[0].contains(&2000.0));
         assert!(sampler.samples()[1].contains(&0.0));
-    }
-
-    #[test]
-    fn v4_shared_tolerance_loads_for_both_levels() {
-        let dir = save_fixture(&sample_calibration());
-        let path = dir.path().join("calibration.json");
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        json["version"] = serde_json::json!("v4");
-        let tolerance = json["residuals"]["tolerance"].as_object_mut().unwrap();
-        let shared = tolerance.remove("ms1").unwrap();
-        tolerance.remove("ms2").unwrap();
-        tolerance.insert("ms".to_string(), shared);
-        let errors = json["residuals"]["errors"].as_object_mut().unwrap();
-        let legacy_stats = errors.remove("ms1_mz_ppm").unwrap();
-        errors.remove("ms2_mz_ppm").unwrap();
-        errors.insert("mz_ppm".to_string(), legacy_stats);
-        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        let (saved, _) = SavedCalibration::read(&path, None).unwrap();
-        assert_eq!(saved.version, "v4");
-        let residuals = saved.residuals.unwrap();
-        assert_eq!(residuals.tolerance.ms1, MzTolerance::Ppm((7.5, 8.5)));
-        assert_eq!(residuals.tolerance.ms2, residuals.tolerance.ms1);
-        assert_eq!(residuals.errors.ms1_mz_ppm.n, 3);
-        assert_eq!(residuals.errors.ms2_mz_ppm.n, 0);
-        assert!(residuals.mz_error_histograms.is_none());
     }
 }

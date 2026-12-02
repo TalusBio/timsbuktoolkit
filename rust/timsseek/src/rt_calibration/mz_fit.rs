@@ -13,6 +13,7 @@ const SQRT_TWO_PI: f64 = 2.506_628_274_631_000_2;
 
 /// Gaussian center and standard deviation, both in ppm.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MzFit {
     pub mu: f64,
     pub sigma: f64,
@@ -36,13 +37,13 @@ pub enum MzFitFailure {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MzFitOutcome {
     Fitted(MzFit),
     Fallback {
         reason: MzFitFailure,
         n: usize,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(deserialize_with = "Option::deserialize")]
         estimate: Option<MzFit>,
     },
 }

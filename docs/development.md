@@ -9,7 +9,6 @@ Reference for working on timsbuktoolkit. All binaries ship `--help` for CLI flag
 | `timsseek` | `timsseek_cli` | Peptide-centric search |
 | `timsquery_cli` | `timsquery_cli` | Low-level timsTOF query |
 | `timsquery_viewer` | `timsquery_viewer` | GUI viewer for query results |
-| `calib_dash` | `calib_dash` | Replay a saved `calibration.json` in the RT-calibration dashboard |
 
 Run any with `--help` for the full flag list.
 
@@ -50,15 +49,45 @@ center on detected apex RT and observed mobility.
 Results format 6 removes the unused competition-group margin columns. Format 5
 added `library_rt_axis` Parquet metadata. Unavailable library
 RT, calibrated RT and RT residuals are NaN; observed apex RT remains seconds.
-Calibration format v5 records separate MS1 and MS2 m/z tolerances, per-level
-peak-error distributions, and Gaussian + uniform fit diagnostics. Each ppm
+Calibration format v6 records separate MS1 and MS2 m/z tolerances, per-level
+peak-error distributions, Gaussian + uniform fit diagnostics, and a required
+`fit` record (below). Each ppm
 window is the fitted Gaussian center ± three standard deviations, clipped to
 the extraction window. A fit needs at least 32 in-window samples. Fits without
 a usable Gaussian component and absolute-Da windows keep the configured
 tolerance. The file records the input library axis and effective tolerance
 enums. An empty RT snapshot means no RT fit, and residuals can still contain
-m/z and mobility calibration. Readers also accept v4, where the saved m/z
-tolerance applies to both levels. Explicit `rt_seconds` JSON/Python inputs remain
+m/z and mobility calibration.
+
+`calibrt::CalibrationState` is the one source of the file's RT content. A writer
+builds a `timsseek::rt_calibration::CalibrationRecord` around the fitted state
+and records `state.snapshot()` and the state's own fit; nothing refits on
+write. The snapshot holds the points, `grid_size`, `lookback` and the grid's
+`x_range` and `y_range`, so `CalibrationState::from_snapshot` rebuilds the same
+grid even when it was fit on bounds wider than its points. A reader gets
+`SavedCalibration`. The `calibration_file` module keeps the versioned
+top-level layout private: a reader takes the `version` key first, parses the
+body with that version's struct, and converts it into `SavedCalibration`. Only
+v6 is read: older versions, like an unknown or missing one, are a typed
+`CalibrationFileError`, as is a body that does not match its version. Writers
+always emit the current version. The nested blocks (snapshot, axis, residuals)
+serialize through the in-memory types' own serde, so changing one of those types
+changes the file; a golden test in `calibration_file` pins the v6 bytes. The
+top level, the snapshot and the residual structs reject unknown keys and
+require every key (nullable ones are written as `null`); the tolerance block
+uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases. The
+viewer's unversioned session store embeds a snapshot too; one it cannot read
+drops the restored calibration with a warning, not the session.
+`fit` is written for reports and never read: a reader requires the key but
+skips its value.
+`fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
+`path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
+library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
+half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
+`on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
+drops calibrants by). When the state holds no curve (for example
+fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit
+`rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are
 supplied or filled in.
 Rust source geometry exposes `LibraryRT<f32>` through `Target` and `OwnedTarget`.
@@ -91,8 +120,6 @@ preserving the original opaque labels separately; even a string such as `y3`
 is not interpreted as chemistry. The query reader's target-list JSON schemas
 (`Target` and `ElutionGroupInput` arrays) still supply geometry without reference
 intensities, so those reader routes remain extraction-only.
-
-Standalone `calib_dash` reads saved `calibration.json`, not a spectral library.
 
 [Analyte module documentation](../rust/timsquery/src/chemistry/analyte.rs) documents chemistry storage, reader mappings,
 library-wide sequence eligibility, and the format 5 changes.
