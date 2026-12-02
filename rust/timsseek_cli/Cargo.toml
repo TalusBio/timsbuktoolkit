@@ -75,3 +75,6 @@ sha2 = "0.10"
 timsquery = { path = "../timsquery", features = ["test-support"] }
 # `RankScore::for_tests` for the calibration tests.
 timsseek = { path = "../timsseek", default-features = false, features = ["test-support"] }
+
+[lints]
+workspace = true

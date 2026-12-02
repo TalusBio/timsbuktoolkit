@@ -61,7 +61,6 @@ indicatif = { version = "0.18.0", features = ["rayon"] }
 
 # Keep versions in sync. arrow drops csv/ipc/json; parquet keeps every codec so
 # any speclib reads.
-parquet_derive = { version = "59.2" }
 parquet = { version = "59.2" }
 arrow = { version = "59.2", default-features = false }
 

@@ -31,3 +31,6 @@ egui_plot = { version = "0.34", optional = true }
 # Deterministic synthetic-data RNG
 rand = "0.9"
 rand_chacha = "0.9"
+
+[lints]
+workspace = true

@@ -16,6 +16,5 @@ tracing = { workspace = true }
 rand = "0.9"
 tracing-subscriber = { workspace = true }
 
-[lib]
-
-
+[lints]
+workspace = true
