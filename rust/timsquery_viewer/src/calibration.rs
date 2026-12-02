@@ -20,7 +20,6 @@ use std::thread::JoinHandle;
 use eframe::egui;
 
 use calibrt::{
-    CALIBRANT_WEIGHT,
     CalibrationState,
     LibraryRT,
     ObservedRTSeconds,
@@ -39,7 +38,9 @@ use timsquery::models::tolerance::{
 };
 use timsquery::serde::IndexedPeaksHandle;
 use timsseek::rt_calibration::{
+    CalibrationRecord,
     ResidualBlock,
+    SavedCalibration,
     rt_tolerance_from_ridge,
 };
 use timsseek::scoring::apex_finding::TraceScorer;
@@ -139,9 +140,6 @@ pub struct ViewerCalibrationState {
     thread_control: Arc<AtomicU8>,
     receiver: Option<Receiver<CalibrationMessage>>,
 
-    /// Latest calibrant points: (library_rt, apex_rt).
-    pub snapshot_points: Vec<(LibraryRT<f64>, ObservedRTSeconds<f64>)>,
-
     /// The search's own calibration settings, so the viewer does not fit on a
     /// grid the search would not use. Defaults: the viewer has no config file.
     search: CalibrationConfig,
@@ -164,7 +162,6 @@ impl Default for ViewerCalibrationState {
             thread_handle: None,
             thread_control: Arc::new(AtomicU8::new(CONTROL_STOP_REQUESTED)),
             receiver: None,
-            snapshot_points: Vec::new(),
             search,
         }
     }
@@ -179,27 +176,19 @@ impl ViewerCalibrationState {
         let (Some(snapshot), Some(axis)) = (snapshot, axis) else {
             return Self::default();
         };
-        if snapshot.points.is_empty() {
-            return Self::default();
-        }
-
-        let snapshot_points: Vec<(LibraryRT<f64>, ObservedRTSeconds<f64>)> = snapshot
-            .points
-            .iter()
-            .map(|p| (LibraryRT(p[0]), ObservedRTSeconds(p[1])))
-            .collect();
-        let n_calibrants_found = snapshot_points.len();
-
-        let calibration_state = calibrt::CalibrationState::from_snapshot(&snapshot).ok();
+        let calibration_state = match CalibrationState::from_snapshot(&snapshot) {
+            Ok(state) => state,
+            Err(error) => {
+                tracing::warn!("Dropping the saved calibration: it does not rebuild: {error:?}");
+                return Self::default();
+            }
+        };
+        let n_calibrants_found = calibration_state.fit_points().len();
         let search = CalibrationConfig::default();
 
         Self {
-            phase: if calibration_state.is_some() {
-                CalibrationPhase::Done
-            } else {
-                CalibrationPhase::Idle
-            },
-            calibration_state,
+            phase: CalibrationPhase::Done,
+            calibration_state: Some(calibration_state),
             generation: 0,
             library_rt_axis: axis,
             n_scored: n_calibrants_found,
@@ -211,38 +200,18 @@ impl ViewerCalibrationState {
             thread_handle: None,
             thread_control: Arc::new(AtomicU8::new(CONTROL_STOP_REQUESTED)),
             receiver: None,
-            snapshot_points,
             search,
         }
     }
 
-    /// Extract snapshot for persistence (returns None if no calibration data).
+    /// The fitted state's snapshot, for the session store. `None` without
+    /// calibrant points: there is nothing to restore.
     pub fn snapshot_for_persistence(&self) -> Option<calibrt::CalibrationSnapshot> {
-        if self.snapshot_points.is_empty() {
+        let state = self.calibration_state.as_ref()?;
+        if state.fit_points().is_empty() {
             return None;
         }
-        Some(self.snapshot())
-    }
-
-    /// The calibration as a snapshot stores it: points plus grid config.
-    fn snapshot(&self) -> calibrt::CalibrationSnapshot {
-        calibrt::CalibrationSnapshot {
-            points: self.persisted_points(),
-            grid_size: self
-                .calibration_state
-                .as_ref()
-                .map_or(self.search.grid_size, CalibrationState::grid_bins),
-            lookback: self.search.dp_lookback,
-        }
-    }
-
-    /// The calibrant points as a snapshot stores them: `[library_rt,
-    /// observed_rt, weight]`.
-    fn persisted_points(&self) -> Vec<[f64; 3]> {
-        self.snapshot_points
-            .iter()
-            .map(|&(lib, obs)| [lib.0, obs.0, CALIBRANT_WEIGHT])
-            .collect()
+        Some(state.snapshot())
     }
 
     /// Start the calibration background thread.
@@ -262,7 +231,6 @@ impl ViewerCalibrationState {
         self.generation += 1;
         self.n_scored = 0;
         self.n_calibrants_found = 0;
-        self.snapshot_points.clear();
         self.elution_group_count = elution_groups.len();
 
         // No calibration state yet: the grid geometry comes from the calibrant
@@ -333,7 +301,6 @@ impl ViewerCalibrationState {
         self.phase = CalibrationPhase::Idle;
         self.n_scored = 0;
         self.n_calibrants_found = 0;
-        self.snapshot_points.clear();
         self.generation += 1;
         if let Some(cs) = &mut self.calibration_state {
             cs.reset();
@@ -358,7 +325,7 @@ impl ViewerCalibrationState {
         };
 
         let mut changed = false;
-        let mut new_points = false;
+        let mut latest_points = None;
 
         loop {
             match rx.try_recv() {
@@ -369,8 +336,7 @@ impl ViewerCalibrationState {
                 }) => {
                     self.n_scored = n_scored;
                     self.n_calibrants_found = heap_len;
-                    self.snapshot_points = points;
-                    new_points = true;
+                    latest_points = Some(points);
                     changed = true;
                 }
                 Ok(CalibrationMessage::Done { n_scored }) => {
@@ -398,20 +364,20 @@ impl ViewerCalibrationState {
 
         // Each snapshot is the full heap, not a delta, so only the last one
         // drained is worth fitting.
-        if new_points {
-            self.refit();
+        if let Some(points) = latest_points {
+            self.refit(&points);
         }
 
         changed
     }
 
-    /// Re-fit the curve to `self.snapshot_points`, on a grid the points themselves
+    /// Re-fit the curve to `points`, on a grid the points themselves
     /// span rather than the file's acquisition RT range -- which would clamp an
     /// iRT-scaled library, whose RTs fall entirely outside it, into one edge column.
     ///
     /// A geometry the points cannot support leaves the previous fit alone: a later
     /// snapshot with more calibrants may well span a usable range.
-    fn refit(&mut self) {
+    fn refit(&mut self, points: &[(LibraryRT<f64>, ObservedRTSeconds<f64>)]) {
         let lookback = self.search.dp_lookback;
         let bins = self
             .calibration_state
@@ -428,14 +394,13 @@ impl ViewerCalibrationState {
             },
         };
 
-        let points = self
-            .snapshot_points
+        let pairs = points
             .iter()
             .map(|&(lib_rt, apex_rt)| (lib_rt.0, apex_rt.0));
-        let (x_range, y_range) = match cs.refit(bins, points) {
+        let (x_range, y_range) = match cs.refit(bins, pairs) {
             Ok(ranges) => ranges,
             Err(e) => {
-                let n = self.snapshot_points.len();
+                let n = points.len();
                 tracing::warn!("Calibration refit skipped over {n} points: {e:?}");
                 return;
             }
@@ -608,54 +573,56 @@ impl ViewerCalibrationState {
 
     /// Write the current calibration where the search's reader can load it.
     ///
-    /// The points and their geometry come from the fitted grid, so a reader
-    /// refits the same curve and the same ridge widths the viewer is showing.
-    /// The residual statistics are the ones this file was loaded with, since the
-    /// viewer measures no residuals of its own -- see [`Self::residuals`].
+    /// The file records the fitted grid itself, so a reader rebuilds the curve
+    /// and the ridge widths the viewer is showing. Without a fit it records an
+    /// empty grid at the search's geometry. The residual statistics are the ones
+    /// this file was loaded with, since the viewer measures no residuals of its
+    /// own -- see [`Self::residuals`].
     pub fn save_to_file(
         &self,
         path: &std::path::Path,
         rt_range_seconds: [f64; 2],
     ) -> Result<(), String> {
-        use timsseek::rt_calibration::SavedCalibration;
-
+        let empty;
+        let state = match &self.calibration_state {
+            Some(state) => state,
+            None => {
+                empty = CalibrationState::deferred(self.search.grid_size, self.search.dp_lookback)
+                    .map_err(|error| format!("no calibration grid to save: {error:?}"))?;
+                &empty
+            }
+        };
         let tol = self.derived_tolerances.as_ref();
-        SavedCalibration::new(
+        CalibrationRecord {
+            state,
             rt_range_seconds,
-            self.snapshot(),
-            tol.map_or(0.0, |t| t.rt_tolerance_minutes),
-            self.residuals.clone(),
-            self.n_scored,
-        )
-        .with_library_rt_axis(self.library_rt_axis.clone())
+            library_rt_axis: &self.library_rt_axis,
+            rt_tolerance_minutes: tol.map_or(0.0, |t| t.rt_tolerance_minutes),
+            residuals: self.residuals.as_ref(),
+            n_scored: self.n_scored,
+        }
         .write(path)
+        .map_err(|error| error.to_string())
     }
 
-    /// Deserialize calibration state from a saved calibration, returning the
-    /// provenance warning if the file may not belong to the loaded raw run.
+    /// Load a saved calibration, returning the provenance warning if the file
+    /// may not belong to the loaded raw run.
     pub fn load_from_file(
         &mut self,
         path: &std::path::Path,
         raw_rt_range: Option<[f64; 2]>,
     ) -> Result<Option<String>, String> {
-        use timsseek::rt_calibration::SavedCalibration;
+        let (saved, warning) =
+            SavedCalibration::read(path, raw_rt_range).map_err(|error| error.to_string())?;
 
-        let (saved, warning) = SavedCalibration::read(path, raw_rt_range)?;
-
+        let calibration_state = match CalibrationState::from_snapshot(saved.calibration()) {
+            Ok(state) => Some(state),
+            // An m/z-only calibration: no RT fit to rebuild.
+            Err(calibrt::CalibRtError::NoPoints) => None,
+            Err(error) => return Err(format!("calibration grid does not rebuild: {error:?}")),
+        };
+        self.calibration_state = calibration_state;
         self.library_rt_axis = saved.library_rt_axis.clone();
-
-        self.snapshot_points.clear();
-        self.calibration_state = None;
-        // Reconstruct CalibrationState from the snapshot
-        if let Ok(cal) = calibrt::CalibrationState::from_snapshot(&saved.calibration) {
-            self.snapshot_points = saved
-                .calibration
-                .points
-                .iter()
-                .map(|p| (LibraryRT(p[0]), ObservedRTSeconds(p[1])))
-                .collect();
-            self.calibration_state = Some(cal);
-        }
 
         self.n_calibrants_found = saved.n_calibrants();
         self.n_scored = saved.n_scored;
@@ -1044,20 +1011,6 @@ impl ViewerCalibrationState {
                         );
                     }
                 }
-            } else if !self.snapshot_points.is_empty() {
-                // Fallback: show raw calibrant points if CalibrationState
-                // hasn't been built yet.
-                let raw_pts: Vec<[f64; 2]> = self
-                    .snapshot_points
-                    .iter()
-                    .map(|&(lib_rt, apex_rt)| [lib_rt.0, apex_rt.0])
-                    .collect();
-
-                plot_ui.points(
-                    Points::new("calibrants", PlotPoints::new(raw_pts))
-                        .color(egui::Color32::from_rgb(70, 130, 230))
-                        .radius(3.0_f32),
-                );
             }
         });
     }
@@ -1219,7 +1172,6 @@ mod tests {
         assert!(grid.curve().is_some());
         let mut viewer = ViewerCalibrationState::default();
         viewer.calibration_state = Some(grid);
-        viewer.snapshot_points = vec![(LibraryRT(0.0), ObservedRTSeconds(30.0))];
         let calibration = CalibrationResult::from_measurements(
             CalibrationState::deferred(10, 3).unwrap(),
             &Tolerance::default(),
@@ -1238,12 +1190,54 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         loaded.unwrap();
         assert!(viewer.calibration_state.is_none());
-        assert!(viewer.snapshot_points.is_empty());
         assert_eq!(viewer.library_rt_axis, timsquery::RtAxis::Absent);
         let residuals = viewer.residuals.as_ref().unwrap();
         assert_eq!(residuals.errors.ms1_mz_ppm.n, 2);
         assert_eq!(residuals.errors.ms2_mz_ppm.n, 2);
         assert_eq!(&residuals.tolerance.ms1, calibration.ms1_mz_tolerance());
         assert_eq!(&residuals.tolerance.ms2, calibration.ms2_mz_tolerance());
+    }
+
+    /// The grid the viewer shows is the grid it saves, and the one a file load
+    /// or a session restore rebuilds -- on its own bounds, not the points'.
+    #[test]
+    fn save_load_and_restore_rebuild_the_grid_on_screen() {
+        let mut grid = CalibrationState::new(10, (-50.0, 150.0), (0.0, 300.0), 3).unwrap();
+        let points = (0..10).map(|i| {
+            let library = f64::from(i) * 10.0;
+            (
+                LibraryRT(library),
+                ObservedRTSeconds(30.0 + library * 1.5),
+                1.0,
+            )
+        });
+        grid.update(points).unwrap();
+        grid.fit();
+        let mut viewer = ViewerCalibrationState::default();
+        viewer.calibration_state = Some(grid);
+        let shown = viewer.calibration_state.as_ref().unwrap();
+        let (snapshot, fit) = (shown.snapshot(), shown.saved_fit());
+        assert!(fit.is_some());
+
+        let path = std::env::temp_dir().join(format!(
+            "tbtk-viewer-calibration-round-trip-{}.json",
+            std::process::id()
+        ));
+        viewer.save_to_file(&path, [0.0, 600.0]).unwrap();
+        let mut loaded = ViewerCalibrationState::default();
+        let result = loaded.load_from_file(&path, None);
+        std::fs::remove_file(&path).unwrap();
+        result.unwrap();
+        let rebuilt = loaded.calibration_state.as_ref().unwrap();
+        assert_eq!(rebuilt.snapshot(), snapshot);
+        assert_eq!(rebuilt.saved_fit(), fit);
+
+        let restored = ViewerCalibrationState::from_snapshot(
+            viewer.snapshot_for_persistence(),
+            Some(timsquery::RtAxis::Unspecified),
+        );
+        let rebuilt = restored.calibration_state.as_ref().unwrap();
+        assert_eq!(rebuilt.snapshot(), snapshot);
+        assert_eq!(rebuilt.saved_fit(), fit);
     }
 }

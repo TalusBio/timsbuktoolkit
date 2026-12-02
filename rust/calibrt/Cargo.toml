@@ -7,13 +7,13 @@ license.workspace = true
 [dependencies]
 array2d = { path = "../array2d" }
 serde = { workspace = true }
-serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 # Only `examples/calibrt.rs` generates sample data, so this stays out of the
 # normal dependencies of every crate that pulls calibrt in.
 rand = "0.9"
+serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [lints]

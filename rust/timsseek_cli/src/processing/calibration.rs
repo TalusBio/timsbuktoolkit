@@ -33,8 +33,9 @@ use timsseek::rt_calibration::{
     MzErrorSamples,
     Point,
     RTCalibration,
+    RidgePlacement,
     RidgeSummary,
-    ridge_half_width_interp,
+    ridge_placement,
 };
 use timsseek::scoring::blocks::poisson::{
     CalibrantGainScratch,
@@ -827,19 +828,14 @@ where
 
         let rt_residual = match (cal_curve, *library_rt_opt) {
             (Some(curve), Some(library_rt)) => {
-                let predicted = match curve.predict(LibraryRT(library_rt)) {
-                    Ok(rt) => rt.0,
-                    Err(CalibRtError::OutOfBounds(seconds)) => seconds,
-                    Err(_) => continue,
-                };
-                let residual = candidate.apex_rt.0 as f64 - predicted;
-                if ridge_half_width_interp(ridge_widths, library_rt)
-                    .is_some_and(|width| residual.abs() > width)
-                {
-                    n_off_ridge += 1;
-                    continue;
+                match ridge_placement(curve, ridge_widths, library_rt, candidate.apex_rt.0 as f64) {
+                    RidgePlacement::Inside { residual_seconds } => Some(residual_seconds as f32),
+                    RidgePlacement::Outside => {
+                        n_off_ridge += 1;
+                        continue;
+                    }
+                    RidgePlacement::Unpredictable => continue,
                 }
-                Some(residual as f32)
             }
             // A fitted ridge is only applicable to matched RT coordinates.
             (Some(_), None) if !ridge_widths.is_empty() => continue,

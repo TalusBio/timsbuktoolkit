@@ -14,12 +14,6 @@
 /// and the history scrubber only has a handful of batches to step through.
 pub const DEFAULT_RUN_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Slab budget for replaying a single saved batch (`calib_dash <file>`).
-/// Deliberately far smaller than [`DEFAULT_RUN_BUDGET_BYTES`]: there is
-/// exactly one frame to hold, so nothing here ever strides and the budget only
-/// has to clear one frame's worth of points.
-pub const REPLAY_BUDGET_BYTES: usize = 1 << 20;
-
 /// One heap entry, flattened.
 ///
 /// `identity` tells "same calibrant, re-scored" from "different calibrant, same
@@ -246,9 +240,8 @@ mod tests {
         }
     }
 
-    /// `n_calibrants == 0` is a real shape (`calib_dash <file>` derives it from
-    /// the snapshot's point count, and a snapshot can be empty), and so is a
-    /// zero budget. `n_calibrants.max(1)` is what keeps a frame from being
+    /// `n_calibrants == 0` is a real shape (a run can have no calibrants), and
+    /// so is a zero budget. `n_calibrants.max(1)` is what keeps a frame from being
     /// zero-width: every frame holds at least one point, and the frame-size
     /// divisor `new` computes from it stays nonzero.
     #[test]
