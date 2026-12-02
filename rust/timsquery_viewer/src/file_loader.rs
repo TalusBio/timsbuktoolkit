@@ -194,13 +194,10 @@ impl ElutionGroupData {
         self.inner.scoring_plan()
     }
 
-    // No public `is_empty`: callers only ever ask for the row count.
-    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.inner.len()
     }
 
-    /// The `RefQuery` flyweight at flat index `idx` (target/decoy expanded).
     /// The scored slot at UI ordinal `idx`. The viewer's lists are ordinals
     /// into its own display order; this is the one place an ordinal becomes an
     /// arena index, and it is checked against the arena.

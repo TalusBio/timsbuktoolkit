@@ -12,3 +12,6 @@ proc-macro = true
 syn = { version = "2", features = ["derive", "parsing", "printing", "proc-macro"] }
 quote = "1"
 proc-macro2 = "1"
+
+[lints]
+workspace = true

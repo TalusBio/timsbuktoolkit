@@ -16,6 +16,5 @@ rand = "0.9"
 serde_json = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-[lib]
-
-
+[lints]
+workspace = true

@@ -33,3 +33,5 @@ thiserror = { workspace = true } # User requested
 base64 = "0.22"  # matches the version already in the tree
 tempfile = { workspace = true }
 
+[lints]
+workspace = true

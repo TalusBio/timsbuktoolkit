@@ -43,3 +43,5 @@ default = ["mzdata"]
 mzdata = ["timsquery/mzdata"]
 instrumentation = ["timsseek/instrumentation"]
 
+[lints]
+workspace = true
