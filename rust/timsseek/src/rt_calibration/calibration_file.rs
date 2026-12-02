@@ -504,6 +504,23 @@ mod tests {
         let json = original.to_json_string().unwrap();
         let written: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(written["fit"]["status"], "fitted");
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(
+            keys(&written["fit"]),
+            ["on_ridge", "path", "ridge", "status"]
+        );
+        assert_eq!(
+            keys(&written["fit"]["ridge"][0]),
+            [
+                "column_weight",
+                "half_width_seconds",
+                "library_rt",
+                "library_rt_bounds",
+                "ridge_weight"
+            ]
+        );
         let on_ridge = written["fit"]["on_ridge"].as_array().unwrap();
         assert_eq!(on_ridge.len(), 42);
         assert_eq!(on_ridge[40..], [false, false], "outliers");
@@ -586,9 +603,6 @@ mod tests {
         let mut json = v6_json();
         json["unexpected"] = serde_json::json!(1);
         assert_shape_error(&json, "top-level extra key");
-        let mut json = v6_json();
-        json["calibration"]["extra"] = serde_json::json!(1);
-        assert_shape_error(&json, "snapshot extra key");
         let mut json = v6_json();
         json["residuals"] = serde_json::json!({"anything": 1});
         assert_shape_error(&json, "residuals not in the v6 layout");

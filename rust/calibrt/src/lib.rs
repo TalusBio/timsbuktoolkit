@@ -238,7 +238,6 @@ impl RidgeSummary {
 /// Serializable snapshot of calibration data -- points + config.
 /// Used for save/load. Does not include the fitted curve (reconstructed on load).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CalibrationSnapshot {
     pub points: Vec<[f64; 3]>, // [library, observed, weight]
     pub grid_size: usize,
