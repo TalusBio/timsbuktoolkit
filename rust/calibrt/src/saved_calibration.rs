@@ -193,7 +193,8 @@ pub struct SavedFit {
     /// library RT. The curve interpolates linearly between them and extrapolates
     /// the end segments.
     pub path: Vec<[f64; 2]>,
-    /// One entry per ridge column, sorted by library RT.
+    /// One entry per measured path cell, sorted by library RT: normally one per
+    /// grid column; a column holds more only when cells tie exactly on weight.
     pub ridge: Vec<SavedRidgeColumn>,
     /// One flag per snapshot point, in its order: whether that calibrant's
     /// residual fell within the interpolated ridge half-width.
@@ -205,7 +206,8 @@ pub struct SavedFit {
 pub struct SavedRidgeColumn {
     /// The path cell's centroid on the library axis.
     pub library_rt: f64,
-    /// The grid column's `[low, high)` span on the library axis.
+    /// The grid column's `[low, high)` span on the library axis; the last
+    /// column also holds `high` (the library RT maximum).
     pub library_rt_bounds: [f64; 2],
     /// Half-width of the ridge (FW@10%max) around the path cell, in seconds.
     pub half_width_seconds: f64,

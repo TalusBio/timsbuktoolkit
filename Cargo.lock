@@ -1751,7 +1751,6 @@ dependencies = [
  "calibrt",
  "insta",
  "ratatui",
- "serde_json",
  "tempfile",
  "tracing",
 ]

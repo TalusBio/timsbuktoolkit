@@ -78,7 +78,7 @@ a stale or edited fit in a loaded file is never written back. Loaders refit and
 never use `fit`. `fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
-half_width_seconds, ridge_weight, column_weight}` per ridge column, and
+half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
 `on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
 drops calibrants by). When the snapshot does not refit to a curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Readers also accept v5,
