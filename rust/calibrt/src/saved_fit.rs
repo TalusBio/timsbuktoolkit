@@ -1,7 +1,8 @@
-//! The fit a calibration file records alongside its snapshot.
+//! The fit a calibration file records alongside its snapshot. Written for
+//! reports only: readers refit the snapshot.
 
 /// A fitted RT path. See [`crate::CalibrationState::saved_fit`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SavedFit {
     /// The curve's nodes, `[library_rt, observed_rt_seconds]`, sorted by
     /// library RT. The curve interpolates linearly between them and extrapolates
@@ -16,7 +17,7 @@ pub struct SavedFit {
 }
 
 /// One grid column's ridge measurement.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SavedRidgeColumn {
     /// The path cell's centroid on the library axis.
     pub library_rt: f64,

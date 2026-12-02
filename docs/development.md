@@ -9,7 +9,6 @@ Reference for working on timsbuktoolkit. All binaries ship `--help` for CLI flag
 | `timsseek` | `timsseek_cli` | Peptide-centric search |
 | `timsquery_cli` | `timsquery_cli` | Low-level timsTOF query |
 | `timsquery_viewer` | `timsquery_viewer` | GUI viewer for query results |
-| `calib_dash` | `calib_dash` | Replay a saved `calibration.json` in the RT-calibration dashboard |
 
 Run any with `--help` for the full flag list.
 
@@ -61,20 +60,20 @@ enums. An empty RT snapshot means no RT fit, and residuals can still contain
 m/z and mobility calibration.
 
 `timsseek::rt_calibration::SavedCalibration` is the one in-memory form and the
-only reader and writer; its `calibration_file` module owns the versioned wire
-types, which nothing else names. A reader takes the `version` key first, parses
-the body with that version's types, and converts it into `SavedCalibration`.
-Only v6 is read: older versions, like an unknown or missing one, are a typed
-`CalibrationFileError`, as are a body that does not match its version and a
-self-contradicting v6 body. Writers always emit the current version. Every v6
-struct rejects unknown keys and requires every key (nullable ones are written
-as `null`), every struct must be a JSON object (no positional arrays), and
-tolerance tags are canonical only (`Ppm`, not `ppm`). `calib_dash` reads through
-the same reader and drops the residuals. The snapshot and the fit record are
-read-only on
-`SavedCalibration`; every write re-derives `fit` by refitting the snapshot, so
-a stale or edited fit in a loaded file is never written back. Loaders refit and
-never use `fit`. `fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
+only reader and writer. Its `calibration_file` module keeps the versioned
+top-level layout private: a reader takes the `version` key first, parses the
+body with that version's struct, and converts it into `SavedCalibration`. Only
+v6 is read: older versions, like an unknown or missing one, are a typed
+`CalibrationFileError`, as is a body that does not match its version. Writers
+always emit the current version. The nested blocks (snapshot, axis, residuals)
+serialize through the in-memory types' own serde, so changing one of those types
+changes the file; a golden test in `calibration_file` pins the v6 bytes. The
+top level, the snapshot and the residual structs reject unknown keys and
+require every key (nullable ones are written as `null`); the tolerance block
+uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases.
+`fit` is written for reports and never read: every write derives it by
+refitting the snapshot, and a reader requires the key but skips its value.
+`fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
@@ -114,8 +113,6 @@ preserving the original opaque labels separately; even a string such as `y3`
 is not interpreted as chemistry. The query reader's target-list JSON schemas
 (`Target` and `ElutionGroupInput` arrays) still supply geometry without reference
 intensities, so those reader routes remain extraction-only.
-
-Standalone `calib_dash` reads saved `calibration.json`, not a spectral library.
 
 [Analyte module documentation](../rust/timsquery/src/chemistry/analyte.rs) documents chemistry storage, reader mappings,
 library-wide sequence eligibility, and the format 5 changes.

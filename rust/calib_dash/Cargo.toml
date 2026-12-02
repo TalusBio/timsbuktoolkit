@@ -5,17 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "calib_dash"
-path = "src/bin/calib_dash.rs"
-
 [dependencies]
 calibrt = { path = "../calibrt" }
-# Owns the `calibration.json` format.
-timsseek = { path = "../timsseek", default-features = false }
 ratatui = "0.30"
 tracing = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }
-tempfile = { workspace = true }

@@ -1,4 +1,8 @@
 use super::ErrorStats;
+use serde::{
+    Deserialize,
+    Serialize,
+};
 
 pub(super) const MZ_SIGMA_MULTIPLIER: f64 = 3.0;
 const MAX_ITERATIONS: u16 = 200;
@@ -8,7 +12,8 @@ const MAX_BACKGROUND_FRACTION: f64 = 0.98;
 const SQRT_TWO_PI: f64 = 2.506_628_274_631_000_2;
 
 /// Gaussian center and standard deviation, both in ppm.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MzFit {
     pub mu: f64,
     pub sigma: f64,
@@ -18,7 +23,8 @@ pub struct MzFit {
     pub n: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MzFitFailure {
     NoSharedPpmWindow,
     InvalidWindow,
@@ -30,12 +36,14 @@ pub enum MzFitFailure {
     WindowDoesNotOverlap,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MzFitOutcome {
     Fitted(MzFit),
     Fallback {
         reason: MzFitFailure,
         n: usize,
+        #[serde(deserialize_with = "Option::deserialize")]
         estimate: Option<MzFit>,
     },
 }
