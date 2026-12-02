@@ -1,6 +1,9 @@
-//! `calibration.json`: the in-memory [`SavedCalibration`] and its file I/O.
+//! `calibration.json`: what a reader gets ([`SavedCalibration`]), what a writer
+//! gives ([`CalibrationRecord`]), and the file I/O between them.
 //!
-//! A reader parses the `version` key into a [`VersionedFile`] variant, whose one
+//! A writer records a fitted [`CalibrationState`]: its snapshot and its fit,
+//! both taken from the state, so the file never holds a refit of its own. A
+//! reader parses the `version` key into a [`VersionedFile`] variant, whose one
 //! conversion builds the [`SavedCalibration`]; an unknown version is a typed
 //! error. Writers emit [`Current`], so code that writes a file does not change
 //! when the format does. The nested types (snapshot, axis, residuals) serialize
@@ -17,7 +20,7 @@ use calibrt::{
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-/// The `version` tag [`SavedCalibration::write`] emits.
+/// The `version` tag [`CalibrationRecord::write`] emits.
 pub const CALIBRATION_FORMAT_VERSION: &str = Current::TAG;
 
 /// The layout writers emit. A version bump points this at the new layout.
@@ -71,13 +74,54 @@ impl std::error::Error for CalibrationFileError {
     }
 }
 
-/// A calibration file, in memory.
+/// A fitted calibration on its way to disk: the state it was fit on and what
+/// the writer measured beside it. The file's snapshot and its `fit` record both
+/// come from `state`, so the recorded fit is the one that ran.
+pub struct CalibrationRecord<'a> {
+    pub state: &'a CalibrationState,
+    pub rt_range_seconds: [f64; 2],
+    /// Input-axis descriptor supplied by the library consumer.
+    pub library_rt_axis: &'a RtAxis,
+    /// The uniform RT tolerance a query falls back to where the grid measured
+    /// no ridge.
+    pub rt_tolerance_minutes: f32,
+    /// What a search measured beyond the curve. `None` for a writer that
+    /// measures no residuals -- zeros there would read as "measured, and tight".
+    pub residuals: Option<&'a ResidualBlock>,
+    pub n_scored: usize,
+}
+
+impl CalibrationRecord<'_> {
+    /// Serialize to `path` in the layout [`SavedCalibration::read`] expects.
+    ///
+    /// # Errors
+    ///
+    /// Serialization or I/O failure.
+    pub fn write(&self, path: &std::path::Path) -> Result<(), CalibrationFileError> {
+        let json = self.to_json_string()?;
+        std::fs::write(path, json).map_err(CalibrationFileError::Io)
+    }
+
+    /// Serialize in the current version.
+    ///
+    /// # Errors
+    ///
+    /// [`CalibrationFileError::Json`] if serialization fails.
+    pub fn to_json_string(&self) -> Result<String, CalibrationFileError> {
+        let tagged = Tagged {
+            version: Current::TAG,
+            body: &Current::from(self),
+        };
+        serde_json::to_string_pretty(&tagged).map_err(CalibrationFileError::Json)
+    }
+}
+
+/// A calibration file, as read.
 ///
-/// The snapshot is the grid's own record and the only record of the fit:
-/// loaders recompute the curve and the ridge widths by refitting it, so no
-/// search can use a curve that disagrees with the points that produced it. The
-/// file's `fit` record is written for reports, derived from the snapshot on
-/// every write, and never read back.
+/// The snapshot is the only record of the fit a reader uses:
+/// [`CalibrationState::from_snapshot`] rebuilds the state that was written, so
+/// no search can use a curve that disagrees with the points that produced it.
+/// The file's `fit` record is for reports and is not read.
 #[derive(Debug)]
 pub struct SavedCalibration {
     pub rt_range_seconds: [f64; 2],
@@ -95,28 +139,6 @@ pub struct SavedCalibration {
 }
 
 impl SavedCalibration {
-    pub fn new(
-        rt_range_seconds: [f64; 2],
-        calibration: CalibrationSnapshot,
-        rt_tolerance_minutes: f32,
-        residuals: Option<ResidualBlock>,
-        n_scored: usize,
-    ) -> Self {
-        Self {
-            library_rt_axis: RtAxis::Unspecified,
-            rt_range_seconds,
-            calibration,
-            rt_tolerance_minutes,
-            residuals,
-            n_scored,
-        }
-    }
-
-    pub fn with_library_rt_axis(mut self, axis: RtAxis) -> Self {
-        self.library_rt_axis = axis;
-        self
-    }
-
     pub fn calibration(&self) -> &CalibrationSnapshot {
         &self.calibration
     }
@@ -153,29 +175,6 @@ impl SavedCalibration {
         let value: serde_json::Value =
             serde_json::from_str(json).map_err(CalibrationFileError::Json)?;
         Ok(VersionedFile::try_from(value)?.into_saved())
-    }
-
-    /// Serialize to `path` in the layout [`Self::read`] expects.
-    ///
-    /// # Errors
-    ///
-    /// Serialization or I/O failure.
-    pub fn write(&self, path: &std::path::Path) -> Result<(), CalibrationFileError> {
-        let json = self.to_json_string()?;
-        std::fs::write(path, json).map_err(CalibrationFileError::Io)
-    }
-
-    /// Serialize in the current version, with the fit derived from the snapshot.
-    ///
-    /// # Errors
-    ///
-    /// [`CalibrationFileError::Json`] if serialization fails.
-    pub fn to_json_string(&self) -> Result<String, CalibrationFileError> {
-        let tagged = Tagged {
-            version: Current::TAG,
-            body: &Current::from(self),
-        };
-        serde_json::to_string_pretty(&tagged).map_err(CalibrationFileError::Json)
     }
 
     fn provenance_warning(&self, raw_rt_range: Option<[f64; 2]>) -> Option<String> {
@@ -246,7 +245,7 @@ impl VersionedFile {
     }
 }
 
-/// The wire form [`SavedCalibration::write`] emits: `version` first, then the
+/// The wire form [`CalibrationRecord::write`] emits: `version` first, then the
 /// body.
 #[derive(serde::Serialize)]
 struct Tagged<'a, B> {
@@ -295,28 +294,24 @@ impl<Fit> FileV6<Fit> {
     }
 }
 
-impl From<&SavedCalibration> for FileV6<FitV6> {
-    fn from(saved: &SavedCalibration) -> Self {
-        let SavedCalibration {
+impl From<&CalibrationRecord<'_>> for FileV6<FitV6> {
+    fn from(record: &CalibrationRecord<'_>) -> Self {
+        let CalibrationRecord {
+            state,
             rt_range_seconds,
             library_rt_axis,
-            calibration,
             rt_tolerance_minutes,
             residuals,
             n_scored,
-        } = saved;
-        // Refit the snapshot the way a loader does.
-        let fit = CalibrationState::from_snapshot(calibration)
-            .ok()
-            .and_then(|state| state.saved_fit());
+        } = record;
         Self {
             rt_range_seconds: *rt_range_seconds,
-            library_rt_axis: library_rt_axis.clone(),
-            calibration: calibration.clone(),
+            library_rt_axis: (*library_rt_axis).clone(),
+            calibration: state.snapshot(),
             rt_tolerance_minutes: *rt_tolerance_minutes,
-            residuals: residuals.clone(),
+            residuals: residuals.cloned(),
             n_scored: *n_scored,
-            fit: match fit {
+            fit: match state.saved_fit() {
                 Some(fit) => FitV6::Fitted(fit),
                 None => FitV6::NoCurve,
             },
@@ -325,7 +320,7 @@ impl From<&SavedCalibration> for FileV6<FitV6> {
 }
 
 /// `{"status": "fitted", "path", "ridge", "on_ridge"}`, or
-/// `{"status": "no_curve"}` when the snapshot does not refit to a curve.
+/// `{"status": "no_curve"}` when the state holds no curve.
 #[derive(serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum FitV6 {
@@ -347,6 +342,10 @@ mod tests {
         MzFitOutcome,
         MzFits,
     };
+    use calibrt::{
+        LibraryRT,
+        ObservedRTSeconds,
+    };
     use timsquery::Tolerance;
     use timsquery::models::tolerance::{
         MobilityTolerance,
@@ -355,23 +354,42 @@ mod tests {
         RtTolerance,
     };
 
-    /// A line of calibrants plus two far outliers, so a v6 `fit` carries both
-    /// on-ridge flags.
-    fn fitted() -> SavedCalibration {
-        let line = (0..40).map(|i| [f64::from(i) * 10.0, 30.0 + f64::from(i) * 17.0, 1.0]);
-        let points = line
-            .chain([[50.0, 600.0, 1.0], [300.0, 40.0, 1.0]])
-            .collect();
-        let snapshot = CalibrationSnapshot {
-            points,
-            grid_size: 16,
-            lookback: 4,
-        };
-        SavedCalibration::new([0.0, 1200.0], snapshot, 1.25, None, 7)
+    /// A line of calibrants plus two far outliers, so the `fit` record carries
+    /// both on-ridge flags, fit on a grid whose bounds are wider than the
+    /// points: refitting on the points' own extent would bin them differently.
+    fn fitted_state() -> CalibrationState {
+        let line = (0..40).map(|i| (f64::from(i) * 10.0, 30.0 + f64::from(i) * 17.0));
+        let points: Vec<(f64, f64)> = line.chain([(50.0, 600.0), (300.0, 40.0)]).collect();
+        let mut state = CalibrationState::new(16, (-25.0, 425.0), (0.0, 750.0), 4).unwrap();
+        state
+            .update(
+                points
+                    .iter()
+                    .map(|&(lib, obs)| (LibraryRT(lib), ObservedRTSeconds(obs), 1.0)),
+            )
+            .unwrap();
+        state.fit();
+        assert!(state.curve().is_some());
+        state
+    }
+
+    fn record<'a>(state: &'a CalibrationState, axis: &'a RtAxis) -> CalibrationRecord<'a> {
+        CalibrationRecord {
+            state,
+            rt_range_seconds: [0.0, 1200.0],
+            library_rt_axis: axis,
+            rt_tolerance_minutes: 1.25,
+            residuals: None,
+            n_scored: 7,
+        }
     }
 
     fn v6_json() -> serde_json::Value {
-        serde_json::from_str(&fitted().to_json_string().unwrap()).unwrap()
+        let state = fitted_state();
+        let json = record(&state, &RtAxis::Unspecified)
+            .to_json_string()
+            .unwrap();
+        serde_json::from_str(&json).unwrap()
     }
 
     fn read(json: &serde_json::Value) -> Result<SavedCalibration, CalibrationFileError> {
@@ -393,7 +411,8 @@ mod tests {
     const GOLDEN_V6: &str = concat!(
         r#"{"version":"v6","rt_range_seconds":[0.0,1200.0],"#,
         r#""library_rt_axis":{"kind":"normalized_index","scale":"anchors"},"#,
-        r#""calibration":{"points":[],"grid_size":16,"lookback":4},"rt_tolerance_minutes":1.25,"#,
+        r#""calibration":{"points":[],"grid_size":16,"x_range":[0.0,1.0],"y_range":[0.0,1.0],"#,
+        r#""lookback":4},"rt_tolerance_minutes":1.25,"#,
         r#""residuals":{"errors":{"#,
         r#""ms1_mz_ppm":{"mean":0.5,"stdev":1.0,"median":0.25,"mad":0.75,"n":3},"#,
         r#""ms2_mz_ppm":{"mean":0.0,"stdev":0.0,"median":0.0,"mad":0.0,"n":0},"#,
@@ -412,7 +431,7 @@ mod tests {
         r#""n_scored":7,"fit":{"status":"no_curve"}}"#,
     );
 
-    fn golden() -> SavedCalibration {
+    fn golden_residuals() -> ResidualBlock {
         let histogram = MzErrorHistogram {
             start_ppm: -2.0,
             bin_width_ppm: 1.0,
@@ -428,7 +447,7 @@ mod tests {
             converged: true,
             n: 64,
         };
-        let residuals = ResidualBlock {
+        ResidualBlock {
             errors: DimensionErrors {
                 ms1_mz_ppm: ErrorStats {
                     mean: 0.5,
@@ -456,33 +475,55 @@ mod tests {
                 mobility: MobilityTolerance::Pct((2.5, 3.5)),
                 quad: QuadTolerance::Absolute((0.5, 0.5)),
             },
-        };
-        let snapshot = CalibrationSnapshot {
-            points: Vec::new(),
-            grid_size: 16,
-            lookback: 4,
-        };
-        SavedCalibration::new([0.0, 1200.0], snapshot, 1.25, Some(residuals), 7)
-            .with_library_rt_axis(RtAxis::NormalizedIndex {
-                scale: Some("anchors".into()),
-            })
-    }
-
-    fn without_whitespace(json: &str) -> String {
-        json.split_whitespace().collect()
+        }
     }
 
     #[test]
     fn v6_writes_and_reads_the_golden_file() {
-        let written = golden().to_json_string().unwrap();
-        assert_eq!(without_whitespace(&written), GOLDEN_V6);
+        let state = CalibrationState::deferred(16, 4).unwrap();
+        let axis = RtAxis::NormalizedIndex {
+            scale: Some("anchors".into()),
+        };
+        let residuals = golden_residuals();
+        let written = CalibrationRecord {
+            residuals: Some(&residuals),
+            ..record(&state, &axis)
+        }
+        .to_json_string()
+        .unwrap();
+        let compact: String = written.split_whitespace().collect();
+        assert_eq!(compact, GOLDEN_V6);
+
         let read = SavedCalibration::from_json_str(GOLDEN_V6).unwrap();
-        let rewritten = read.to_json_string().unwrap();
-        assert_eq!(rewritten, written);
+        assert_eq!(read.calibration(), &state.snapshot());
+        assert_eq!(read.library_rt_axis, axis);
+        assert_eq!(
+            serde_json::to_value(&read.residuals).unwrap(),
+            serde_json::to_value(Some(&residuals)).unwrap()
+        );
+    }
+
+    /// The state a reader rebuilds from the file is the state that was written:
+    /// the same grid, the same fit, and so the same file when written again.
+    #[test]
+    fn a_written_state_reads_back_as_the_same_state() {
+        let original = fitted_state();
+        let json = record(&original, &RtAxis::Unspecified)
+            .to_json_string()
+            .unwrap();
+        let read = SavedCalibration::from_json_str(&json).unwrap();
+        let rebuilt = CalibrationState::from_snapshot(read.calibration()).unwrap();
+        assert_eq!(rebuilt.grid_x_range(), (-25.0, 425.0));
+        assert_eq!(rebuilt.saved_fit(), original.saved_fit());
+        let rewritten = record(&rebuilt, &RtAxis::Unspecified)
+            .to_json_string()
+            .unwrap();
+        assert_eq!(rewritten, json);
     }
 
     #[test]
     fn every_axis_round_trips_through_v6() {
+        let state = fitted_state();
         for axis in [
             RtAxis::Absent,
             RtAxis::Seconds,
@@ -492,17 +533,15 @@ mod tests {
             },
             RtAxis::Unspecified,
         ] {
-            let saved = fitted().with_library_rt_axis(axis.clone());
-            let read = SavedCalibration::from_json_str(&saved.to_json_string().unwrap()).unwrap();
+            let json = record(&state, &axis).to_json_string().unwrap();
+            let read = SavedCalibration::from_json_str(&json).unwrap();
             assert_eq!(read.library_rt_axis, axis);
         }
     }
 
     #[test]
-    fn a_v6_file_round_trips() {
-        let original = fitted();
-        let json = original.to_json_string().unwrap();
-        let written: serde_json::Value = serde_json::from_str(&json).unwrap();
+    fn the_fit_record_has_its_v6_shape() {
+        let written = v6_json();
         assert_eq!(written["fit"]["status"], "fitted");
         let keys = |value: &serde_json::Value| -> Vec<String> {
             value.as_object().unwrap().keys().cloned().collect()
@@ -528,11 +567,6 @@ mod tests {
             on_ridge[..40].iter().all(|on| on == true),
             "the line itself"
         );
-
-        let read = SavedCalibration::from_json_str(&json).unwrap();
-        assert_eq!(read.calibration().points, original.calibration().points);
-        assert_eq!(read.n_scored, original.n_scored);
-        assert_eq!(read.to_json_string().unwrap(), json, "byte-stable rewrite");
     }
 
     /// Coordinates survive a write and a read bit for bit; without serde_json's
@@ -540,9 +574,13 @@ mod tests {
     #[test]
     fn coordinates_round_trip_exactly() {
         let value = 123.456_789_012_345_67_f64;
-        let mut saved = fitted();
-        saved.calibration.points[0] = [value, value + 1.0, 1.0];
-        let read = SavedCalibration::from_json_str(&saved.to_json_string().unwrap()).unwrap();
+        let mut state = CalibrationState::new(4, (100.0, 200.0), (100.0, 200.0), 2).unwrap();
+        let point = (LibraryRT(value), ObservedRTSeconds(value + 1.0), 1.0);
+        state.update(std::iter::once(point)).unwrap();
+        let json = record(&state, &RtAxis::Unspecified)
+            .to_json_string()
+            .unwrap();
+        let read = SavedCalibration::from_json_str(&json).unwrap();
         assert_eq!(read.calibration().points[0][0].to_bits(), value.to_bits());
         assert_eq!(
             read.calibration().points[0][1].to_bits(),
@@ -550,17 +588,12 @@ mod tests {
         );
     }
 
-    /// A reader skips the `fit` record, whatever it holds; a write replaces it
-    /// with what the snapshot refits to.
+    /// A reader requires the `fit` key and skips its value, whatever it holds.
     #[test]
-    fn the_fit_record_is_written_never_read() {
+    fn the_fit_record_is_never_read() {
         let mut json = v6_json();
-        let original = json["fit"].clone();
         json["fit"] = serde_json::json!({"stale": [1, 2, 3]});
-        let read = read(&json).unwrap();
-        let rewritten: serde_json::Value =
-            serde_json::from_str(&read.to_json_string().unwrap()).unwrap();
-        assert_eq!(rewritten["fit"], original);
+        assert!(read(&json).is_ok());
     }
 
     /// Older versions included: v4 and v5 are no longer read.
@@ -603,6 +636,15 @@ mod tests {
         let mut json = v6_json();
         json["unexpected"] = serde_json::json!(1);
         assert_shape_error(&json, "top-level extra key");
+        let mut json = v6_json();
+        json["calibration"]["extra"] = serde_json::json!(1);
+        assert_shape_error(&json, "snapshot extra key");
+        let mut json = v6_json();
+        json["calibration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("x_range");
+        assert_shape_error(&json, "snapshot without its grid bounds");
         let mut json = v6_json();
         json["residuals"] = serde_json::json!({"anything": 1});
         assert_shape_error(&json, "residuals not in the v6 layout");

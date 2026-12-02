@@ -235,12 +235,18 @@ impl RidgeSummary {
     }
 }
 
-/// Serializable snapshot of calibration data -- points + config.
-/// Used for save/load. Does not include the fitted curve (reconstructed on load).
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A [`CalibrationState`]'s persistent form: its points and the exact grid they
+/// were binned on, so [`CalibrationState::from_snapshot`] rebuilds an equal
+/// state. Does not include the fitted curve (refit on load).
+///
+/// Unknown keys are rejected: an extra key could change what the others mean.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CalibrationSnapshot {
     pub points: Vec<[f64; 3]>, // [library, observed, weight]
     pub grid_size: usize,
+    pub x_range: (f64, f64),
+    pub y_range: (f64, f64),
     pub lookback: usize,
 }
 
@@ -472,6 +478,8 @@ impl CalibrationState {
                 .map(|p| [p.library, p.observed, p.weight])
                 .collect(),
             grid_size: self.grid_bins(),
+            x_range: self.grid.x_range,
+            y_range: self.grid.y_range,
             lookback: self.lookback,
         }
     }
@@ -616,13 +624,19 @@ impl CalibrationState {
         widths
     }
 
-    /// Reconstruct a CalibrationState from a snapshot.
+    /// Rebuild the state [`Self::snapshot`] was taken from: the same grid, the
+    /// same points in the same order, fit again. `Err(NoPoints)` for a snapshot
+    /// without points, which holds no fit to rebuild.
     pub fn from_snapshot(snapshot: &CalibrationSnapshot) -> Result<Self, CalibRtError> {
         if snapshot.points.is_empty() {
             return Err(CalibRtError::NoPoints);
         }
-        let (x_range, y_range) = point_ranges(snapshot.points.iter().map(|p| (p[0], p[1])))?;
-        let mut state = Self::new(snapshot.grid_size, x_range, y_range, snapshot.lookback)?;
+        let mut state = Self::new(
+            snapshot.grid_size,
+            snapshot.x_range,
+            snapshot.y_range,
+            snapshot.lookback,
+        )?;
         state.update(
             snapshot
                 .points
@@ -710,8 +724,12 @@ mod fit_tests {
             "weights survive into the snapshot"
         );
 
-        // Refitting the snapshot reproduces the curve it was taken from.
+        // Refitting the snapshot rebuilds the state it was taken from, on the
+        // grid's own bounds rather than the points' narrower extent.
         let rebuilt = CalibrationState::from_snapshot(&snap).unwrap();
+        assert_eq!(snap.x_range, (0.0, 10.0));
+        assert_eq!(rebuilt.snapshot(), snap);
+        assert_eq!(rebuilt.saved_fit(), s.saved_fit());
         let (orig, new) = (s.curve().unwrap(), rebuilt.curve().unwrap());
         assert_eq!(orig.points().len(), new.points().len());
         for x in [1.0, 3.3, 7.7] {

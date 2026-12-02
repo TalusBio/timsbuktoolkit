@@ -59,8 +59,13 @@ tolerance. The file records the input library axis and effective tolerance
 enums. An empty RT snapshot means no RT fit, and residuals can still contain
 m/z and mobility calibration.
 
-`timsseek::rt_calibration::SavedCalibration` is the one in-memory form and the
-only reader and writer. Its `calibration_file` module keeps the versioned
+`calibrt::CalibrationState` is the one source of the file's RT content. A writer
+builds a `timsseek::rt_calibration::CalibrationRecord` around the fitted state
+and records `state.snapshot()` and the state's own fit; nothing refits on
+write. The snapshot holds the points, `grid_size`, `lookback` and the grid's
+`x_range` and `y_range`, so `CalibrationState::from_snapshot` rebuilds the same
+grid even when it was fit on bounds wider than its points. A reader gets
+`SavedCalibration`. The `calibration_file` module keeps the versioned
 top-level layout private: a reader takes the `version` key first, parses the
 body with that version's struct, and converts it into `SavedCalibration`. Only
 v6 is read: older versions, like an unknown or missing one, are a typed
@@ -68,17 +73,19 @@ v6 is read: older versions, like an unknown or missing one, are a typed
 always emit the current version. The nested blocks (snapshot, axis, residuals)
 serialize through the in-memory types' own serde, so changing one of those types
 changes the file; a golden test in `calibration_file` pins the v6 bytes. The
-top level and the residual structs reject unknown keys and
+top level, the snapshot and the residual structs reject unknown keys and
 require every key (nullable ones are written as `null`); the tolerance block
-uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases.
-`fit` is written for reports and never read: every write derives it by
-refitting the snapshot, and a reader requires the key but skips its value.
+uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases. The
+viewer's unversioned session store embeds a snapshot too; one it cannot read
+drops the restored calibration with a warning, not the session.
+`fit` is written for reports and never read: a reader requires the key but
+skips its value.
 `fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
 `on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
-drops calibrants by). When the snapshot does not refit to a curve (for example
+drops calibrants by). When the state holds no curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit
 `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are

@@ -38,6 +38,7 @@ mod mz_fit;
 pub use calibration_file::{
     CALIBRATION_FORMAT_VERSION,
     CalibrationFileError,
+    CalibrationRecord,
     SavedCalibration,
 };
 use mz_fit::{
@@ -626,32 +627,33 @@ impl CalibrationResult {
         }
     }
 
-    /// Write the calibration where a viewer or the dashboard can read it.
+    /// Write the calibration where a viewer can read it.
     ///
-    /// The grid's snapshot is the record of the fit -- a reader refits it to get
-    /// the curve and the ridge widths back. Everything a search measured that the
-    /// grid does not know goes in [`ResidualBlock`].
+    /// The grid is the record of the fit: the file holds its snapshot, which a
+    /// reader rebuilds into the same grid, and the fit it holds. Everything a
+    /// search measured that the grid does not know goes in [`ResidualBlock`].
     pub fn save_json(
         &self,
         rt_range_seconds: [f64; 2],
         n_scored: usize,
         path: &std::path::Path,
     ) -> Result<(), String> {
-        SavedCalibration::new(
+        let residuals = ResidualBlock {
+            errors: self.errors.clone(),
+            mz_error_histograms: self.mz_error_histograms.clone(),
+            mz_fits: self.mz_fits,
+            poisson_gain: self.poisson_gain,
+            derivation: self.derivation.clone().unwrap_or_default(),
+            tolerance: self.unrestricted_rt_tolerance(),
+        };
+        CalibrationRecord {
+            state: &self.state,
             rt_range_seconds,
-            self.state.snapshot(),
-            self.rt_tolerance_minutes,
-            Some(ResidualBlock {
-                errors: self.errors.clone(),
-                mz_error_histograms: self.mz_error_histograms.clone(),
-                mz_fits: self.mz_fits,
-                poisson_gain: self.poisson_gain,
-                derivation: self.derivation.clone().unwrap_or_default(),
-                tolerance: self.unrestricted_rt_tolerance(),
-            }),
+            library_rt_axis: &self.library_rt_axis,
+            rt_tolerance_minutes: self.rt_tolerance_minutes,
+            residuals: Some(&residuals),
             n_scored,
-        )
-        .with_library_rt_axis(self.library_rt_axis.clone())
+        }
         .write(path)
         .map_err(|error| error.to_string())
     }
@@ -1153,6 +1155,8 @@ mod tests {
                 "points": [[0.0, 30.0, 1.0], [100.0, 200.0, 1.0],
                            [200.0, 370.0, 1.0], [300.0, 540.0, 1.0]],
                 "grid_size": 16,
+                "x_range": [0.0, 300.0],
+                "y_range": [30.0, 540.0],
                 "lookback": 4
               }},
               "rt_tolerance_minutes": 1.25,
