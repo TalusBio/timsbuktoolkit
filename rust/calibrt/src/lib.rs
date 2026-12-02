@@ -4,45 +4,17 @@
 
 pub mod grid;
 mod pathfinding;
-mod residuals_v6;
 mod ridge;
-mod saved_calibration;
+mod saved_fit;
 pub mod types;
-pub use residuals_v6::{
-    DerivationV6,
-    ErrorsV6,
-    FloorsV6,
-    HistogramV6,
-    HistogramsV6,
-    MobilityToleranceV6,
-    MzFitFailureV6,
-    MzFitOutcomeV6,
-    MzFitV6,
-    MzFitsV6,
-    MzToleranceV6,
-    QuadToleranceV6,
-    ResidualsV6,
-    RtToleranceV6,
-    SigmaV6,
-    StatsV6,
-    ToleranceV6,
-};
 pub use ridge::{
     RidgePlacement,
     ridge_half_width_interp,
     ridge_placement,
 };
-pub use saved_calibration::{
-    CALIBRATION_FORMAT_VERSION,
-    CalibrationFileError,
-    CalibrationVersion,
-    RecordedFit,
-    ResidualCodec,
-    ResidualEncode,
-    SavedCalibration,
+pub use saved_fit::{
     SavedFit,
     SavedRidgeColumn,
-    UnreadResiduals,
 };
 pub use types::{
     LibraryRT,

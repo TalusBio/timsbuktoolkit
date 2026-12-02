@@ -70,11 +70,11 @@ fn main() {
     dash.finish();
 }
 
-/// Reads `path` and keeps only the snapshot. v6 residuals are validated against
-/// the v6 layout and then dropped -- nothing here reads them -- and the provenance warning is dropped: there is no raw
-/// file to check the calibration against.
+/// Reads `path` and keeps only the snapshot. The residuals are validated and
+/// dropped -- nothing here reads them -- and so is the provenance warning: there
+/// is no raw file to check the calibration against.
 fn load_snapshot(path: &Path) -> Result<CalibrationSnapshot, String> {
-    let (saved, _) = calibrt::SavedCalibration::<calibrt::UnreadResiduals>::read(path, None)
+    let (saved, _) = timsseek::rt_calibration::SavedCalibration::read(path, None)
         .map_err(|error| error.to_string())?;
     Ok(saved.calibration().clone())
 }
@@ -127,7 +127,8 @@ mod tests {
         .expect("write the fixture");
         let err = load_snapshot(f.path()).expect_err("v2 is not the current format");
         assert!(
-            err.contains("v2") && err.contains(calibrt::CALIBRATION_FORMAT_VERSION),
+            err.contains("v2")
+                && err.contains(timsseek::rt_calibration::CALIBRATION_FORMAT_VERSION),
             "message must name both versions: {err}"
         );
     }

@@ -11,6 +11,8 @@ path = "src/bin/calib_dash.rs"
 
 [dependencies]
 calibrt = { path = "../calibrt" }
+# Owns the `calibration.json` format.
+timsseek = { path = "../timsseek", default-features = false }
 ratatui = "0.30"
 tracing = { workspace = true }
 

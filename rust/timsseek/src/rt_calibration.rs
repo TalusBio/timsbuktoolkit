@@ -2,7 +2,6 @@ use crate::ScorerQueriable;
 use crate::scoring::pipeline::Scorer;
 pub use calibrt::{
     CALIBRANT_WEIGHT,
-    CALIBRATION_FORMAT_VERSION,
     CalibRtError,
     CalibrationCurve as RTCalibration,
     CalibrationSnapshot,
@@ -21,10 +20,6 @@ use rand::{
     Rng,
     SeedableRng,
 };
-use serde::{
-    Deserialize,
-    Serialize,
-};
 use timsquery::Tolerance;
 use timsquery::models::aggregators::spectrum_agg::MsLevel;
 use timsquery::models::tolerance::{
@@ -34,8 +29,13 @@ use timsquery::models::tolerance::{
     RtTolerance,
 };
 
+mod calibration_file;
 mod mz_fit;
-mod residual_wire;
+pub use calibration_file::{
+    CALIBRATION_FORMAT_VERSION,
+    CalibrationFileError,
+    SavedCalibration,
+};
 use mz_fit::{
     MZ_SIGMA_MULTIPLIER,
     fit_mixture,
@@ -136,7 +136,7 @@ pub fn rt_tolerance_from_ridge(half_width_seconds: f64, floor_minutes: f32) -> f
 
 /// Per-dimension residual statistics. `1.4826 * mad` is a robust stdev
 /// estimator (equals stdev for Gaussian data, resists outliers otherwise).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ErrorStats {
     pub mean: f32,
     pub stdev: f32,
@@ -177,11 +177,9 @@ impl ErrorStats {
 }
 
 /// Residual statistics per measurement dimension.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct DimensionErrors {
-    #[serde(alias = "mz_ppm")]
     pub ms1_mz_ppm: ErrorStats,
-    #[serde(default)]
     pub ms2_mz_ppm: ErrorStats,
     pub mobility_pct: ErrorStats,
     pub rt_seconds: ErrorStats,
@@ -285,7 +283,7 @@ fn warn_mz_fallback(level: &str, outcome: MzFitOutcome, tolerance: MzTolerance) 
 }
 
 /// Uniform signed ppm bins. The final bin includes its upper edge.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MzErrorHistogram {
     pub start_ppm: f64,
     pub bin_width_ppm: f64,
@@ -331,20 +329,20 @@ impl MzErrorHistogram {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MzErrorHistograms {
     pub ms1: MzErrorHistogram,
     pub ms2: MzErrorHistogram,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MzFits {
     pub ms1: MzFitOutcome,
     pub ms2: MzFitOutcome,
 }
 
 /// How tolerances are derived from `DimensionErrors`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct DerivationParams {
     /// Model used for m/z. Mobility and RT use MAD.
     pub method: String,
@@ -352,14 +350,14 @@ pub struct DerivationParams {
     pub floors: FloorsTriplet,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct SigmaTriplet {
     pub mz: f32,
     pub mobility: f32,
     pub rt: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct FloorsTriplet {
     pub mobility_pct: f32,
     pub rt_minutes: f32,
@@ -659,13 +657,10 @@ impl CalibrationResult {
     }
 }
 
-/// The calibration file format, carrying the residual block a search measures.
-pub type SavedCalibration = calibrt::SavedCalibration<ResidualBlock>;
-
 /// The residual statistics a search measures at its calibrant apexes, and the
 /// m/z and mobility windows derived from them.
 ///
-/// In-memory only: `residual_wire` owns how it reads and writes in each format.
+/// In-memory only: `calibration_file` owns how it reads and writes.
 #[derive(Debug, Clone)]
 pub struct ResidualBlock {
     pub errors: DimensionErrors,
@@ -734,7 +729,6 @@ mod tests {
             let path = dir.path().join("calibration.json");
             result.save_json([0.0, 600.0], 10, &path).unwrap();
             let (saved, _) = SavedCalibration::read(&path, None).unwrap();
-            assert_eq!(saved.version(), calibrt::CalibrationVersion::V6);
             assert!(saved.calibration().points.is_empty());
             let residuals = saved.residuals.unwrap();
             assert_eq!(residuals.tolerance.ms1, primary.ms1);
@@ -884,7 +878,7 @@ mod tests {
         ));
     }
 
-    /// The engine writes v6 with the fit its own state holds: the file's record
+    /// The engine writes the fit its own state holds: the file's record
     /// equals what the search fit, and flags the calibrants Phase 2 drops.
     /// Outliers far off the line make both flags occur.
     #[test]
@@ -900,10 +894,7 @@ mod tests {
 
         let (saved, _) =
             SavedCalibration::read(&dir.path().join("calibration.json"), None).unwrap();
-        assert_eq!(saved.version(), calibrt::CalibrationVersion::V6);
-        let calibrt::RecordedFit::Fitted(fit) = saved.fit() else {
-            panic!("a fitted calibration records its path: {:?}", saved.fit());
-        };
+        let fit = saved.fit().expect("a fitted calibration records its path");
         assert_eq!(Some(fit), original.state().saved_fit().as_ref());
 
         let curve = original.state().curve().unwrap();
@@ -936,20 +927,21 @@ mod tests {
         let dir = save_fixture(&calibration);
         let (saved, _) =
             SavedCalibration::read(&dir.path().join("calibration.json"), None).unwrap();
-        assert_eq!(saved.fit(), &calibrt::RecordedFit::NoCurve);
+        assert_eq!(saved.fit(), None);
     }
 
-    /// v6 residuals have their own strict layout: the v4 spellings the legacy
-    /// decoder normalizes, and keys v6 does not define, are shape errors.
     /// A named edit of a written v6 file.
     type Edit = (&'static str, fn(&mut serde_json::Value));
 
+    /// v6 residuals have one strict layout: older spellings (a shared `ms`
+    /// tolerance, `errors.mz_ppm`), aliases, and keys v6 does not define are
+    /// shape errors.
     #[test]
-    fn v6_residuals_reject_legacy_shapes_and_unknown_keys() {
+    fn v6_residuals_reject_foreign_shapes_and_unknown_keys() {
         let dir = save_fixture(&sample_calibration());
         let path = dir.path().join("calibration.json");
         let v6: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(SavedCalibration::from_json_value(v6.clone()).is_ok());
+        assert!(SavedCalibration::from_json_str(&v6.to_string()).is_ok());
 
         let edits: [Edit; 8] = [
             ("shared ms tolerance", |json| {
@@ -958,7 +950,7 @@ mod tests {
                 tolerance.remove("ms2").unwrap();
                 tolerance.insert("ms".to_string(), shared);
             }),
-            ("v4 mz_ppm errors", |json| {
+            ("shared mz_ppm errors", |json| {
                 let errors = json["residuals"]["errors"].as_object_mut().unwrap();
                 let stats = errors.remove("ms1_mz_ppm").unwrap();
                 errors.insert("mz_ppm".to_string(), stats);
@@ -969,7 +961,7 @@ mod tests {
                     .unwrap()
                     .remove("ms2_mz_ppm");
             }),
-            ("v4 mz_ppm floor", |json| {
+            ("mz_ppm floor", |json| {
                 json["residuals"]["derivation"]["floors"]["mz_ppm"] = serde_json::json!(5.0);
             }),
             ("missing nullable key", |json| {
@@ -994,8 +986,8 @@ mod tests {
             edit(&mut json);
             assert!(
                 matches!(
-                    SavedCalibration::from_json_value(json),
-                    Err(calibrt::CalibrationFileError::Shape { .. })
+                    SavedCalibration::from_json_str(&json.to_string()),
+                    Err(CalibrationFileError::Shape { .. })
                 ),
                 "{what}"
             );
@@ -1135,9 +1127,10 @@ mod tests {
         assert_eq!(nothing.rt_minutes, params.floors.rt_minutes);
     }
 
-    /// A file with no `residuals` block, as a tool that measures none writes it.
+    /// A file with `residuals: null`, as a tool that measures none writes it.
     /// Spelled out rather than round-tripped through our own writer, so the test
-    /// pins the layout a reader must accept.
+    /// pins the layout a reader must accept. Its `fit` record goes unchecked
+    /// against the snapshot: readers refit and never use it.
     fn foreign_file(version: &str) -> String {
         format!(
             r#"{{
@@ -1151,7 +1144,9 @@ mod tests {
                 "lookback": 4
               }},
               "rt_tolerance_minutes": 1.25,
-              "n_scored": 999
+              "residuals": null,
+              "n_scored": 999,
+              "fit": {{"status": "no_curve"}}
             }}"#
         )
     }
@@ -1164,8 +1159,7 @@ mod tests {
 
     #[test]
     fn read_accepts_a_calibration_with_no_residuals() {
-        // A v5 file: v6 makes `residuals` a required (nullable) key.
-        let dir = write_foreign("v5");
+        let dir = write_foreign(CALIBRATION_FORMAT_VERSION);
         let (saved, _) =
             SavedCalibration::read(&dir.path().join("calibration.json"), Some([0.0, 1200.0]))
                 .unwrap();
@@ -1213,31 +1207,5 @@ mod tests {
         assert_eq!(sampler.samples()[1].len(), MZ_SAMPLES_PER_RUN);
         assert!(sampler.samples()[0].contains(&2000.0));
         assert!(sampler.samples()[1].contains(&0.0));
-    }
-
-    #[test]
-    fn v4_shared_tolerance_loads_for_both_levels() {
-        let dir = save_fixture(&sample_calibration());
-        let path = dir.path().join("calibration.json");
-        let mut json: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        json["version"] = serde_json::json!("v4");
-        let tolerance = json["residuals"]["tolerance"].as_object_mut().unwrap();
-        let shared = tolerance.remove("ms1").unwrap();
-        tolerance.remove("ms2").unwrap();
-        tolerance.insert("ms".to_string(), shared);
-        let errors = json["residuals"]["errors"].as_object_mut().unwrap();
-        let legacy_stats = errors.remove("ms1_mz_ppm").unwrap();
-        errors.remove("ms2_mz_ppm").unwrap();
-        errors.insert("mz_ppm".to_string(), legacy_stats);
-        std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        let (saved, _) = SavedCalibration::read(&path, None).unwrap();
-        assert_eq!(saved.version(), calibrt::CalibrationVersion::V4);
-        let residuals = saved.residuals.unwrap();
-        assert_eq!(residuals.tolerance.ms1, MzTolerance::Ppm((7.5, 8.5)));
-        assert_eq!(residuals.tolerance.ms2, residuals.tolerance.ms1);
-        assert_eq!(residuals.errors.ms1_mz_ppm.n, 3);
-        assert_eq!(residuals.errors.ms2_mz_ppm.n, 0);
-        assert!(residuals.mz_error_histograms.is_none());
     }
 }
