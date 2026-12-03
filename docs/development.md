@@ -218,5 +218,6 @@ Both are written to a local output directory; they fail with an S3 `--output-uri
 | Path | Purpose |
 |------|---------|
 | `bench/wandb_bench.py` | wandb-logged benchmark runner |
+| `bench/entrapment.py` | Generate peptide entrapments, run timsseek, estimate FDP; see [entrapment.md](entrapment.md) |
 | `scripts/release.sh` | Release cut helper |
 | `Dockerfile` | Multi-stage image (used by `task docker`) |
