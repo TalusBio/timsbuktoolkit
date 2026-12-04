@@ -93,6 +93,7 @@ fn a_search_writes_a_summary_per_run() {
     let counts = &summary["counts"];
     assert_eq!(counts["decoys_scored"], 0);
     assert_eq!(counts["decoys_written"], 0);
+    assert!(counts["targets_scored"].is_u64());
     assert_eq!(counts["targets_written"], counts["targets_scored"]);
     assert!(summary["timings_ms"]["load_index"].is_u64());
 
