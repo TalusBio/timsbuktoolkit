@@ -35,8 +35,10 @@ Prescore and full scoring share `compute_traces()`
 (`scoring/apex_finding.rs`), which produces the per-cycle elution traces and a
 composite apex profile; the apex is that profile's argmax.
 
-* **Phase 1** stops there. Its score is the apex profile peak itself, *not* an
-  evidence term -- that value only has to rank calibrants.
+* **Phase 1** stops there. The apex comes from the profile, but calibrants are
+  ranked by a separate score: the MS2 lazyscore at that apex cycle
+  (`TraceScorer::rank_at`, `Stage::Calibrant`), *not* the profile peak and not
+  an evidence term.
 * **Phase 3** additionally computes `ApexEvidence` (extraction-global, so
   computed once) and evaluates the apex-local features at the chosen cycle.
   `main_score` combines them multiplicatively -- evidence scaled by a product
