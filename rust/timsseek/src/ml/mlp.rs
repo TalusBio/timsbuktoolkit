@@ -169,8 +169,12 @@ type ParamSlots<'a> = Vec<(&'a mut [f32], &'a mut [f32], bool)>;
 pub trait Layer: Send {
     fn out_dim(&self) -> usize;
     fn forward(&mut self, x: &Tensor, out: &mut Tensor);
-    /// `x` = layer input, `y` = layer output, `gy` = dL/dy, writes dL/dx into `gx`.
-    fn backward(&mut self, x: &Tensor, y: &Tensor, gy: &Tensor, gx: &mut Tensor);
+    /// `x` = layer input, `y` = layer output, `gy` = dL/dy. Accumulates the
+    /// parameter gradients and writes dL/dx into `gx` when one is asked for.
+    ///
+    /// `None` is the first layer: dL/d(input) has no consumer there, and for a
+    /// `Linear` it is a GEMM as large as the forward pass.
+    fn backward(&mut self, x: &Tensor, y: &Tensor, gy: &Tensor, gx: Option<&mut Tensor>);
     fn params_and_grads(&mut self) -> ParamSlots<'_> {
         Vec::new()
     }
@@ -251,9 +255,9 @@ impl Layer for Linear {
         );
     }
 
-    fn backward(&mut self, x: &Tensor, _y: &Tensor, gy: &Tensor, gx: &mut Tensor) {
+    fn backward(&mut self, x: &Tensor, _y: &Tensor, gy: &Tensor, gx: Option<&mut Tensor>) {
         let (n, ni, no) = (gy.rows, self.n_in, self.n_out);
-        gx.reshape(n, ni);
+        assert_eq!(x.rows, n);
         for gr in gy.data[..n * no].chunks_exact(no) {
             for (gb, &value) in self.gb.iter_mut().zip(gr) {
                 *gb += value;
@@ -274,6 +278,8 @@ impl Layer for Linear {
             &mut self.gw,
         );
         // dX = dY W^T; beta=0 initializes every live output element.
+        let Some(gx) = gx else { return };
+        gx.reshape(n, ni);
         gemm_f32(
             n,
             no,
@@ -356,7 +362,9 @@ impl Layer for Relu {
 
     /// No mask needed: the output already encodes it. With a positive slope
     /// `y` keeps the sign of `x`, so `y > 0` still recovers the active set.
-    fn backward(&mut self, _x: &Tensor, y: &Tensor, gy: &Tensor, gx: &mut Tensor) {
+    fn backward(&mut self, _x: &Tensor, y: &Tensor, gy: &Tensor, gx: Option<&mut Tensor>) {
+        // No parameters: without an input gradient to write there is nothing to do.
+        let Some(gx) = gx else { return };
         gx.reshape(gy.rows, gy.cols);
         let (yv, gv, dst) = (y.live(), gy.live(), gx.live_mut());
         for k in 0..dst.len() {
@@ -482,7 +490,6 @@ pub struct Mlp {
     layers: Vec<Box<dyn Layer>>,
     acts: Vec<Tensor>,  // acts[k] = output of layer k
     grads: Vec<Tensor>, // grads[k] = dL/d(acts[k])
-    scratch: Tensor,    // sink for dL/dx of layer 0
     /// Throwaway gradient sink for [`Self::eval_loss`], persistent for the same
     /// reason every other buffer here is: with early stopping on, `eval_loss`
     /// runs once per epoch, so a local `Tensor` would be one
@@ -500,7 +507,6 @@ impl Mlp {
             layers,
             acts,
             grads,
-            scratch: Tensor::default(),
             eval_sink: Tensor::default(),
         }
     }
@@ -536,10 +542,10 @@ impl Mlp {
             let xk: &Tensor = if k == 0 { x } else { &self.acts[k - 1] };
             let yk = &self.acts[k];
             if k == 0 {
-                self.layers[0].backward(xk, yk, &self.grads[0], &mut self.scratch);
+                self.layers[0].backward(xk, yk, &self.grads[0], None);
             } else {
                 let (lo, hi) = self.grads.split_at_mut(k);
-                self.layers[k].backward(xk, yk, &hi[0], &mut lo[k - 1]);
+                self.layers[k].backward(xk, yk, &hi[0], Some(&mut lo[k - 1]));
             }
         }
     }
@@ -1106,7 +1112,7 @@ mod test {
         let mut y = Tensor::default();
         layer.forward(&x, &mut y);
         let mut gx = Tensor::default();
-        layer.backward(&x, &y, &gy, &mut gx);
+        layer.backward(&x, &y, &gy, Some(&mut gx));
 
         let eps = 1e-3;
         for i in 0..x.live().len() {
@@ -1125,6 +1131,26 @@ mod test {
         }
     }
 
+    /// Skipping the input gradient (the first layer's case) leaves the
+    /// parameter gradients bit-identical.
+    #[test]
+    fn linear_parameter_gradients_do_not_depend_on_the_input_gradient() {
+        let x = tensor(2, 3, &[0.2, -0.7, 1.1, -0.4, 0.3, 0.9]);
+        let gy = tensor(2, 2, &[0.5, -0.2, 0.7, 0.1]);
+        let mut with_input = Linear::new(3, 2, &mut StdRng::seed_from_u64(7));
+        let mut without_input = Linear::new(3, 2, &mut StdRng::seed_from_u64(7));
+        let mut y = Tensor::default();
+        with_input.forward(&x, &mut y);
+        let mut gx = Tensor::default();
+        with_input.backward(&x, &y, &gy, Some(&mut gx));
+        without_input.backward(&x, &y, &gy, None);
+
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        assert_eq!(bits(&with_input.gw), bits(&without_input.gw));
+        assert_eq!(bits(&with_input.gb), bits(&without_input.gb));
+        assert!(with_input.gw.iter().any(|&g| g != 0.0));
+    }
+
     #[test]
     fn leaky_relu_preserves_a_negative_gradient() {
         let x = tensor(1, 2, &[-2.0, 3.0]);
@@ -1133,7 +1159,7 @@ mod test {
         let mut y = Tensor::default();
         let mut gx = Tensor::default();
         relu.forward(&x, &mut y);
-        relu.backward(&x, &y, &gy, &mut gx);
+        relu.backward(&x, &y, &gy, Some(&mut gx));
         assert_eq!(y.live(), &[-2.0 * LEAKY_SLOPE, 3.0]);
         assert_eq!(gx.live(), &[4.0 * LEAKY_SLOPE, 5.0]);
     }
