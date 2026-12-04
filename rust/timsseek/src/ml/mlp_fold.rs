@@ -750,9 +750,12 @@ impl FoldModel for MlpFoldModel {
 impl MlpFoldModel {
     /// Per row, the mean logit of the nets in `members`, in member order.
     ///
-    /// Rows are transformed once per chunk and every member scores the same
-    /// transformed chunk, so the members can differ only by their weights. The
-    /// caller has already checked the lane width.
+    /// Rows are transformed once and every member scores the same transformed
+    /// rows, in the same `inference_batch_size` chunks, on its own thread, so
+    /// the members can differ only by their weights. The logits are then
+    /// summed in member order as `f64` and divided by the member count: the
+    /// same arithmetic as scoring the members one after another. The caller
+    /// has already checked the lane width.
     fn mean_logits<D: FoldDataset>(
         &self,
         data: &D,
@@ -762,11 +765,8 @@ impl MlpFoldModel {
         let names = data.column_names();
         let ncols = names.len();
         assert_eq!(ncols, self.transform.ncols_lane());
-        let mut nets = self.nets.borrow_mut();
-        let Some((first, rest)) = nets[members].split_first_mut() else {
-            panic!("an MLP fold model has at least one member to score with");
-        };
-        let count = (rest.len() + 1) as f64;
+        let width = self.transform.width();
+        assert!(width > 0, "a fitted fold model has at least one input");
 
         // A column the TRAIN rows never saw a non-finite value in has no
         // `_isna` companion, so a NaN arriving here is imputed to the train
@@ -775,30 +775,20 @@ impl MlpFoldModel {
         // reported at runtime rather than asserted: `debug_assert!` compiles
         // out in release, which is exactly where a production run would hit it.
         let mut dirty_flags = vec![false; ncols];
-        let mut row = vec![0.0f64; ncols];
-        let mut scores = Vec::with_capacity(rows.len());
-        let mut x = Tensor::default();
-        for chunk in rows.chunks(self.inference_batch_size) {
-            x.reshape(chunk.len(), self.transform.width());
-            for (k, &i) in chunk.iter().enumerate() {
+        let x = {
+            let len = rows
+                .len()
+                .checked_mul(width)
+                .expect("scored matrix size overflows usize");
+            let mut x = vec![0.0f32; len];
+            let mut row = vec![0.0f64; ncols];
+            for (&i, out) in rows.iter().zip(x.chunks_exact_mut(width)) {
                 data.get_values(i, &mut row);
                 self.transform.mark_dirty_clean(&row, &mut dirty_flags);
-                self.transform.apply(&row, x.row_mut(k));
+                self.transform.apply(&row, out);
             }
-            let start = scores.len();
-            let out = first.forward(&x);
-            scores.extend((0..chunk.len()).map(|i| out.row(i)[0] as f64));
-            for net in rest.iter_mut() {
-                let out = net.forward(&x);
-                for (i, score) in scores[start..].iter_mut().enumerate() {
-                    *score += out.row(i)[0] as f64;
-                }
-            }
-            // Exact for one member, so `ensemble_size = 1` returns the net's logit.
-            for score in &mut scores[start..] {
-                *score /= count;
-            }
-        }
+            x
+        };
         let dirty: Vec<usize> = dirty_flags
             .iter()
             .enumerate()
@@ -815,8 +805,60 @@ impl MlpFoldModel {
                 dirty_names,
             );
         }
+
+        let mut nets = self.nets.borrow_mut();
+        let nets = &mut nets[members];
+        assert!(
+            !nets.is_empty(),
+            "an MLP fold model has at least one member to score with"
+        );
+        let batch_size = self.inference_batch_size;
+        let member_logits: Vec<Vec<f32>> = std::thread::scope(|scope| {
+            let x = &x;
+            let handles: Vec<_> = nets
+                .iter_mut()
+                .map(|net| scope.spawn(move || score_member(net, x, width, batch_size)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("MLP member scoring thread panicked"))
+                .collect()
+        });
+
+        let count = member_logits.len() as f64;
+        let mut scores: Vec<f64> = member_logits[0].iter().map(|&logit| logit as f64).collect();
+        for logits in &member_logits[1..] {
+            assert_eq!(logits.len(), scores.len());
+            for (score, &logit) in scores.iter_mut().zip(logits) {
+                *score += logit as f64;
+            }
+        }
+        // Exact for one member, so `ensemble_size = 1` returns the net's logit.
+        for score in &mut scores {
+            *score /= count;
+        }
+        assert_eq!(scores.len(), rows.len());
         scores
     }
+}
+
+/// `net`'s logit for every row of the row-major `[rows][width]` matrix `x`,
+/// forwarded `batch_size` rows at a time.
+fn score_member(net: &mut Mlp, x: &[f32], width: usize, batch_size: usize) -> Vec<f32> {
+    assert!(width > 0);
+    assert!(batch_size > 0);
+    assert_eq!(x.len() % width, 0, "len={} width={width}", x.len());
+    let nrows = x.len() / width;
+    let mut logits = Vec::with_capacity(nrows);
+    let mut batch = Tensor::new(batch_size, width);
+    for chunk in x.chunks(batch_size * width) {
+        let chunk_rows = chunk.len() / width;
+        batch.assign(chunk_rows, width, chunk);
+        let out = net.forward(&batch);
+        logits.extend((0..chunk_rows).map(|i| out.row(i)[0]));
+    }
+    assert_eq!(logits.len(), nrows);
+    logits
 }
 
 #[cfg(test)]

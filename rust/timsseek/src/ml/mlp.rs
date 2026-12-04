@@ -2,7 +2,8 @@
 //!
 //! Tensors are flat row-major `f32` buffers. Training consumes batch-sized
 //! chunks of a fold's transformed rows (`mlp_fold::FoldMatrix`), held for that
-//! fold's fit only; scoring transforms regenerated batches.
+//! fold's fit only; scoring transforms the scored fold once and forwards it
+//! through each member on its own thread.
 
 // Index-based loops are deliberate throughout. These are numeric kernels where
 // one index walks several parallel arrays at once (`w`/`gw`, `mean`/`var`/
