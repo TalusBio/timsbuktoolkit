@@ -884,8 +884,10 @@ mod test {
         let mut seen_x = Vec::new();
         let mut seen_y = Vec::new();
         let mut seen_w = Vec::new();
+        let mut seen_sizes = Vec::new();
         let mut batch = MlpBatch::buffer(4, transform.width());
         matrix.visit_batches(4, &order, &mut batch, &mut |batch| {
+            seen_sizes.push(batch.x.rows());
             for i in 0..batch.x.rows() {
                 seen_x.extend_from_slice(batch.x.row(i));
             }
@@ -893,6 +895,8 @@ mod test {
             seen_w.extend_from_slice(&batch.w);
         });
 
+        // Chunk boundaries are optimizer steps, so they must match too.
+        assert_eq!(seen_sizes, [2, 4, 4]);
         let source_order = [8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7];
         let mut expected_x = Vec::new();
         let mut raw = vec![0.0; 2];

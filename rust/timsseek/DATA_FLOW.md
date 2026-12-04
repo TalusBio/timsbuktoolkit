@@ -80,7 +80,8 @@ Features are extracted by a **lane walk**, not a per-result method. GBM retains
 the resulting flat row-major frame; LDA streams the same row projection through
 scratch buffers. The MLP projects each fold model's fit and stopping rows once,
 through that fold's transform, into an `f32` matrix its members share for the
-fold's fit (rows x inputs x 4 bytes per fold), and streams the rows it scores.
+fold's fit (rows x inputs x 4 bytes per fold; the folds fit concurrently, so
+the costs add), and streams the rows it scores.
 Projection happens over the already-shuffled slice so
 row *i* aligns with candidate *i*, because fold assignment and labels are
 positional. Each row concatenates the contributing blocks' fixed-size lane
