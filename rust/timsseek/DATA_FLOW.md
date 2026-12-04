@@ -14,7 +14,7 @@ hits, then re-extract everything with the calibrated windows.
 | 2. Calibrate | `calibrate_from_phase1` | Fits the iRT→RT curve from the calibrants, measures m/z and mobility error, derives the narrow tolerances. |
 | 3. Score | `phase3_score` | Re-extracts every peptide at its calibrated RT with the derived tolerances and computes the full feature set. |
 | 4. Compete | `target_decoy_compete` | Dedups by sequence and keeps the highest-scoring member of each decoy group. |
-| 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Fits a discriminant over feature projections and assigns q-values. LDA/MLP stream raw rows; GBM retains its input frame. |
+| 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP holds each fitting fold's transformed rows (folds fit concurrently) and, during scoring, one fold's at a time; GBM retains its input frame. |
 | 6. Write | `execute_pipeline` -- `timsseek_cli/src/processing.rs` | Writes filtered results and optional feature-statistics sidecars, then completes the performance report. |
 
 `main()` → `process_single_file()` loads the raw index, builds a `Scorer`, and
@@ -65,9 +65,25 @@ seed-to-seed noise.
 | `hybrid` | nonlinear + `lda_score` | per-fold cross-fit LDA feeding the GBM |
 | `mlp` (default) | all | cross-validated MLP (`ml/mlp.rs`) |
 
+The cross-validated scorer (`ml/cv.rs`, MLP and GBM) fits one model per fold:
+model *f* fits on the other folds minus a 1-in-5 stride of their rows, early-stops
+on that stride, and scores fold *f* once. Every row gets exactly one score, from a
+model that neither trained nor early-stopped on it.
+
+Each MLP fold model is a seed ensemble (`MlpConfig::ensemble_size`, default 5):
+nets that differ only in initial weights and shuffle order, trained on the same
+rows through one fold-fitted input transform. A row's score is the members' mean
+logit. Member *m* of fold *f* is seeded from (seed, *f*, *m*); member 0 keeps the
+single-net seed, and the salt moves every member.
+
 Features are extracted by a **lane walk**, not a per-result method. GBM retains
-the resulting flat row-major frame; LDA and MLP stream the same row projection
-through scratch buffers. Projection happens over the already-shuffled slice so
+the resulting flat row-major frame; LDA streams the same row projection through
+scratch buffers. The MLP projects each fold model's fit and stopping rows once,
+through that fold's transform, into an `f32` matrix its members share for the
+fold's fit (rows x inputs x 4 bytes per fold; the folds fit concurrently, so
+the costs add), and likewise transforms a fold's scored rows once for all of its
+members.
+Projection happens over the already-shuffled slice so
 row *i* aligns with candidate *i*, because fold assignment and labels are
 positional. Each row concatenates the contributing blocks' fixed-size lane
 arrays, so the width is a compile-time constant; names come from the same walk
@@ -82,9 +98,9 @@ never sees them.
 The hybrid cross-fits its extra column under the same fold ASSIGNMENT the GBM
 uses internally, so a candidate's `lda_score` never comes from a
 model that saw it. The two train/score SPLITS deliberately differ (the cross-fit
-fits on all-but-one fold, the GBM scorer on one fold at a time) and both are
-leak-free; what has to agree is only which rows land in which fold, and both
-sides read that from `RowMajorDataset::get_fold`.
+fits on all-but-one fold, the GBM scorer on all-but-one fold minus its stopping
+stride) and both are leak-free; what has to agree is only which rows land in
+which fold, and both sides read that from `RowMajorDataset::get_fold`.
 
 ## The candidate chain
 
