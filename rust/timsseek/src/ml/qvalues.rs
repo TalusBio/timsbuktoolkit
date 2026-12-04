@@ -1937,7 +1937,7 @@ mod feature_tests {
     }
 
     #[test]
-    fn crossfit_holds_out_exactly_the_rows_the_gbm_scorer_trains_on() {
+    fn crossfit_holds_out_exactly_the_rows_the_gbm_scorer_holds_out() {
         const N: usize = 47;
 
         let mut data = synthetic_competed(N as u32);

@@ -21,9 +21,9 @@ use serde::{
 
 /// Fold count shared by every rescorer.
 ///
-/// Must be >= 3: `CrossValidatedScorer::get_scores` averages over the
-/// `n_folds - 2` folds that are neither the training nor the early-stopping
-/// fold, which degenerates (division by zero) at 2.
+/// Must be >= 3: `CrossValidatedScorer` asserts its `MIN_CV_FOLDS` floor at
+/// construction. Each fold model fits on the other folds and scores its own
+/// fold once, so there is no averaging over folds.
 pub const N_RESCORE_FOLDS: u8 = 3;
 
 /// Which rescorer produces the final discriminant score.

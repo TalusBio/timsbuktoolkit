@@ -269,6 +269,9 @@ pub(crate) trait FeatureVector: FeatureLike {
     fn as_feature(&self) -> impl IntoIterator<Item = f64> + '_;
 }
 
+/// Floor kept from the earlier partition, which needed a third fold to score
+/// on. [`fold_fit_split`] itself works at 2 folds; lowering the floor is a
+/// separate change.
 const MIN_CV_FOLDS: u8 = 3;
 
 fn assert_valid_cv_fold_count(n_folds: u8) {
@@ -288,6 +291,81 @@ fn partition_rows(nrows: usize, n_folds: usize) -> Vec<Vec<usize>> {
         rows[fold_index(row, n_folds)].push(row);
     }
     rows
+}
+
+/// One position in every `STOPPING_CARVE_STRIDE` of a training slice is held
+/// back for the early-stopping decision -- 20%.
+///
+/// Why a STRIDE and not a tail cut or a random sample:
+///
+///  * **Deterministic with no RNG.** It is a pure function of the slice length,
+///    so it cannot consume a draw and shift the weight init or the shuffle
+///    sequence, and two runs of the same build carve the same rows by
+///    construction. A random sample would have to be seeded from somewhere, and
+///    every seed source available here is already spoken for.
+///  * **Class-proportional under any row ORDER.** The rescore path shuffles
+///    before building the matrix, so a tail cut would usually be fine there --
+///    but `FoldModel::fit` is handed whatever slice the caller has, and the
+///    obvious unshuffled layout is targets-then-decoys, where a tail cut is a
+///    single-class validation set and the stopping decision becomes nonsense. A
+///    stride takes 20% of every contiguous run of rows, whatever it holds.
+pub(crate) const STOPPING_CARVE_STRIDE: usize = 5;
+
+/// Split positions `0..len` into (positions to FIT on, positions to make the
+/// stopping decision on) by [`STOPPING_CARVE_STRIDE`].
+///
+/// Positions, not dataset row indices: both halves index the caller's slice.
+/// Offset `STOPPING_CARVE_STRIDE - 1` rather than `0` so position 0 fits;
+/// nothing depends on which offset it is, only on it being fixed.
+pub(crate) fn split_stopping_carve(len: usize) -> (Vec<usize>, Vec<usize>) {
+    let (fit, stop): (Vec<usize>, Vec<usize>) =
+        (0..len).partition(|k| k % STOPPING_CARVE_STRIDE != STOPPING_CARVE_STRIDE - 1);
+    assert_eq!(fit.len() + stop.len(), len);
+    assert_eq!(stop.len(), len / STOPPING_CARVE_STRIDE);
+    (fit, stop)
+}
+
+/// The rows fold `scored_fold`'s model fits and early-stops on.
+///
+/// Model `f` fits on every row outside fold `f` except a 1-in-
+/// [`STOPPING_CARVE_STRIDE`] carve of them, early-stops on that carve, and
+/// scores fold `f`. The outside rows are taken in fold order, ascending within
+/// a fold, and the carve is [`split_stopping_carve`] over that sequence.
+///
+/// Why: each fold model used to fit on one fold (a third of the rows),
+/// early-stop on the next and score the one after. On sparse runs ~98% of the
+/// training targets are null, so a third of the rows holds a few hundred real
+/// positives, and the MLP fits null-bulk structure that the held-out loss
+/// cannot tell from signal, under-weighting the real-signal inputs. Fitting on
+/// every fold but the scored one (a 1-in-5 stride of those rows held back for
+/// early stopping) gives each model about 1.6x the rows at the same leak
+/// boundary: no row is scored by a model that trained or early-stopped on it.
+fn fold_fit_split(fold_rows: &[Vec<usize>], scored_fold: usize) -> FoldFitSplit {
+    assert!(
+        scored_fold < fold_rows.len(),
+        "scored_fold={scored_fold} n_folds={}",
+        fold_rows.len()
+    );
+    let outside: Vec<usize> = fold_rows
+        .iter()
+        .enumerate()
+        .filter(|&(fold, _)| fold != scored_fold)
+        .flat_map(|(_, rows)| rows.iter().copied())
+        .collect();
+    let (fit_positions, stop_positions) = split_stopping_carve(outside.len());
+    let split = FoldFitSplit {
+        fit: fit_positions.iter().map(|&p| outside[p]).collect(),
+        stop: stop_positions.iter().map(|&p| outside[p]).collect(),
+    };
+    assert_eq!(split.fit.len() + split.stop.len(), outside.len());
+    split
+}
+
+/// Fold `f`'s training rows (`fit`) and early-stopping rows (`stop`): disjoint,
+/// together exactly the rows outside fold `f`. See [`fold_fit_split`].
+struct FoldFitSplit {
+    fit: Vec<usize>,
+    stop: Vec<usize>,
 }
 
 /// Read-only, random-access view of the rows being cross-fitted.
@@ -740,7 +818,7 @@ pub type RescoreFeatureStats = Vec<FoldStats>;
 
 /// Per-fold feature means, NaN ratios and model importance. `fold_rows[f]`
 /// contains the rows summarized for fold `f`, and `models[f]` supplies that
-/// fold's importance values.
+/// fold's importance values. Both callers pass the rows `models[f]` SCORED.
 pub(crate) fn fold_feature_stats<D: FoldDataset, M: FoldModel>(
     data: &D,
     fold_rows: &[Vec<usize>],
@@ -823,17 +901,10 @@ pub(crate) fn fold_feature_stats<D: FoldDataset, M: FoldModel>(
     out
 }
 
-/// This is meant to IN ESSENCE ...
-///
-/// Provided we have a number of splits k >= 3.
-/// We would train k classifiers, for for classifier n,
-/// we would use as train data fold n, as early stop data
-/// fold n + 1 and thus we can safely use as test/scoring
-/// data any other fold.
-///
-/// So the score for any point in the data is the average of
-/// the results for all classifiers that didint use it
-/// for either training or early_stopping_rounds.
+/// Cross-fits one model per fold: model `f` fits on the rows outside fold `f`
+/// minus a stopping carve, early-stops on the carve, and scores fold `f` (see
+/// [`fold_fit_split`]). Every row therefore gets exactly one score, from a model
+/// that neither trained nor stopped on it.
 ///
 /// `M` is the model being cross-fitted ([`FoldModel`]); the partition above is
 /// the scorer's and does not vary with it.
@@ -996,15 +1067,15 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
             let mut handles = Vec::with_capacity(n_folds as usize);
             for fold in 0..n_folds {
                 handles.push(scope.spawn(move || {
-                    let val_fold = if fold + 1 == n_folds { 0 } else { fold + 1 };
+                    let split = fold_fit_split(fold_rows, fold as usize);
                     let bar = &fold_progress[fold as usize];
                     let advance = || bar.inc(1);
                     let result = M::fit_with_progress(
                         config,
                         dataset,
                         fold as usize,
-                        &fold_rows[fold as usize],
-                        &fold_rows[val_fold as usize],
+                        &split.fit,
+                        &split.stop,
                         &advance,
                     );
                     // Early stopping makes the configured epoch count an upper
@@ -1047,49 +1118,36 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
         Ok(())
     }
 
+    /// Fold `f`'s model scores `fold_rows[f]`, and those predictions are the
+    /// rows' scores: one per row, no averaging.
     pub(crate) fn get_scores(&self) -> Result<Vec<f64>, M::Error> {
-        // Each row is scored by every fold classifier except its own training
-        // fold and that fold's early-stopping fold, i.e. `n_folds - 2` times.
-        // At n_folds == 2 that averaging divisor is 0 and the scores silently
-        // go inf/NaN instead of erroring, so pin the floor here.
-        assert_valid_cv_fold_count(self.n_folds);
+        assert_eq!(self.fold_models.len(), self.fold_rows.len());
         let mut scores = vec![0.0; self.data.len()];
+        let mut scored_count: usize = 0;
 
         let step = TimedStep::begin_stderr("  Scoring folds...");
-        for train_i in 0..self.n_folds {
-            let early_stop_i = self.next_fold(train_i);
-
-            for inference_i in 0..self.n_folds {
-                if inference_i == train_i {
-                    continue;
-                };
-                if inference_i == early_stop_i {
-                    continue;
-                };
-                let scorer = self.fold_models[train_i as usize].as_ref().unwrap();
-                let rows = &self.fold_rows[inference_i as usize];
-                let dataset = self.dataset();
-                let preds = scorer.predict(&dataset, rows)?;
-                assert_eq!(
-                    preds.len(),
-                    rows.len(),
-                    "fold {train_i} returned {} predictions for {} rows in inference fold {inference_i}",
-                    preds.len(),
-                    rows.len()
-                );
-                // Now we need to add the predictions to the scores
-                for (&row, pred) in rows.iter().zip(preds) {
-                    scores[row] += pred;
-                }
+        let dataset = self.dataset();
+        for (fold, rows) in self.fold_rows.iter().enumerate() {
+            let model = self.fold_models[fold]
+                .as_ref()
+                .unwrap_or_else(|| panic!("fold {fold} has no fitted model"));
+            let preds = model.predict(&dataset, rows)?;
+            assert_eq!(
+                preds.len(),
+                rows.len(),
+                "fold {fold} returned {} predictions for {} rows",
+                preds.len(),
+                rows.len()
+            );
+            for (&row, pred) in rows.iter().zip(preds) {
+                scores[row] = pred;
             }
+            scored_count += rows.len();
         }
         step.finish();
 
-        let div_factor = (self.n_folds - 2) as f64;
-        scores.iter_mut().for_each(|x| {
-            *x /= div_factor;
-        });
-
+        // The folds partition the rows, so each row was written exactly once.
+        assert_eq!(scored_count, scores.len());
         Ok(scores)
     }
 
@@ -1113,11 +1171,10 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
 
     /// Compute per-fold feature means + per-fold model importance.
     ///
-    /// The stats for fold `f` summarize `fold_rows[f]` -- for THIS partition,
-    /// the rows fold `f`'s model was TRAINED on. Folds with no fitted model
-    /// (shouldn't happen post-fit) produce empty maps. See
-    /// [`fold_feature_stats`], which the LDA cross-fit shares with a different
-    /// partition.
+    /// The stats for fold `f` summarize `fold_rows[f]`: the rows fold `f`'s
+    /// model SCORED, not the rows it trained on (the same convention as the LDA
+    /// cross-fit, which shares [`fold_feature_stats`]). Folds with no fitted
+    /// model (shouldn't happen post-fit) produce empty maps.
     pub(crate) fn feature_stats(&self) -> RescoreFeatureStats {
         let models: Vec<Option<&M>> = self.fold_models.iter().map(|m| m.as_ref()).collect();
         fold_feature_stats(&self.dataset(), &self.fold_rows, &models)
@@ -1132,7 +1189,7 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
     /// together if they agree on the fold ASSIGNMENT -- a disagreement is
     /// invisible to this scorer's own cross-validation and shows up solely as an
     /// optimistic FDR. Exposing the partition lets
-    /// `qvalues::crossfit_holds_out_exactly_the_rows_the_gbm_scorer_trains_on`
+    /// `qvalues::crossfit_holds_out_exactly_the_rows_the_gbm_scorer_holds_out`
     /// compare the two against each other rather than each against a repeated
     /// `i % n_folds`.
     #[cfg(test)]
@@ -1140,27 +1197,18 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
         &self.fold_rows
     }
 
-    fn next_fold(&self, fold: u8) -> u8 {
-        let mut maybe_next = fold + 1;
-        if maybe_next >= self.n_folds {
-            maybe_next -= self.n_folds;
-        }
-        assert!(maybe_next < self.n_folds);
-        maybe_next
-    }
-
-    /// Fit fold `fold`: trained on that fold's rows, early-stopped on the next
-    /// fold's. Every other fold is therefore safe to score with it.
+    /// Fit fold `fold`'s model on [`fold_fit_split`]: it never sees a fold-`fold`
+    /// row, so it is safe to score that fold with.
     fn fit_fold(&mut self, fold: u8) -> Result<(), M::Error> {
-        let val_fold = self.next_fold(fold);
+        let split = fold_fit_split(&self.fold_rows, fold as usize);
         let model = {
             let dataset = self.dataset();
             M::fit(
                 &self.config,
                 &dataset,
                 fold as usize,
-                &self.fold_rows[fold as usize],
-                &self.fold_rows[val_fold as usize],
+                &split.fit,
+                &split.stop,
             )?
         };
         self.fold_models[fold as usize] = Some(model);
@@ -1387,7 +1435,89 @@ mod test {
             .map(|row| row.get_score().to_bits())
             .collect();
         assert_eq!(parallel_scores, serial_scores);
-        assert_eq!(parallel_scores, [1.0, 2.0, 0.0].map(f64::to_bits).repeat(8));
+        // Every row is scored by its own fold's model.
+        assert_eq!(parallel_scores, [0.0, 1.0, 2.0].map(f64::to_bits).repeat(8));
+    }
+
+    /// Records the rows it was fitted on and scores every row with its fold id.
+    struct SplitSpy {
+        fold: usize,
+        train: Vec<usize>,
+        val: Vec<usize>,
+    }
+
+    impl FoldModel for SplitSpy {
+        type Config = ();
+        type Error = ();
+
+        fn fit<D: FoldDataset>(
+            _cfg: &(),
+            _data: &D,
+            fold: usize,
+            train: &[usize],
+            val: &[usize],
+        ) -> Result<Self, ()> {
+            Ok(Self {
+                fold,
+                train: train.to_vec(),
+                val: val.to_vec(),
+            })
+        }
+
+        fn predict<D: FoldDataset>(&self, _data: &D, rows: &[usize]) -> Result<Vec<f64>, ()> {
+            Ok(vec![self.fold as f64; rows.len()])
+        }
+
+        fn importance(&self) -> Vec<f32> {
+            Vec::new()
+        }
+    }
+
+    /// Model `f` fits on the rows outside fold `f` minus a 1-in-5 stride of
+    /// them, stops on that stride, and is the only model that scores fold `f`.
+    #[test]
+    fn each_fold_model_fits_outside_its_fold_and_scores_only_its_fold() {
+        for (n_folds, nrows) in [(3u8, 100usize), (3, 101), (5, 233)] {
+            let half = nrows / 2;
+            let data = random_data(half, nrows - half, 11);
+            let mut scorer =
+                CrossValidatedScorer::<MyFeature, SplitSpy>::new_from_shuffled(n_folds, data, ());
+            scorer.fit().unwrap();
+
+            for (fold, model) in scorer.fold_models.iter().enumerate() {
+                let model = model.as_ref().unwrap();
+                assert_eq!(model.fold, fold);
+                let outside: Vec<usize> = (0..n_folds as usize)
+                    .filter(|&other| other != fold)
+                    .flat_map(|other| scorer.fold_rows[other].iter().copied())
+                    .collect();
+                assert!(outside.iter().all(|&row| row % n_folds as usize != fold));
+
+                let stride: Vec<usize> = outside.iter().copied().skip(4).step_by(5).collect();
+                assert_eq!(model.val, stride, "n_folds={n_folds} fold={fold}");
+                assert!(model.val.iter().all(|row| !model.train.contains(row)));
+                let mut union: Vec<usize> = model.train.iter().chain(&model.val).copied().collect();
+                union.sort_unstable();
+                let mut outside_sorted = outside.clone();
+                outside_sorted.sort_unstable();
+                assert_eq!(union, outside_sorted, "n_folds={n_folds} fold={fold}");
+
+                // 20% of the outside rows, to within one row.
+                let val_x5 = model.val.len() * 5;
+                assert!(
+                    val_x5.abs_diff(outside.len()) <= 5,
+                    "n_folds={n_folds} fold={fold}"
+                );
+            }
+
+            for (row, item) in scorer.data().iter().enumerate() {
+                assert_eq!(
+                    item.get_score(),
+                    (row % n_folds as usize) as f64,
+                    "row {row}"
+                );
+            }
+        }
     }
 
     /// A [`FoldModel`] that reports whatever importance vector it is configured

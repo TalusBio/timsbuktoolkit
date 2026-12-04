@@ -65,6 +65,11 @@ seed-to-seed noise.
 | `hybrid` | nonlinear + `lda_score` | per-fold cross-fit LDA feeding the GBM |
 | `mlp` (default) | all | cross-validated MLP (`ml/mlp.rs`) |
 
+The cross-validated scorer (`ml/cv.rs`, MLP and GBM) fits one model per fold:
+model *f* fits on the other folds minus a 1-in-5 stride of their rows, early-stops
+on that stride, and scores fold *f* once. Every row gets exactly one score, from a
+model that neither trained nor early-stopped on it.
+
 Each MLP fold model is a seed ensemble (`MlpConfig::ensemble_size`, default 5):
 nets that differ only in initial weights and shuffle order, trained on the same
 rows through one fold-fitted input transform. A row's score is the members' mean
@@ -88,9 +93,9 @@ never sees them.
 The hybrid cross-fits its extra column under the same fold ASSIGNMENT the GBM
 uses internally, so a candidate's `lda_score` never comes from a
 model that saw it. The two train/score SPLITS deliberately differ (the cross-fit
-fits on all-but-one fold, the GBM scorer on one fold at a time) and both are
-leak-free; what has to agree is only which rows land in which fold, and both
-sides read that from `RowMajorDataset::get_fold`.
+fits on all-but-one fold, the GBM scorer on all-but-one fold minus its stopping
+stride) and both are leak-free; what has to agree is only which rows land in
+which fold, and both sides read that from `RowMajorDataset::get_fold`.
 
 ## The candidate chain
 

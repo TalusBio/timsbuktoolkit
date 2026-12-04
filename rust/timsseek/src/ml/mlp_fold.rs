@@ -6,7 +6,9 @@
 use crate::ml::cv::{
     FoldDataset,
     FoldModel,
+    STOPPING_CARVE_STRIDE,
     class_weight,
+    split_stopping_carve,
 };
 #[cfg(test)]
 use crate::ml::mlp::TrainOutcome;
@@ -210,28 +212,10 @@ fn fold_inputs_to_lanes(transform: &ColumnTransform, raw: &[f32]) -> Vec<f32> {
     out
 }
 
-/// One row in every `INNER_VAL_STRIDE` of `train` is carved off as the inner
-/// validation slice -- 20%.
-///
-/// Why a STRIDE and not a tail cut or a random sample:
-///
-///  * **Deterministic with no RNG.** It is a pure function of `train.len()`, so
-///    it cannot consume a draw and shift the weight init or the shuffle
-///    sequence, and two runs of the same build carve the same rows by
-///    construction. A random sample would have to be seeded from somewhere, and
-///    every seed source available here is already spoken for.
-///  * **Class-proportional under any row ORDER.** The rescore path shuffles
-///    before building the matrix, so a tail cut would usually be fine there --
-///    but `FoldModel::fit` is handed whatever slice the caller has, and the
-///    obvious unshuffled layout is targets-then-decoys, where a tail cut is a
-///    single-class validation set and the stopping decision becomes nonsense. A
-///    stride takes 20% of every contiguous run of rows, whatever it holds.
-const INNER_VAL_STRIDE: usize = 5;
-
 /// Below this many train rows, no inner slice is carved and the full epoch
 /// budget runs on the `val = &[]` path.
 ///
-/// `160` is `MIN_INNER_VAL_ROWS * INNER_VAL_STRIDE`: the floor is really on the
+/// `160` is `MIN_INNER_VAL_ROWS * STOPPING_CARVE_STRIDE`: the floor is really on the
 /// SIZE OF THE VALIDATION SET, 32 rows. A held-out loss averaged over fewer
 /// rows than that is dominated by which rows landed in it, and a patience rule
 /// reading it stops on sampling noise rather than on the overfitting turn --
@@ -241,7 +225,7 @@ const INNER_VAL_STRIDE: usize = 5;
 /// This is a floor chosen for the reason above, not a tuned value. Production
 /// folds are 10^4-10^5 rows and are nowhere near it; the fixtures in this crate
 /// straddle it, so some of them early-stop and some do not.
-const MIN_TRAIN_ROWS_FOR_INNER_VAL: usize = MIN_INNER_VAL_ROWS * INNER_VAL_STRIDE;
+const MIN_TRAIN_ROWS_FOR_INNER_VAL: usize = MIN_INNER_VAL_ROWS * STOPPING_CARVE_STRIDE;
 
 /// The floor on the number of rows the stopping decision is averaged over.
 ///
@@ -275,15 +259,15 @@ fn usable_val(val: &[usize]) -> &[usize] {
 /// on), or `(all, none)` when `len` is under [`MIN_TRAIN_ROWS_FOR_INNER_VAL`].
 ///
 /// Positions, not dataset row indices: both halves index the caller's `train`
-/// slice, whose position `k` names dataset row `train[k]`.
-///
-/// Offset `INNER_VAL_STRIDE - 1` rather than `0` so position 0 trains; nothing
-/// depends on which offset it is, only on it being fixed.
+/// slice, whose position `k` names dataset row `train[k]`. Above the floor the
+/// carve is [`split_stopping_carve`], the same stride the cross-validated
+/// scorer uses for its stopping rows (see [`STOPPING_CARVE_STRIDE`] for why a
+/// stride).
 fn inner_val_split(len: usize) -> (Vec<usize>, Vec<usize>) {
     if len < MIN_TRAIN_ROWS_FOR_INNER_VAL {
         return ((0..len).collect(), Vec::new());
     }
-    (0..len).partition(|k| k % INNER_VAL_STRIDE != INNER_VAL_STRIDE - 1)
+    split_stopping_carve(len)
 }
 
 fn batch_count(nrows: usize, batch_size: usize) -> usize {
@@ -1195,15 +1179,19 @@ mod test {
 
             assert!(
                 val.iter()
-                    .all(|k| k % INNER_VAL_STRIDE == INNER_VAL_STRIDE - 1),
+                    .all(|k| k % STOPPING_CARVE_STRIDE == STOPPING_CARVE_STRIDE - 1),
                 "len {len}: a carved position is off the stride"
             );
             assert!(
                 fit.iter()
-                    .all(|k| k % INNER_VAL_STRIDE != INNER_VAL_STRIDE - 1),
+                    .all(|k| k % STOPPING_CARVE_STRIDE != STOPPING_CARVE_STRIDE - 1),
                 "len {len}: a stride position was left in the training set"
             );
-            assert_eq!(val.len(), len / INNER_VAL_STRIDE, "len {len}: 20%, exactly");
+            assert_eq!(
+                val.len(),
+                len / STOPPING_CARVE_STRIDE,
+                "len {len}: 20%, exactly"
+            );
             assert!(
                 val.len() >= MIN_INNER_VAL_ROWS,
                 "len {len}: the floor is on the VALIDATION SIZE, and it was not met"
