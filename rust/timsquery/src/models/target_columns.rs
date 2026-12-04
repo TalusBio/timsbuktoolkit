@@ -223,6 +223,8 @@ pub enum TargetBuildError {
     InvalidAnalyte { message: String },
     #[error("invalid library RT: {message}")]
     InvalidRt { message: String },
+    #[error("duplicate mzSpecLib spectrum key {key}")]
+    DuplicateSpectrumKey { key: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +259,9 @@ pub struct TargetColumns<L: KeyLike> {
     /// Built at [`Self::seal`], minted there for formats that carry no ids, so
     /// a sealed arena always has one per row.
     pub(crate) source_ids: SourceIds,
+    /// Each row's stable key: what joins a row across runs searched against
+    /// the same library. See [`Self::entry_key`].
+    entry_keys: EntryKeys,
     /// The competition groups the input declared: a code per row, plus one
     /// label per declared group. Ungrouped rows use their row code and output id.
     ///
@@ -280,6 +285,28 @@ pub struct TargetColumns<L: KeyLike> {
 #[derive(Debug, Clone)]
 pub struct TargetColumnsBuilder<L: KeyLike> {
     pub(crate) inner: TargetColumns<L>,
+}
+
+/// Where a sealed arena's entry keys come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeySource {
+    /// mzSpecLib `<Spectrum=N>` keys, unique within the file; `count` is the
+    /// number of spectra in the file, including rows the load dropped.
+    SpectrumKeys { count: u64 },
+    /// Row positions in the sealed arena, for formats without a stable key:
+    /// stable for the same file read under the same load policy.
+    Ordinals,
+}
+
+#[derive(Debug, Clone)]
+enum EntryKeys {
+    Ordinals,
+    /// Parallel to the rows.
+    SpectrumKeys {
+        keys: Vec<u32>,
+        source_count: u64,
+    },
 }
 
 impl<L: KeyLike> TargetColumnsBuilder<L> {
@@ -348,6 +375,32 @@ impl<L: KeyLike> TargetColumnsBuilder<L> {
         self.inner.n_fragments()
     }
 
+    /// Key the rows by the mzSpecLib `<Spectrum=N>` keys they were read under,
+    /// one per pushed row; `source_count` counts every spectrum in the file,
+    /// kept or not.
+    ///
+    /// # Errors
+    /// [`TargetBuildError::DuplicateSpectrumKey`] when two rows share a key.
+    ///
+    /// # Panics
+    /// When `keys` is not parallel to the rows, or exceeds `source_count`.
+    pub(crate) fn set_spectrum_keys(
+        &mut self,
+        keys: Vec<u32>,
+        source_count: u64,
+    ) -> Result<(), TargetBuildError> {
+        assert_eq!(keys.len(), self.n_rows());
+        assert!(u64::try_from(keys.len()).expect("a row count fits u64") <= source_count);
+        assert!(matches!(self.inner.entry_keys, EntryKeys::Ordinals));
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        if let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(TargetBuildError::DuplicateSpectrumKey { key: pair[0] });
+        }
+        self.inner.entry_keys = EntryKeys::SpectrumKeys { keys, source_count };
+        Ok(())
+    }
+
     pub fn seal(self, decoys: DecoyPolicy) -> Result<TargetColumns<L>, TargetBuildError>
     where
         L: DecoyShift,
@@ -372,6 +425,7 @@ impl<L: KeyLike> TargetColumns<L> {
             pending_ids: Vec::new(),
             pending_groups: Vec::new(),
             source_ids: SourceIds::default(),
+            entry_keys: EntryKeys::Ordinals,
             decoy_groups: None,
             frag_off: vec![0],
             analytes: AnalyteColumns::default(),
@@ -565,6 +619,37 @@ impl<L: KeyLike> TargetColumns<L> {
         self.source_ids.get(tgt.get())
     }
 
+    /// Row `tgt`'s stable key: its mzSpecLib spectrum key, or its position in
+    /// this arena for a format without one ([`KeySource`]).
+    pub fn entry_key(&self, tgt: RowIdx) -> u64 {
+        assert!(
+            tgt.get() < self.n_rows(),
+            "row={} rows={}",
+            tgt.get(),
+            self.n_rows()
+        );
+        match &self.entry_keys {
+            EntryKeys::Ordinals => u64::try_from(tgt.get()).expect("a row index fits u64"),
+            EntryKeys::SpectrumKeys {
+                keys,
+                source_count: _,
+            } => u64::from(keys[tgt.get()]),
+        }
+    }
+
+    /// What [`Self::entry_key`] is drawn from.
+    pub fn key_source(&self) -> KeySource {
+        match &self.entry_keys {
+            EntryKeys::Ordinals => KeySource::Ordinals,
+            EntryKeys::SpectrumKeys {
+                keys: _,
+                source_count,
+            } => KeySource::SpectrumKeys {
+                count: *source_count,
+            },
+        }
+    }
+
     /// The id a result for row `tgt` carries. Always a source id: [`TargetColumnsBuilder::seal`]
     /// mints them for formats that carry none, so a row position has no route
     /// into output.
@@ -651,6 +736,13 @@ impl<L: KeyLike> TargetColumns<L> {
         }
         assert_eq!(self.analytes.len(), self.n_rows());
         assert_eq!(self.entry_names.len(), self.n_rows());
+        if let EntryKeys::SpectrumKeys {
+            keys,
+            source_count: _,
+        } = &self.entry_keys
+        {
+            assert_eq!(keys.len(), self.n_rows());
+        }
         self.analytes
             .validate()
             .map_err(|message| TargetBuildError::InvalidAnalyte { message })?;
@@ -892,6 +984,18 @@ impl alloc_track::HeapSize for DecoyGroups {
     }
 }
 
+impl alloc_track::HeapSize for EntryKeys {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Ordinals => 0,
+            Self::SpectrumKeys {
+                keys,
+                source_count: _,
+            } => alloc_track::flat_vec_bytes(keys),
+        }
+    }
+}
+
 /// `L: Copy` keeps fragment labels plain values, so their buffer is counted
 /// without a walk.
 impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
@@ -912,6 +1016,7 @@ impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
             pending_ids,
             pending_groups,
             source_ids,
+            entry_keys,
             decoy_groups,
             frag_off,
             frag_labels,
@@ -928,7 +1033,8 @@ impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
             + pending_groups.heap_bytes()
             + source_ids.heap_bytes()
             + decoy_groups.heap_bytes()
-            + entry_names.heap_bytes();
+            + entry_names.heap_bytes()
+            + entry_keys.heap_bytes();
         let fragments =
             flat_vec_bytes(frag_off) + flat_vec_bytes(frag_labels) + flat_vec_bytes(frag_mzs);
         rows + ids + fragments + analytes.heap_bytes() + rt_error.heap_bytes()
