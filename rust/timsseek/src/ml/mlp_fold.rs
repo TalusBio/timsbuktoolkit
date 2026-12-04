@@ -10,8 +10,6 @@ use crate::ml::cv::{
     class_weight,
     split_stopping_carve,
 };
-#[cfg(test)]
-use crate::ml::mlp::TrainOutcome;
 use crate::ml::mlp::{
     Adam,
     ColumnTransform,
@@ -19,6 +17,7 @@ use crate::ml::mlp::{
     MlpBatch,
     MlpConfig,
     Tensor,
+    TrainOutcome,
 };
 use std::cell::RefCell;
 
@@ -332,6 +331,129 @@ fn visit_prefetched_batches<D: FoldDataset>(
     })
 }
 
+/// The rows one fold's members fit and early-stop on: the same for every member.
+struct MemberRows<'a> {
+    /// Dataset rows the optimizer sees, in fixed chunk order.
+    fit: &'a [usize],
+    /// Dataset rows the stopping decision (or the trace) is measured on, if any.
+    validation: Option<&'a [usize]>,
+}
+
+/// Train member `member` of fold `fold` on `rows` through `transform`.
+///
+/// Pure in its inputs: the net, the shuffle order and the optimizer state all
+/// come from [`MlpConfig::rng_for_member`], so a member trains to the same
+/// weights whichever thread runs it and whatever the other members do.
+fn fit_member<D: FoldDataset>(
+    cfg: &MlpConfig,
+    data: &D,
+    transform: &ColumnTransform,
+    rows: &MemberRows<'_>,
+    fold: usize,
+    member: usize,
+    epoch_finished: &(dyn Fn() + Sync),
+) -> (Mlp, TrainOutcome) {
+    assert!(member < cfg.ensemble_size.get(), "member={member}");
+    assert!(
+        transform.width() > 0,
+        "a fold with no usable columns has no members"
+    );
+
+    let n_train_batches = batch_count(rows.fit.len(), cfg.batch_size);
+    let mut visit_train = |order: &[usize], consume: &mut dyn FnMut(&MlpBatch)| {
+        visit_prefetched_batches(data, rows.fit, transform, cfg.batch_size, order, consume);
+    };
+    let val_order: Vec<usize> = rows
+        .validation
+        .map(|validation| (0..batch_count(validation.len(), cfg.batch_size)).collect())
+        .unwrap_or_default();
+    let mut visit_val = |consume: &mut dyn FnMut(&MlpBatch)| {
+        visit_prefetched_batches(
+            data,
+            rows.validation.expect("validation callback requires rows"),
+            transform,
+            cfg.batch_size,
+            &val_order,
+            consume,
+        );
+    };
+
+    let mut rng = cfg.rng_for_member(fold, member);
+    let mut net = Mlp::feedforward(transform.width(), &cfg.hidden, &mut rng);
+    let mut opt = Adam::new(cfg.lr).with_weight_decay(cfg.weight_decay);
+    let tag = format!("MLP fold {fold} member {member}: ");
+    #[allow(clippy::type_complexity)]
+    let val_callback: Option<&mut dyn FnMut(&mut dyn FnMut(&MlpBatch))> = rows
+        .validation
+        .is_some()
+        .then_some(&mut visit_val as &mut dyn FnMut(&mut dyn FnMut(&MlpBatch)));
+    let outcome = net.train_reporting_streaming(
+        cfg,
+        n_train_batches,
+        &mut visit_train,
+        val_callback,
+        &mut opt,
+        &mut rng,
+        &tag,
+        epoch_finished,
+    );
+    assert!(outcome.epochs_run <= cfg.epochs);
+    (net, outcome)
+}
+
+/// What [`log_member_summary`] reports besides the member's [`TrainOutcome`].
+struct MemberSummary {
+    fold: usize,
+    member: usize,
+    epoch_budget: usize,
+    train_rows: usize,
+    fit_rows: usize,
+    inputs: usize,
+    lane_columns: usize,
+}
+
+/// One `MLP fold summary` line per member.
+///
+/// Epoch numbers are 1-based, matching the per-epoch trace. `kept_epoch` /
+/// `best_held_out_loss` are `none` when there was no held-out set (early
+/// stopping off and the trace off) or when every measurement was NaN.
+fn log_member_summary(summary: &MemberSummary, outcome: &TrainOutcome) {
+    let MemberSummary {
+        fold,
+        member,
+        epoch_budget,
+        train_rows,
+        fit_rows,
+        inputs,
+        lane_columns,
+    } = summary;
+    let kept_epoch = match outcome.best_epoch {
+        Some(b) => (b + 1).to_string(),
+        None => "none".to_string(),
+    };
+    let best_held_out = match outcome.best_val_loss {
+        Some(v) => format!("{v:.6}"),
+        None => "none".to_string(),
+    };
+    tracing::info!(
+        "MLP fold summary: fold={} member={} epochs_run={} epoch_budget={} kept_epoch={} \
+         best_held_out_loss={} final_train_loss={:.6} restored={} train_rows={} fit_rows={} \
+         inputs={} lane_columns={}",
+        fold,
+        member,
+        outcome.epochs_run,
+        epoch_budget,
+        kept_epoch,
+        best_held_out,
+        outcome.final_train_loss,
+        outcome.restored,
+        train_rows,
+        fit_rows,
+        inputs,
+        lane_columns,
+    );
+}
+
 impl FoldModel for MlpFoldModel {
     type Config = MlpConfig;
     type Error = MlpFoldError;
@@ -489,77 +611,47 @@ impl FoldModel for MlpFoldModel {
             None
         };
 
-        let n_train_batches = batch_count(fit_rows.len(), cfg.batch_size);
-        let mut visit_train = |order: &[usize], consume: &mut dyn FnMut(&MlpBatch)| {
-            visit_prefetched_batches(data, &fit_rows, &transform, cfg.batch_size, order, consume);
-        };
-        let val_order: Vec<usize> = validation_rows
-            .map(|rows| (0..batch_count(rows.len(), cfg.batch_size)).collect())
-            .unwrap_or_default();
-        let mut visit_val = |consume: &mut dyn FnMut(&MlpBatch)| {
-            visit_prefetched_batches(
-                data,
-                validation_rows.expect("validation callback requires rows"),
-                &transform,
-                cfg.batch_size,
-                &val_order,
-                consume,
-            );
-        };
-
         // Every member trains on the same rows with the same stopping rule; each
-        // is seeded from (config seed, fold index, member index) alone.
+        // is seeded from (config seed, fold index, member index) alone, so the
+        // members are independent and train on their own threads. Joining in
+        // member order keeps `nets` (and the summary log) in member order.
         let ensemble_size = cfg.ensemble_size.get();
+        let rows = MemberRows {
+            fit: &fit_rows,
+            validation: validation_rows,
+        };
+        let fitted: Vec<(Mlp, TrainOutcome)> = std::thread::scope(|scope| {
+            let rows = &rows;
+            let transform = &transform;
+            let handles: Vec<_> = (0..ensemble_size)
+                .map(|member| {
+                    scope.spawn(move || {
+                        fit_member(cfg, data, transform, rows, fold, member, epoch_finished)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("MLP member training thread panicked"))
+                .collect()
+        });
+        assert_eq!(fitted.len(), ensemble_size);
+
         let mut nets = Vec::with_capacity(ensemble_size);
         #[cfg(test)]
         let mut outcomes = Vec::with_capacity(ensemble_size);
-        for member in 0..ensemble_size {
-            let mut rng = cfg.rng_for_member(fold, member);
-            let mut net = Mlp::feedforward(width, &cfg.hidden, &mut rng);
-            let mut opt = Adam::new(cfg.lr).with_weight_decay(cfg.weight_decay);
-            let tag = format!("MLP fold {fold} member {member}: ");
-            #[allow(clippy::type_complexity)]
-            let val_callback: Option<&mut dyn FnMut(&mut dyn FnMut(&MlpBatch))> = validation_rows
-                .is_some()
-                .then_some(&mut visit_val as &mut dyn FnMut(&mut dyn FnMut(&MlpBatch)));
-            let outcome = net.train_reporting_streaming(
-                cfg,
-                n_train_batches,
-                &mut visit_train,
-                val_callback,
-                &mut opt,
-                &mut rng,
-                &tag,
-                epoch_finished,
-            );
-
-            // Epoch numbers are 1-based, matching the per-epoch trace. `kept_epoch` /
-            // `best_held_out_loss` are `none` when there was no held-out set (early
-            // stopping off and the trace off) or when every measurement was NaN.
-            let kept_epoch = match outcome.best_epoch {
-                Some(b) => (b + 1).to_string(),
-                None => "none".to_string(),
-            };
-            let best_held_out = match outcome.best_val_loss {
-                Some(v) => format!("{v:.6}"),
-                None => "none".to_string(),
-            };
-            tracing::info!(
-                "MLP fold summary: fold={} member={} epochs_run={} epoch_budget={} \
-                 kept_epoch={} best_held_out_loss={} final_train_loss={:.6} restored={} \
-                 train_rows={} fit_rows={} inputs={} lane_columns={}",
-                fold,
-                member,
-                outcome.epochs_run,
-                cfg.epochs,
-                kept_epoch,
-                best_held_out,
-                outcome.final_train_loss,
-                outcome.restored,
-                train.len(),
-                fit_rows.len(),
-                width,
-                ncols,
+        for (member, (net, outcome)) in fitted.into_iter().enumerate() {
+            log_member_summary(
+                &MemberSummary {
+                    fold,
+                    member,
+                    epoch_budget: cfg.epochs,
+                    train_rows: train.len(),
+                    fit_rows: fit_rows.len(),
+                    inputs: width,
+                    lane_columns: ncols,
+                },
+                &outcome,
             );
             nets.push(net);
             #[cfg(test)]
@@ -1278,6 +1370,36 @@ mod test {
             ensemble.member_logits(&data, &held, 0)
         );
         assert_eq!(one.outcome(), ensemble.outcome());
+    }
+
+    /// Members train on their own threads; which one finishes first must not
+    /// change any member's weights, the member order, or the mean.
+    #[test]
+    fn a_parallel_ensemble_fit_is_bit_reproducible() {
+        let (feat, y) = toy(200, 29, 0.0);
+        let data = dataset(feat, 3, y);
+        let (train, held) = split(400);
+        let four = MlpConfig {
+            ensemble_size: NonZeroUsize::new(4).unwrap(),
+            ..cfg(29)
+        };
+
+        let first = MlpFoldModel::fit(&four, &data, 2, &train, &[]).unwrap();
+        let second = MlpFoldModel::fit(&four, &data, 2, &train, &[]).unwrap();
+        assert_eq!(first.outcomes(), second.outcomes());
+        for member in 0..4 {
+            let a: Vec<u64> = first
+                .member_logits(&data, &held, member)
+                .iter()
+                .map(|logit| logit.to_bits())
+                .collect();
+            let b: Vec<u64> = second
+                .member_logits(&data, &held, member)
+                .iter()
+                .map(|logit| logit.to_bits())
+                .collect();
+            assert_eq!(a, b, "member {member}");
+        }
     }
 
     #[test]
