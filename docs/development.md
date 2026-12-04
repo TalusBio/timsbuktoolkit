@@ -135,8 +135,8 @@ before that reports a hash of its decoded peaks as `index`, which is not
 comparable with a `raw` one.
 
 `library_fingerprint` is a SHA-256 over the library as searched: a header (RT
-axis, decoy strategy, isotopes, row count), then every row and fragment in
-search order, floats as bits. It identifies what was searched, not the file:
+axis, decoy strategy, isotopes, row count, library RT extent), then every row
+and fragment in search order, floats as bits. It identifies what was searched, not the file:
 the same entries from another format, decoy policy or precursor filter hash
 differently. `entry_key_fingerprint` hashes the rows' entry keys alone, which
 are the mzSpecLib `<Spectrum=N>` keys (`key_source.kind = spectrum_keys`) or,

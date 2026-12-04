@@ -25,6 +25,10 @@ pub(crate) const PRECURSOR_TRACE_ELUTION_GROUPS: &str = "precursor_trace.elution
 pub(crate) const PHASE1_CANDIDATES_TSV: &str = "phase1_candidates.tsv";
 /// Per-run identity, library fingerprint, counts and stage timings.
 pub(crate) const SUMMARY_JSON: &str = "summary.json";
+/// What timsseek wrote before `summary.json`. Never written now; listed so an
+/// `--overwrite` rerun clears one an older run left, rather than leave it
+/// describing results it did not produce.
+const LEGACY_PERFORMANCE_REPORT: &str = "performance_report.json";
 pub(crate) const FEATURE_STATS_TSV: &str = "results.feature_stats.tsv";
 pub(crate) const FEATURE_IMPORTANCE_TSV: &str = "results.feature_importance.tsv";
 pub(crate) const RUN_REPORT: &str = "run_report.json";
@@ -46,6 +50,7 @@ pub(crate) const PER_SAMPLE_ARTIFACTS: &[&str] = &[
     PRECURSOR_TRACE_ELUTION_GROUPS,
     PHASE1_CANDIDATES_TSV,
     SUMMARY_JSON,
+    LEGACY_PERFORMANCE_REPORT,
     FEATURE_STATS_TSV,
     FEATURE_IMPORTANCE_TSV,
 ];
@@ -145,6 +150,23 @@ mod tests {
                     .to_string()
             ]
         );
+    }
+
+    /// A `performance_report.json` from a run before `summary.json` would sit
+    /// next to fresh results and describe a search that no longer matches them.
+    #[test]
+    fn the_probe_reports_a_performance_report_an_older_run_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample_dir = dir.path().join("run");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+        let stale = sample_dir.join("performance_report.json");
+        std::fs::write(&stale, "{}").unwrap();
+
+        let raw_inputs = vec!["/data/run.d".to_string()];
+        let output_uri = dir.path().to_string_lossy().to_string();
+
+        let collisions = probe_collisions(&output_uri, &raw_inputs, None).unwrap();
+        assert_eq!(collisions, vec![stale.to_string_lossy().to_string()]);
     }
 
     /// A predicted library costs minutes, so a run that would write over one

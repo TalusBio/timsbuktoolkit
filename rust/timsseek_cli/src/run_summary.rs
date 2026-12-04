@@ -12,7 +12,10 @@ use sha2::{
 use timscentroid::MobilityKind;
 use timscentroid::cycles::DroppedCycle;
 use timscentroid::dimension::FAIMS_CV_LABEL;
-use timscentroid::geometry::RingShape;
+use timscentroid::geometry::{
+    QuadrupoleIsolationScheme,
+    RingShape,
+};
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
@@ -402,19 +405,20 @@ impl AcquisitionKind {
 }
 
 /// Whether the MS2 windows alternate between even and odd cycles, the way a
-/// staggered (overlapping) DIA scheme does. Needs two full repetitions; the
-/// last cycle may be missing windows it should have, never carry ones it
-/// should not.
+/// staggered DIA scheme does: every window keeps an even/odd pattern, and a
+/// window only in even cycles overlaps one only in odd cycles in m/z. Needs
+/// two full repetitions; the last cycle may be missing windows it should have,
+/// never carry ones it should not.
 fn alternates_windows(index: &IndexedTimstofPeaks) -> bool {
     let cycles = u32::try_from(index.ms1_cycle_mapping().len()).expect("a cycle count fits u32");
     if cycles < 4 {
         return false;
     }
     let last = cycles - 1;
-    let mut even_present = false;
-    let mut odd_present = false;
-    let mut differs = false;
-    for (_, window) in index.ms2_window_groups() {
+    let groups = index.ms2_window_groups();
+    let mut even_only = Vec::with_capacity(groups.len());
+    let mut odd_only = Vec::with_capacity(groups.len());
+    for (scheme, window) in groups {
         let even = window.has_frame(WindowCycleIndex::new(0));
         let odd = window.has_frame(WindowCycleIndex::new(1));
         let breaks_pattern = (2..cycles).any(|cycle| {
@@ -429,16 +433,52 @@ fn alternates_windows(index: &IndexedTimstofPeaks) -> bool {
         if breaks_pattern {
             return false;
         }
-        even_present |= even;
-        odd_present |= odd;
-        differs |= even != odd;
+        match (even, odd) {
+            (true, false) => even_only.push(mz_hull(scheme)),
+            (false, true) => odd_only.push(mz_hull(scheme)),
+            (true, true) | (false, false) => {}
+        }
     }
-    even_present && odd_present && differs
+    even_only.iter().any(|&(even_lower, even_upper)| {
+        odd_only
+            .iter()
+            .any(|&(odd_lower, odd_upper)| even_lower < odd_upper && odd_lower < even_upper)
+    })
+}
+
+/// The m/z extent of a window's isolation shapes.
+fn mz_hull(scheme: &QuadrupoleIsolationScheme) -> (f64, f64) {
+    let mut hull = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut cover = |mz: f64| {
+        hull = (hull.0.min(mz), hull.1.max(mz));
+    };
+    for shape in scheme.shapes() {
+        match shape {
+            RingShape::Aabb { mz, im: _ } => {
+                cover(mz.0);
+                cover(mz.1);
+            }
+            RingShape::Trapezoid {
+                im: _,
+                mz_lo,
+                mz_hi,
+            } => {
+                cover(mz_lo.0.min(mz_lo.1));
+                cover(mz_hi.0.max(mz_hi.1));
+            }
+            RingShape::Polygon(polygon) => {
+                for point in polygon.exterior() {
+                    cover(point.x);
+                }
+            }
+        }
+    }
+    assert!(hull.0 <= hull.1, "a window has an isolation shape");
+    hull
 }
 
 #[cfg(test)]
 mod tests {
-    use timscentroid::geometry::QuadrupoleIsolationScheme;
     use timscentroid::indexing::{
         IndexedPeak,
         IndexedPeakGroup,
@@ -499,8 +539,6 @@ mod tests {
     fn alternating_windows_are_staggered_dia() {
         let index = overlapping_dia([[true, false, true, false], [false, true, false, true]]);
         assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::StaggeredDia);
-        let index = overlapping_dia([[true; 4], [false, true, false, true]]);
-        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::StaggeredDia);
     }
 
     #[test]
@@ -513,6 +551,22 @@ mod tests {
             ]);
             assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::StaggeredDia);
         }
+    }
+
+    /// Two window sets taking turns without overlapping in m/z (here they
+    /// touch at one edge) are two DIA schemes interleaved, not a stagger.
+    /// Nor is a window every other cycle beside one in every cycle: nothing
+    /// alternates with it.
+    #[test]
+    fn alternating_disjoint_windows_are_dia() {
+        let index = overlapping_dia([
+            [true, false, true, false],
+            [true; 4],
+            [false, true, false, true],
+        ]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::Dia);
+        let index = overlapping_dia([[true; 4], [false, true, false, true]]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::Dia);
     }
 
     #[test]

@@ -12,7 +12,10 @@ fn main() {
     // Rebuild when HEAD moves: a checkout changes HEAD, a commit changes the
     // ref it points at, and a gc moves loose refs into packed-refs.
     for path in ["HEAD", "packed-refs"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", path]) {
+        // A watched path that does not exist would rerun this script on every build.
+        if let Some(path) = git(&["rev-parse", "--git-path", path])
+            && std::path::Path::new(&path).exists()
+        {
             println!("cargo:rerun-if-changed={path}");
         }
     }

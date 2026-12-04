@@ -101,7 +101,9 @@ impl LibraryFingerprint {
     }
 }
 
-/// The library-wide decisions, ahead of the rows they apply to.
+/// The library-wide decisions, ahead of the rows they apply to. The RT
+/// extent covers rows the load dropped too, and sizes Phase 1, so it is
+/// hashed rather than derived from the rows.
 fn header(library: &ReferenceLibrary) -> Result<BufWriter<Sha256>, serde_json::Error> {
     let geom = library.geometry();
     let capabilities = geom.capabilities();
@@ -111,7 +113,15 @@ fn header(library: &ReferenceLibrary) -> Result<BufWriter<Sha256>, serde_json::E
     header.update(LIBRARY_DOMAIN_TAG);
     serde_json::to_writer(
         &mut header,
-        &(geom.rt_axis(), capabilities.decoys, n_isotopes, row_count),
+        &(
+            geom.rt_axis(),
+            capabilities.decoys,
+            n_isotopes,
+            row_count,
+            library
+                .rt_range()
+                .map(|(lower, upper)| [lower.to_bits(), upper.to_bits()]),
+        ),
     )?;
     Ok(BufWriter::with_capacity(64 * 1024, header))
 }
@@ -196,7 +206,9 @@ mod tests {
 
     /// Searching the file's own decoys or derived ones is a different library:
     /// both hashes change. A file whose shipped decoys are dropped and
-    /// replaced by derived ones hashes like the same file without them.
+    /// replaced by derived ones keys its rows like the same file without them,
+    /// but its content differs: the dropped decoys still widen the library's
+    /// RT extent.
     #[test]
     fn the_decoy_policy_is_part_of_the_library() {
         let (header_and_first_target, rest) = LIBRARY.split_once("<Spectrum=2>").unwrap();
@@ -209,7 +221,35 @@ mod tests {
         assert_ne!(derived.content, stored.content);
         assert_ne!(derived.entry_keys, stored.entry_keys);
         let targets_only = fingerprint(&targets_only, DecoyPolicy::Force);
-        assert_eq!(derived.content, targets_only.content);
+        assert_ne!(derived.content, targets_only.content);
         assert_eq!(derived.entry_keys, targets_only.entry_keys);
+    }
+
+    /// Two loads that keep the same rows hash differently when their libraries
+    /// span different RT extents: the extent sizes Phase 1 calibrant bands, so
+    /// it is part of what was searched.
+    #[test]
+    fn the_library_rt_extent_is_part_of_the_library() {
+        let (first_pair, _) = LIBRARY.split_once("<Spectrum=3>").unwrap();
+        let load = |text: &str, precursor: timsquery::models::PrecursorFilter| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("library.mzspeclib.txt");
+            std::fs::write(&path, text).unwrap();
+            let policy = LoadPolicy {
+                decoys: DecoyPolicy::Never,
+                precursor,
+                ..LoadPolicy::default()
+            };
+            LibraryFingerprint::of(&ReferenceLibrary::from_file(&path, policy).unwrap()).unwrap()
+        };
+        let below_800 = timsquery::models::PrecursorFilter::Within(
+            timsquery::TupleRange::try_new(0.0, 800.0).unwrap(),
+        );
+        let filtered = load(LIBRARY, below_800);
+        let cut = load(first_pair, timsquery::models::PrecursorFilter::Unrestricted);
+        assert_eq!(filtered.key_source, KeySource::SpectrumKeys { count: 4 });
+        assert_eq!(cut.key_source, KeySource::SpectrumKeys { count: 2 });
+        assert_eq!(filtered.entry_keys, cut.entry_keys);
+        assert_ne!(filtered.content, cut.content);
     }
 }
