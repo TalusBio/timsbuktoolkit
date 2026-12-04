@@ -140,7 +140,9 @@ and fragment in search order, floats as bits. It identifies what was searched, n
 the same entries from another format, decoy policy or precursor filter hash
 differently. `entry_key_fingerprint` hashes the rows' entry keys alone, which
 are the mzSpecLib `<Spectrum=N>` keys (`key_source.kind = spectrum_keys`) or,
-for other formats, row positions (`ordinals`).
+for other formats, row positions (`ordinals`): SHA-256 of the tag
+`timsseek-entry-keys-v1\0`, then each key as a little-endian `u64` in search
+order.
 
 
 Programmatic `TargetTable::Str` accepts an optional intensity sidecar. Scoring
