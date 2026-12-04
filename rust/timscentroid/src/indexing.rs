@@ -143,6 +143,11 @@ pub struct IndexedTimstofPeaks {
     /// because indexing such a run panicked.
     #[serde(default)]
     pub(crate) dropped_cycles: Vec<DroppedCycle>,
+    /// SHA-256 (hex) of the raw files this index was built from. Persisted in
+    /// the saved index's metadata, not in this serde form, so a hash of the
+    /// serialized peaks never covers it.
+    #[serde(skip)]
+    pub(crate) raw_checksum: Option<String>,
 }
 
 /// Statistics about the indexing process.
@@ -197,12 +202,34 @@ impl IndexedTimstofPeaks {
             ms2_window_groups,
             mobility_kind: MobilityKind::Ook0,
             dropped_cycles: Vec::new(),
+            raw_checksum: None,
         }
     }
 
     /// Incomplete acquisition cycles dropped while indexing (see [`crate::cycles`]).
     pub fn dropped_cycles(&self) -> &[DroppedCycle] {
         &self.dropped_cycles
+    }
+
+    /// SHA-256 (hex) of the raw files this index was built from; `None` for an
+    /// index assembled in memory or saved before the checksum was recorded.
+    pub fn raw_checksum(&self) -> Option<&str> {
+        self.raw_checksum.as_deref()
+    }
+
+    /// Record the raw files' checksum, so a saved index carries it.
+    ///
+    /// # Panics
+    /// When `checksum` is not 64 lowercase hex digits.
+    pub fn record_raw_checksum(&mut self, checksum: String) {
+        assert_eq!(checksum.len(), 64, "checksum={checksum}");
+        assert!(
+            checksum
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "checksum={checksum}"
+        );
+        self.raw_checksum = Some(checksum);
     }
 
     /// Attach dropped-cycle records, for indices assembled outside [`Self::from_timstof_file`].
@@ -279,6 +306,7 @@ impl IndexedTimstofPeaks {
             ms1_peaks,
             mobility_kind: MobilityKind::Ook0,
             dropped_cycles: cycles.dropped_interior,
+            raw_checksum: None,
         };
         Ok((
             out,
@@ -305,6 +333,7 @@ impl IndexedTimstofPeaks {
             ms2_window_groups,
             mobility_kind: self.mobility_kind,
             dropped_cycles: self.dropped_cycles,
+            raw_checksum: self.raw_checksum,
         }
     }
 
@@ -2302,6 +2331,7 @@ impl alloc_track::HeapSize for IndexedTimstofPeaks {
             ms1_peaks,
             mobility_kind,
             dropped_cycles,
+            raw_checksum,
         } = self;
         let ms2_buffer = ms2_window_groups.capacity()
             * size_of::<(
@@ -2318,7 +2348,8 @@ impl alloc_track::HeapSize for IndexedTimstofPeaks {
         };
         // `DroppedCycle` holds only scalars.
         let dropped = dropped_cycles.capacity() * size_of::<crate::cycles::DroppedCycle>();
-        ms2_buffer + ms2_groups + ms1_peaks.heap_bytes() + mobility_label + dropped
+        let checksum = raw_checksum.as_ref().map_or(0, String::capacity);
+        ms2_buffer + ms2_groups + ms1_peaks.heap_bytes() + mobility_label + dropped + checksum
     }
 }
 

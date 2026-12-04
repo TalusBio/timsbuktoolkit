@@ -269,7 +269,11 @@ impl SearchRun<'_> {
             Some(resolved) => load_resolved(resolved, self.backend, self.save_sidecar, centroiding),
             None => load_index(raw_uri, self.backend, self.save_sidecar, centroiding),
         };
-        let (index, index_source) = loaded.map_err(|e| errors::CliError::Io {
+        let timsquery::LoadedIndex {
+            index,
+            source: index_source,
+            checksum: _,
+        } = loaded.map_err(|e| errors::CliError::Io {
             source: format!("load_index({raw_uri}): {e}"),
             path: Some(raw_uri.to_string()),
         })?;
