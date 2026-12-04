@@ -31,6 +31,7 @@ use timsseek::errors::TimsSeekError;
 use timsseek::scoring::{
     PipelineReport,
     SkipCounts,
+    TargetDecoyCounts,
 };
 
 use crate::artifacts::SUMMARY_JSON;
@@ -187,8 +188,10 @@ enum Outcome<'a> {
 
 #[derive(Serialize)]
 struct RawCounts {
-    scored: usize,
-    written: usize,
+    targets_scored: usize,
+    decoys_scored: usize,
+    targets_written: usize,
+    decoys_written: usize,
 }
 
 #[derive(Serialize)]
@@ -209,9 +212,12 @@ struct RawTimings {
 struct RescoredCounts {
     phase1_passed_filter: usize,
     phase1_scored: usize,
-    scored: usize,
-    competed: usize,
-    written: usize,
+    targets_scored: usize,
+    decoys_scored: usize,
+    targets_after_competition: usize,
+    decoys_after_competition: usize,
+    targets_written: usize,
+    decoys_written: usize,
     targets_at_1pct_qval: usize,
     targets_at_5pct_qval: usize,
     targets_at_10pct_qval: usize,
@@ -256,19 +262,27 @@ impl<'a> Outcome<'a> {
             phase6_output_ms,
             total_scored,
             total_after_competition,
-            total_written,
+            scored,
+            competed,
+            written,
             targets_at_1pct_qval,
             targets_at_5pct_qval,
             targets_at_10pct_qval,
             phase3_skips,
             dropped_cycles: _,
         } = report;
-        assert!(total_written <= total_scored);
+        assert_eq!(scored.total(), *total_scored);
+        assert!(written.targets <= scored.targets);
+        assert!(written.decoys <= scored.decoys);
         if *raw_scores {
+            assert_eq!(written, scored);
+            assert_eq!(*competed, TargetDecoyCounts::default());
             return Self::Raw {
                 counts: RawCounts {
-                    scored: *total_scored,
-                    written: *total_written,
+                    targets_scored: scored.targets,
+                    decoys_scored: scored.decoys,
+                    targets_written: written.targets,
+                    decoys_written: written.decoys,
                 },
                 skips: RawSkips {
                     phase3: phase3_skips,
@@ -282,15 +296,21 @@ impl<'a> Outcome<'a> {
                 },
             };
         }
-        assert!(total_written <= total_after_competition);
-        assert!(total_after_competition <= total_scored);
+        assert_eq!(competed.total(), *total_after_competition);
+        assert!(competed.targets <= scored.targets);
+        assert!(competed.decoys <= scored.decoys);
+        assert!(written.targets <= competed.targets);
+        assert!(written.decoys <= competed.decoys);
         Self::Rescored {
             counts: RescoredCounts {
                 phase1_passed_filter: phase1_detail.n_passed_filter,
                 phase1_scored: phase1_detail.n_scored,
-                scored: *total_scored,
-                competed: *total_after_competition,
-                written: *total_written,
+                targets_scored: scored.targets,
+                decoys_scored: scored.decoys,
+                targets_after_competition: competed.targets,
+                decoys_after_competition: competed.decoys,
+                targets_written: written.targets,
+                decoys_written: written.decoys,
                 targets_at_1pct_qval: *targets_at_1pct_qval,
                 targets_at_5pct_qval: *targets_at_5pct_qval,
                 targets_at_10pct_qval: *targets_at_10pct_qval,
@@ -486,6 +506,48 @@ mod tests {
     use timscentroid::rt_mapping::CycleToRTMapping;
 
     use super::*;
+
+    /// A rescored run reports each count by target and decoy, so a reader
+    /// can tell an empty run from one whose targets all lost competition.
+    #[test]
+    fn rescored_counts_split_targets_and_decoys() {
+        let report = PipelineReport {
+            total_scored: 9,
+            total_after_competition: 5,
+            scored: TargetDecoyCounts {
+                targets: 5,
+                decoys: 4,
+            },
+            competed: TargetDecoyCounts {
+                targets: 3,
+                decoys: 2,
+            },
+            written: TargetDecoyCounts {
+                targets: 2,
+                decoys: 1,
+            },
+            targets_at_1pct_qval: 1,
+            ..PipelineReport::default()
+        };
+        let outcome = serde_json::to_value(Outcome::of(&report)).unwrap();
+        assert_eq!(outcome["score_kind"], "rescored");
+        assert_eq!(
+            outcome["counts"],
+            serde_json::json!({
+                "phase1_passed_filter": 0,
+                "phase1_scored": 0,
+                "targets_scored": 5,
+                "decoys_scored": 4,
+                "targets_after_competition": 3,
+                "decoys_after_competition": 2,
+                "targets_written": 2,
+                "decoys_written": 1,
+                "targets_at_1pct_qval": 1,
+                "targets_at_5pct_qval": 0,
+                "targets_at_10pct_qval": 0,
+            })
+        );
+    }
 
     /// A DIA run without mobility: one MS2 window group per row of `presence`,
     /// present in the cycles marked `true`.

@@ -126,7 +126,10 @@ the library it was actually searched with:
   `load_policy`, `precursor_mz_range`, `library_fingerprint`,
   `entry_key_fingerprint` and `key_source`;
 - `score_kind` (`raw` or `rescored`), and per kind `counts`, `skips` and
-  `timings_ms`. Raw scores carry no fields for the stages they skip.
+  `timings_ms`. Counts are split by label: `targets_scored`/`decoys_scored`,
+  `targets_written`/`decoys_written`, and for rescored runs
+  `targets_after_competition`/`decoys_after_competition`. Raw scores carry no
+  fields for the stages they skip.
 
 `input_checksum` is the SHA-256 of the raw files the reader reads (manifest
 members framed by name and length, or the single file); a raw build records it

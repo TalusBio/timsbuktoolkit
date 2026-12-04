@@ -46,6 +46,7 @@ use timsseek::scoring::{
     ScoreTimings,
     ScoredCandidate,
     SkipCounts,
+    TargetDecoyCounts,
 };
 use timsseek::{
     IonAnnot,
@@ -166,6 +167,8 @@ fn execute_raw_pipeline<I: ScorerQueriable>(
         timings += timing;
         report.phase3_skips += skips;
         report.total_scored += rows.len();
+        report.scored +=
+            TargetDecoyCounts::of(rows.iter().map(|row| row.scoring.identity.is_target));
         if let Some(shadow_rows) = &mut shadow_rows {
             shadow_rows.reserve(rows.len());
             shadow_rows.extend(rows);
@@ -188,7 +191,7 @@ fn execute_raw_pipeline<I: ScorerQueriable>(
         trace.write(library, &path, true)?;
     }
     // Raw scoring writes every scored row.
-    report.total_written = report.total_scored;
+    report.written = report.scored;
     report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
     report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
     report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
@@ -427,6 +430,7 @@ where
     }
 
     let total_scored = results.len();
+    let scored = TargetDecoyCounts::of(results.iter().map(|row| row.scoring.identity.is_target));
 
     // === PHASE 4: Target-decoy competition ===
     mem_log::log_phase(
@@ -445,6 +449,8 @@ where
             .expect("NaN rank should have been filtered during Phase 3 scoring")
     });
     let total_after_competition = competed.len();
+    let competed_counts =
+        TargetDecoyCounts::of(competed.iter().map(|row| row.scoring.identity.is_target));
     let phase4_ms = step
         .finish_with(format_args!("{} candidates", total_after_competition))
         .as_millis() as u64;
@@ -510,10 +516,10 @@ where
             trace.final_q(&res.scoring, res.qvalue, res.qvalue <= max_qvalue);
         }
     }
-    let mut total_written = 0;
+    let mut written = TargetDecoyCounts::default();
     for res in data {
         if res.qvalue <= max_qvalue {
-            total_written += 1;
+            written.add(res.scoring.identity.is_target);
             pq_writer.add(res).map_err(|e| TimsSeekError::Io {
                 path: out_path_pq.clone().into(),
                 source: e,
@@ -570,7 +576,9 @@ where
         phase6_output_ms: phase6_ms,
         total_scored,
         total_after_competition,
-        total_written,
+        scored,
+        competed: competed_counts,
+        written,
         targets_at_1pct_qval,
         targets_at_5pct_qval,
         targets_at_10pct_qval,

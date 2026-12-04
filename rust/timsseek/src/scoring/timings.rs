@@ -133,6 +133,43 @@ impl std::ops::AddAssign for PrescoreTimings {
     }
 }
 
+/// Rows counted by target/decoy label.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TargetDecoyCounts {
+    pub targets: usize,
+    pub decoys: usize,
+}
+
+impl TargetDecoyCounts {
+    /// Count rows by their label.
+    pub fn of(is_target: impl IntoIterator<Item = bool>) -> Self {
+        let mut counts = Self::default();
+        for is_target in is_target {
+            counts.add(is_target);
+        }
+        counts
+    }
+
+    pub fn add(&mut self, is_target: bool) {
+        if is_target {
+            self.targets += 1;
+        } else {
+            self.decoys += 1;
+        }
+    }
+
+    pub fn total(&self) -> usize {
+        self.targets + self.decoys
+    }
+}
+
+impl std::ops::AddAssign for TargetDecoyCounts {
+    fn add_assign(&mut self, rhs: Self) {
+        self.targets += rhs.targets;
+        self.decoys += rhs.decoys;
+    }
+}
+
 /// Full pipeline report: per-phase timings and result-quality metrics.
 /// All timing fields are in milliseconds.
 #[derive(Debug, Default, Serialize)]
@@ -157,11 +194,18 @@ pub struct PipelineReport {
     // Result quality
     pub total_scored: usize,
     pub total_after_competition: usize,
-    /// Rows written to `results.parquet`: those at or under `--max-qvalue`, or
-    /// every scored row for raw scores.
-    /// Reported in `summary.json`, not in `run_report.json`.
+    /// `total_scored` split by label. Reported in `summary.json` only.
     #[serde(skip)]
-    pub total_written: usize,
+    pub scored: TargetDecoyCounts,
+    /// `total_after_competition` split by label; zero for raw scores.
+    /// Reported in `summary.json` only.
+    #[serde(skip)]
+    pub competed: TargetDecoyCounts,
+    /// Rows written to `results.parquet` by label: those at or under
+    /// `--max-qvalue`, or every scored row for raw scores. Reported in
+    /// `summary.json` only.
+    #[serde(skip)]
+    pub written: TargetDecoyCounts,
     pub targets_at_1pct_qval: usize,
     pub targets_at_5pct_qval: usize,
     pub targets_at_10pct_qval: usize,

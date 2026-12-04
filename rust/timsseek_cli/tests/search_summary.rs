@@ -90,7 +90,10 @@ fn a_search_writes_a_summary_per_run() {
         serde_json::json!({"kind": "spectrum_keys", "count": 2})
     );
     assert_eq!(summary["score_kind"], "raw");
-    assert_eq!(summary["counts"]["written"], summary["counts"]["scored"]);
+    let counts = &summary["counts"];
+    assert_eq!(counts["decoys_scored"], 0);
+    assert_eq!(counts["decoys_written"], 0);
+    assert_eq!(counts["targets_written"], counts["targets_scored"]);
     assert!(summary["timings_ms"]["load_index"].is_u64());
 
     let run_report: serde_json::Value =
