@@ -8130,6 +8130,7 @@ version = "0.35.1"
 dependencies = [
  "alloc_track",
  "anyhow",
+ "base64 0.22.1",
  "calib_dash",
  "chrono",
  "clap",

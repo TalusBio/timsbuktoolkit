@@ -181,16 +181,12 @@ class TimsseekRunner:
     @staticmethod
     def crunch_metrics(output_dir: Path, raw_file_stem: str) -> dict[str, Any]:
         metrics = {}
-        performance_report_path = (
-            output_dir / "res" / raw_file_stem / "performance_report.json"
-        )
-        if performance_report_path.exists():
-            with open(performance_report_path, "r") as f:
+        summary_path = output_dir / "res" / raw_file_stem / "summary.json"
+        if summary_path.exists():
+            with open(summary_path, "r") as f:
                 metrics.update(json.load(f))
         else:
-            logger.warning(
-                f"Performance report {performance_report_path} does not exist"
-            )
+            logger.warning(f"Run summary {summary_path} does not exist")
         return metrics
 
 

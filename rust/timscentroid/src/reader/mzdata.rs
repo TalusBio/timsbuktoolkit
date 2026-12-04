@@ -129,7 +129,9 @@ fn detect_mobility_kind(spec: &impl SpectrumLike) -> Option<MobilityKind> {
     let scan = spec.acquisition().first_scan()?;
     Some(match scan.ion_mobility_type().and_then(|p| p.accession) {
         Some(ACC_INVERSE_REDUCED_IM) => MobilityKind::Ook0,
-        Some(ACC_FAIMS_CV) => MobilityKind::Unsupported("FAIMS compensation voltage".to_string()),
+        Some(ACC_FAIMS_CV) => {
+            MobilityKind::Unsupported(crate::dimension::FAIMS_CV_LABEL.to_string())
+        }
         Some(ACC_DRIFT_TIME) => MobilityKind::Unsupported("drift time".to_string()),
         _ => MobilityKind::Absent,
     })

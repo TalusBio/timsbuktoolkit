@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sha2 = "0.10"
 timsseek = { path = "../timsseek", default-features = false }
 timsquery = { path = "../timsquery" }
 timscentroid = { path = "../timscentroid" }
@@ -67,8 +68,8 @@ mzdata = ["timsseek/mzdata"]
 dashboard = ["dep:rescore_dash"]
 
 [dev-dependencies]
+base64 = "0.22"
 flate2 = "1.1"
-sha2 = "0.10"
 # Constructors for the opaque arena handles, for the competition tests, which
 # assemble candidates without an arena behind them. Dev-only, so a shipped
 # build cannot mint one.

@@ -2,7 +2,6 @@ use super::config::OutputConfig;
 use crate::artifacts::{
     FEATURE_IMPORTANCE_TSV,
     FEATURE_STATS_TSV,
-    PERFORMANCE_REPORT,
     PHASE1_CANDIDATES_TSV,
     RESULTS_PARQUET,
 };
@@ -10,6 +9,7 @@ use crate::mem_log::{
     self,
     Candidates,
 };
+use crate::run_summary::RunInput;
 use indicatif::ProgressIterator;
 use timsquery::IndexedTimstofPeaks;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
@@ -187,6 +187,8 @@ fn execute_raw_pipeline<I: ScorerQueriable>(
     if let Some(trace) = &mut trace {
         trace.write(library, &path, true)?;
     }
+    // Raw scoring writes every scored row.
+    report.total_written = report.total_scored;
     report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
     report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
     report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
@@ -508,8 +510,10 @@ where
             trace.final_q(&res.scoring, res.qvalue, res.qvalue <= max_qvalue);
         }
     }
+    let mut total_written = 0;
     for res in data {
         if res.qvalue <= max_qvalue {
+            total_written += 1;
             pq_writer.add(res).map_err(|e| TimsSeekError::Io {
                 path: out_path_pq.clone().into(),
                 source: e,
@@ -566,6 +570,7 @@ where
         phase6_output_ms: phase6_ms,
         total_scored,
         total_after_competition,
+        total_written,
         targets_at_1pct_qval,
         targets_at_5pct_qval,
         targets_at_10pct_qval,
@@ -918,29 +923,24 @@ fn into_competed_in_place(winners: Vec<ScoredCandidate>) -> Vec<CompetedCandidat
     competed
 }
 
+/// Search one run and write its `summary.json` next to the results.
 pub fn run_pipeline(
     speclib: &ReferenceLibrary,
     calib_lib: Option<&ReferenceLibrary>,
     pipeline: &Scorer<IndexedTimstofPeaks>,
     load_index_ms: u64,
     options: &PipelineOptions<'_>,
+    input: &RunInput<'_>,
 ) -> std::result::Result<PipelineReport, TimsSeekError> {
-    let performance_report_path =
-        std::path::Path::new(&options.output.uri).join(PERFORMANCE_REPORT);
-
-    let mut timings = execute_pipeline(speclib, calib_lib, pipeline, options)?;
-    timings.load_index_ms = load_index_ms;
-    timings.dropped_cycles = pipeline.index.dropped_cycles().to_vec();
-    // Write per-file report
-    let perf_report =
-        serde_json::to_string_pretty(&timings).map_err(|e| TimsSeekError::ParseError {
-            msg: format!("Error serializing performance report to JSON: {}", e),
-        })?;
-    std::fs::write(&performance_report_path, perf_report).map_err(|e| TimsSeekError::Io {
-        path: performance_report_path.into(),
-        source: e,
-    })?;
-    Ok(timings)
+    let mut report = execute_pipeline(speclib, calib_lib, pipeline, options)?;
+    report.load_index_ms = load_index_ms;
+    report.dropped_cycles = pipeline.index.dropped_cycles().to_vec();
+    input.write(
+        &pipeline.index,
+        &report,
+        std::path::Path::new(&options.output.uri),
+    )?;
+    Ok(report)
 }
 
 #[cfg(test)]

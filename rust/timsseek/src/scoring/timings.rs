@@ -157,6 +157,9 @@ pub struct PipelineReport {
     // Result quality
     pub total_scored: usize,
     pub total_after_competition: usize,
+    /// Rows written to `results.parquet`: those at or under `--max-qvalue`, or
+    /// every scored row for raw scores.
+    pub total_written: usize,
     pub targets_at_1pct_qval: usize,
     pub targets_at_5pct_qval: usize,
     pub targets_at_10pct_qval: usize,

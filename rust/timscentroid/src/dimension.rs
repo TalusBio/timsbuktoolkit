@@ -5,6 +5,9 @@
 //! sources (mzML, no-IM libraries, FAIMS) all collapse to "not searchable" and
 //! take the identical mobility-less fallback path.
 
+/// The [`MobilityKind::Unsupported`] label of a FAIMS compensation-voltage axis.
+pub const FAIMS_CV_LABEL: &str = "FAIMS compensation voltage";
+
 /// The kind of mobility axis a run index or speclib carries.
 ///
 /// Only `Ook0` (TIMS inverse-reduced mobility) is searchable. `Absent` (no IM
@@ -59,7 +62,7 @@ mod tests {
 
     #[test]
     fn unsupported_is_neither_filterable_nor_scoreable() {
-        let k = MobilityKind::Unsupported("FAIMS compensation voltage".to_string());
+        let k = MobilityKind::Unsupported(crate::dimension::FAIMS_CV_LABEL.to_string());
         assert!(!k.is_filterable());
         assert!(!k.is_scoreable());
     }

@@ -23,7 +23,8 @@ pub(crate) const PRECURSOR_TRACE_TSV: &str = "precursor_trace.tsv";
 pub(crate) const PRECURSOR_TRACE_ELUTION_GROUPS: &str = "precursor_trace.elution_groups.json";
 /// Every Phase-1 candidate, with `[diagnostics] phase1_candidates`.
 pub(crate) const PHASE1_CANDIDATES_TSV: &str = "phase1_candidates.tsv";
-pub(crate) const PERFORMANCE_REPORT: &str = "performance_report.json";
+/// Per-run identity, library fingerprint, counts and stage timings.
+pub(crate) const SUMMARY_JSON: &str = "summary.json";
 pub(crate) const FEATURE_STATS_TSV: &str = "results.feature_stats.tsv";
 pub(crate) const FEATURE_IMPORTANCE_TSV: &str = "results.feature_importance.tsv";
 pub(crate) const RUN_REPORT: &str = "run_report.json";
@@ -44,7 +45,7 @@ pub(crate) const PER_SAMPLE_ARTIFACTS: &[&str] = &[
     PRECURSOR_TRACE_TSV,
     PRECURSOR_TRACE_ELUTION_GROUPS,
     PHASE1_CANDIDATES_TSV,
-    PERFORMANCE_REPORT,
+    SUMMARY_JSON,
     FEATURE_STATS_TSV,
     FEATURE_IMPORTANCE_TSV,
 ];

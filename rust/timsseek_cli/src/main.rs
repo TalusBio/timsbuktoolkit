@@ -8,12 +8,14 @@ mod dashboard;
 mod errors;
 mod filter_library;
 mod library_filter;
+mod library_fingerprint;
 mod logging;
 mod mem_log;
 mod output_sink;
 mod predicted_library;
 mod processing;
 mod run_inputs;
+mod run_summary;
 mod search;
 
 use clap::Parser;
