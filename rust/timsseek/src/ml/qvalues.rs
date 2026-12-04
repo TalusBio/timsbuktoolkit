@@ -593,9 +593,10 @@ fn rescore_mlp_with(
     };
     canonicalize_and_shuffle(&mut data, salt);
 
-    // Fold assignment remains positional after this shuffle. Feature values are
-    // streamed one row at a time into the MLP's two reusable batch buffers;
-    // there is deliberately no raw or transformed fold matrix on this path.
+    // Fold assignment remains positional after this shuffle. There is no raw
+    // candidate matrix on this path: each fold model projects its own rows
+    // through its fitted transform while it trains (see `mlp_fold::FoldMatrix`)
+    // and streams the rows it scores.
     let names = all_feature_name_set(library);
     let ncols = all_ncols(library);
     debug_assert_eq!(names.len(), ncols);

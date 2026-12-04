@@ -77,8 +77,11 @@ logit. Member *m* of fold *f* is seeded from (seed, *f*, *m*); member 0 keeps th
 single-net seed, and the salt moves every member.
 
 Features are extracted by a **lane walk**, not a per-result method. GBM retains
-the resulting flat row-major frame; LDA and MLP stream the same row projection
-through scratch buffers. Projection happens over the already-shuffled slice so
+the resulting flat row-major frame; LDA streams the same row projection through
+scratch buffers. The MLP projects each fold model's fit and stopping rows once,
+through that fold's transform, into an `f32` matrix its members share for the
+fold's fit (rows x inputs x 4 bytes per fold), and streams the rows it scores.
+Projection happens over the already-shuffled slice so
 row *i* aligns with candidate *i*, because fold assignment and labels are
 positional. Each row concatenates the contributing blocks' fixed-size lane
 arrays, so the width is a compile-time constant; names come from the same walk

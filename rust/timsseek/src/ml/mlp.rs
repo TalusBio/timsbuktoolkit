@@ -1,7 +1,8 @@
 //! Small in-process MLP for rescoring.
 //!
-//! Tensors are flat row-major `f32` buffers. Training and scoring consume
-//! regenerated batches, so a full candidate or fold matrix is never retained.
+//! Tensors are flat row-major `f32` buffers. Training consumes batch-sized
+//! chunks of a fold's transformed rows (`mlp_fold::FoldMatrix`), held for that
+//! fold's fit only; scoring transforms regenerated batches.
 
 // Index-based loops are deliberate throughout. These are numeric kernels where
 // one index walks several parallel arrays at once (`w`/`gw`, `mean`/`var`/
@@ -137,6 +138,14 @@ impl Tensor {
     pub fn row_mut(&mut self, i: usize) -> &mut [f32] {
         let c = self.cols;
         &mut self.data[i * c..i * c + c]
+    }
+
+    /// Overwrite with the row-major `rows x cols` matrix `values`.
+    pub fn assign(&mut self, rows: usize, cols: usize, values: &[f32]) {
+        assert_eq!(values.len(), rows * cols, "rows={rows} cols={cols}");
+        self.reshape(rows, cols);
+        self.live_mut().copy_from_slice(values);
+        assert_eq!(self.live().len(), values.len());
     }
 
     #[inline]

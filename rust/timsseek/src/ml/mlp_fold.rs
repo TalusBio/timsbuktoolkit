@@ -273,113 +273,128 @@ fn batch_count(nrows: usize, batch_size: usize) -> usize {
     nrows.div_ceil(batch_size.max(1))
 }
 
-/// Visit transformed batches in `chunk_order`, with exactly two reusable buffers.
-/// A scoped producer projects the next chunk while the consumer performs neural
-/// work on the current one. No transformed row survives the visit.
-fn visit_prefetched_batches<D: FoldDataset>(
-    data: &D,
-    rows: &[usize],
-    transform: &ColumnTransform,
-    batch_size: usize,
-    chunk_order: &[usize],
-    consume: &mut dyn FnMut(&MlpBatch),
-) {
-    let ncols = data.column_names().len();
-    let width = transform.width();
-    let batch_size = batch_size.max(1);
-    debug_assert!(
-        chunk_order
-            .iter()
-            .all(|&chunk| chunk < batch_count(rows.len(), batch_size))
-    );
+/// One fold's rows through the fold's fitted transform, with their labels and
+/// class weights, built once and read by every member in every epoch.
+///
+/// Every member visits the same fixed chunks of these rows (chunk `c` is rows
+/// `c * batch_size..`), only in its own order, so the transformed values are a
+/// pure function of the fold. Building them once instead of re-projecting each
+/// chunk per member per epoch trades `rows * width * 4` bytes, held for the
+/// fold's fit only, for the projection work (about half the fit's CPU time
+/// when it was streamed). The values are exactly what streaming produced:
+/// the same [`ColumnTransform::apply`] on the same rows.
+struct FoldMatrix {
+    width: usize,
+    /// Row-major `[rows][width]`.
+    x: Vec<f32>,
+    /// Target = 1, decoy = 0.
+    y: Vec<f32>,
+    /// [`class_weight`] per row.
+    w: Vec<f32>,
+}
 
-    std::thread::scope(|scope| {
-        let (empty_tx, empty_rx) = std::sync::mpsc::sync_channel(2);
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(2);
-        empty_tx.send(MlpBatch::buffer(batch_size, width)).unwrap();
-        empty_tx.send(MlpBatch::buffer(batch_size, width)).unwrap();
-
-        let producer = scope.spawn(move || {
-            let mut raw = vec![0.0f64; ncols];
-            for &chunk_id in chunk_order {
-                let mut batch = empty_rx.recv().expect("MLP batch consumer disappeared");
-                let start = chunk_id * batch_size;
-                let end = (start + batch_size).min(rows.len());
-                let source = &rows[start..end];
-                batch.x.reshape(source.len(), width);
-                batch.y.clear();
-                batch.w.clear();
-                for (k, &i) in source.iter().enumerate() {
-                    data.get_values(i, &mut raw);
-                    transform.apply(&raw, batch.x.row_mut(k));
-                    let decoy = data.is_decoy(i);
-                    batch.y.push(if decoy { 0.0 } else { 1.0 });
-                    batch.w.push(class_weight(decoy));
-                }
-                ready_tx
-                    .send(batch)
-                    .expect("MLP batch consumer disappeared");
-            }
-        });
-
-        for _ in chunk_order {
-            let batch = ready_rx.recv().expect("MLP batch producer disappeared");
-            consume(&batch);
-            let _ = empty_tx.send(batch);
+impl FoldMatrix {
+    fn build<D: FoldDataset>(data: &D, rows: &[usize], transform: &ColumnTransform) -> Self {
+        let width = transform.width();
+        assert!(width > 0, "a fold with no usable columns has no matrix");
+        let len = rows
+            .len()
+            .checked_mul(width)
+            .expect("fold matrix size overflows usize");
+        let mut x = vec![0.0f32; len];
+        let mut y = Vec::with_capacity(rows.len());
+        let mut w = Vec::with_capacity(rows.len());
+        let mut raw = vec![0.0f64; data.column_names().len()];
+        for (&i, out) in rows.iter().zip(x.chunks_exact_mut(width)) {
+            data.get_values(i, &mut raw);
+            transform.apply(&raw, out);
+            let decoy = data.is_decoy(i);
+            y.push(if decoy { 0.0 } else { 1.0 });
+            w.push(class_weight(decoy));
         }
-        producer.join().expect("MLP batch producer panicked");
-    })
+        assert_eq!(y.len(), rows.len());
+        assert_eq!(w.len(), rows.len());
+        FoldMatrix { width, x, y, w }
+    }
+
+    fn nrows(&self) -> usize {
+        self.y.len()
+    }
+
+    /// Copy chunks into `batch` in `chunk_order` and hand each to `consume`.
+    fn visit_batches(
+        &self,
+        batch_size: usize,
+        chunk_order: &[usize],
+        batch: &mut MlpBatch,
+        consume: &mut dyn FnMut(&MlpBatch),
+    ) {
+        assert!(batch_size > 0);
+        let nrows = self.nrows();
+        for &chunk in chunk_order {
+            let start = chunk * batch_size;
+            assert!(start < nrows, "chunk={chunk} nrows={nrows}");
+            let end = (start + batch_size).min(nrows);
+            batch.x.assign(
+                end - start,
+                self.width,
+                &self.x[start * self.width..end * self.width],
+            );
+            batch.y.clear();
+            batch.y.extend_from_slice(&self.y[start..end]);
+            batch.w.clear();
+            batch.w.extend_from_slice(&self.w[start..end]);
+            consume(batch);
+        }
+    }
 }
 
 /// The rows one fold's members fit and early-stop on: the same for every member.
-struct MemberRows<'a> {
-    /// Dataset rows the optimizer sees, in fixed chunk order.
-    fit: &'a [usize],
-    /// Dataset rows the stopping decision (or the trace) is measured on, if any.
-    validation: Option<&'a [usize]>,
+struct MemberRows {
+    /// Rows the optimizer sees, in fixed chunks.
+    fit: FoldMatrix,
+    /// Rows the stopping decision (or the trace) is measured on, if any.
+    validation: Option<FoldMatrix>,
 }
 
-/// Train member `member` of fold `fold` on `rows` through `transform`.
+/// Train member `member` of fold `fold` on `rows`.
 ///
 /// Pure in its inputs: the net, the shuffle order and the optimizer state all
 /// come from [`MlpConfig::rng_for_member`], so a member trains to the same
 /// weights whichever thread runs it and whatever the other members do.
-fn fit_member<D: FoldDataset>(
+fn fit_member(
     cfg: &MlpConfig,
-    data: &D,
-    transform: &ColumnTransform,
-    rows: &MemberRows<'_>,
+    rows: &MemberRows,
     fold: usize,
     member: usize,
     epoch_finished: &(dyn Fn() + Sync),
 ) -> (Mlp, TrainOutcome) {
     assert!(member < cfg.ensemble_size.get(), "member={member}");
-    assert!(
-        transform.width() > 0,
-        "a fold with no usable columns has no members"
-    );
+    let width = rows.fit.width;
+    assert!(width > 0, "a fold with no usable columns has no members");
+    let batch_size = cfg.batch_size.max(1);
 
-    let n_train_batches = batch_count(rows.fit.len(), cfg.batch_size);
+    let n_train_batches = batch_count(rows.fit.nrows(), batch_size);
+    let mut train_batch = MlpBatch::buffer(batch_size, width);
     let mut visit_train = |order: &[usize], consume: &mut dyn FnMut(&MlpBatch)| {
-        visit_prefetched_batches(data, rows.fit, transform, cfg.batch_size, order, consume);
+        rows.fit
+            .visit_batches(batch_size, order, &mut train_batch, consume);
     };
     let val_order: Vec<usize> = rows
         .validation
-        .map(|validation| (0..batch_count(validation.len(), cfg.batch_size)).collect())
+        .as_ref()
+        .map(|validation| (0..batch_count(validation.nrows(), batch_size)).collect())
         .unwrap_or_default();
+    let mut val_batch = MlpBatch::buffer(batch_size, width);
     let mut visit_val = |consume: &mut dyn FnMut(&MlpBatch)| {
-        visit_prefetched_batches(
-            data,
-            rows.validation.expect("validation callback requires rows"),
-            transform,
-            cfg.batch_size,
-            &val_order,
-            consume,
-        );
+        rows.validation
+            .as_ref()
+            .expect("validation callback requires rows")
+            .visit_batches(batch_size, &val_order, &mut val_batch, consume);
     };
 
     let mut rng = cfg.rng_for_member(fold, member);
-    let mut net = Mlp::feedforward(transform.width(), &cfg.hidden, &mut rng);
+    let mut net = Mlp::feedforward(width, &cfg.hidden, &mut rng);
     let mut opt = Adam::new(cfg.lr).with_weight_decay(cfg.weight_decay);
     let tag = format!("MLP fold {fold} member {member}: ");
     #[allow(clippy::type_complexity)]
@@ -588,17 +603,17 @@ impl FoldModel for MlpFoldModel {
         }
 
         // Labels are target=1 / decoy=0 and weights are target=0.5 / decoy=1.0,
-        // matching the GBM objective. Only row indices are retained here; feature
-        // values are regenerated into the two-buffer loader on every pass.
+        // matching the GBM objective. The fit and held-out rows are transformed once
+        // into [`FoldMatrix`]es that every member reads; they live until the fit
+        // returns.
         let fit_rows: Vec<usize> = fit_pos.iter().map(|&p| train[p]).collect();
 
         // The held-out set, transformed through the TRAIN-fitted transform. It
         // reaches `Mlp::eval_loss` and nothing else -- no optimizer step, no
         // transform fit, no RNG draw.
         //
-        // Streamed whenever early stopping is on: it is the stopping decision,
-        // not just a log line. With early stopping off it is visited only for a
-        // trace.
+        // Built whenever early stopping is on: it is the stopping decision, not
+        // just a log line. With early stopping off it is built only for a trace.
         let want_val = early_stopping || tracing::enabled!(tracing::Level::DEBUG);
         let inner_rows: Vec<usize> = inner_pos.iter().map(|&p| train[p]).collect();
         let validation_rows = if !want_val {
@@ -617,17 +632,14 @@ impl FoldModel for MlpFoldModel {
         // member order keeps `nets` (and the summary log) in member order.
         let ensemble_size = cfg.ensemble_size.get();
         let rows = MemberRows {
-            fit: &fit_rows,
-            validation: validation_rows,
+            fit: FoldMatrix::build(data, &fit_rows, &transform),
+            validation: validation_rows.map(|rows| FoldMatrix::build(data, rows, &transform)),
         };
         let fitted: Vec<(Mlp, TrainOutcome)> = std::thread::scope(|scope| {
             let rows = &rows;
-            let transform = &transform;
             let handles: Vec<_> = (0..ensemble_size)
                 .map(|member| {
-                    scope.spawn(move || {
-                        fit_member(cfg, data, transform, rows, fold, member, epoch_finished)
-                    })
+                    scope.spawn(move || fit_member(cfg, rows, fold, member, epoch_finished))
                 })
                 .collect();
             handles
@@ -852,41 +864,57 @@ mod test {
         )
     }
 
+    /// A fold matrix hands out exactly the rows the old per-pass projection
+    /// produced: chunk `c` is rows `c * batch_size..`, in the visit order, each
+    /// one `transform.apply` of its raw row, with its label and class weight.
     #[test]
-    fn prefetcher_retains_only_two_buffers_and_preserves_chunk_order() {
+    fn fold_matrix_batches_equal_the_streamed_projection_in_chunk_order() {
         let nrows = 10usize;
         let feat: Vec<f64> = (0..nrows)
             .flat_map(|i| [i as f64, (i * i) as f64])
             .collect();
-        let data = dataset(feat, 2, vec![0.0; nrows]);
+        let responses: Vec<f64> = (0..nrows).map(|i| (i % 3 == 0) as u8 as f64).collect();
+        let data = dataset(feat, 2, responses);
         let rows: Vec<usize> = (0..nrows).collect();
         let transform = ColumnTransform::fit_streaming(2, rows.iter().copied(), |i, out| {
             data.get_values(i, out)
         });
+        let matrix = FoldMatrix::build(&data, &rows, &transform);
         let order = [2usize, 0, 1];
-        let mut seen_rows = Vec::new();
-        let mut buffers = std::collections::HashSet::new();
-        visit_prefetched_batches(&data, &rows, &transform, 4, &order, &mut |batch| {
-            buffers.insert(batch.x.row(0).as_ptr() as usize);
+        let mut seen_x = Vec::new();
+        let mut seen_y = Vec::new();
+        let mut seen_w = Vec::new();
+        let mut batch = MlpBatch::buffer(4, transform.width());
+        matrix.visit_batches(4, &order, &mut batch, &mut |batch| {
             for i in 0..batch.x.rows() {
-                seen_rows.extend_from_slice(batch.x.row(i));
+                seen_x.extend_from_slice(batch.x.row(i));
             }
+            seen_y.extend_from_slice(&batch.y);
+            seen_w.extend_from_slice(&batch.w);
         });
 
         let source_order = [8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7];
-        let mut expected = Vec::new();
+        let mut expected_x = Vec::new();
         let mut raw = vec![0.0; 2];
         let mut transformed = vec![0.0; transform.width()];
         for i in source_order {
             data.get_values(i, &mut raw);
             transform.apply(&raw, &mut transformed);
-            expected.extend_from_slice(&transformed);
+            expected_x.extend_from_slice(&transformed);
         }
-        assert_eq!(seen_rows, expected);
-        assert!(
-            buffers.len() <= 2,
-            "the prefetcher retained more than its two reusable buffers: {buffers:?}"
-        );
+        let expected_bits: Vec<u32> = expected_x.iter().map(|v| v.to_bits()).collect();
+        let seen_bits: Vec<u32> = seen_x.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(seen_bits, expected_bits);
+        let expected_y: Vec<f32> = source_order
+            .iter()
+            .map(|&i| if data.is_decoy(i) { 0.0 } else { 1.0 })
+            .collect();
+        assert_eq!(seen_y, expected_y);
+        let expected_w: Vec<f32> = source_order
+            .iter()
+            .map(|&i| class_weight(data.is_decoy(i)))
+            .collect();
+        assert_eq!(seen_w, expected_w);
     }
 
     fn toy(n_each: usize, seed: u64, shift: f64) -> (Vec<f64>, Vec<f64>) {
