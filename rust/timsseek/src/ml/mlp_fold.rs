@@ -103,27 +103,27 @@ impl std::fmt::Display for MlpFoldError {
 
 impl std::error::Error for MlpFoldError {}
 
-/// A trained MLP plus THE input transform it was trained through.
+/// The trained MLP members plus THE input transform they were trained through.
 ///
-/// The two are one unit on purpose: the net's weights are only meaningful on
+/// The two are one unit on purpose: the nets' weights are only meaningful on
 /// rows standardized by this exact transform, so they are stored together and
 /// `predict` has no way to reach a differently-fitted one.
 pub struct MlpFoldModel {
-    /// [`Mlp::forward`] writes into the model's own activation buffers, so it
-    /// needs `&mut`, while [`FoldModel::predict`] takes `&self`. A `RefCell`
-    /// rather than making the buffers external: `Mlp` is already `!Sync` (it
-    /// holds `Box<dyn Layer>`), so this gives up nothing.
-    net: RefCell<Mlp>,
+    /// One net per [`MlpConfig::ensemble_size`] member, all trained on the same
+    /// rows through `transform`. [`Mlp::forward`] writes into each model's own
+    /// activation buffers, so it needs `&mut`, while [`FoldModel::predict`]
+    /// takes `&self`. A `RefCell` rather than making the buffers external: `Mlp`
+    /// is already `!Sync` (it holds `Box<dyn Layer>`), so this gives up nothing.
+    nets: RefCell<Vec<Mlp>>,
     /// Fitted on the TRAIN rows at `fit` time and never refitted. This is the
     /// field the whole leak argument rests on.
     transform: ColumnTransform,
-    /// Test diagnostics from the completed training run.
-    #[cfg(test)]
-    final_loss: f32,
+    /// Test diagnostics: rows the optimizer saw (the same for every member).
     #[cfg(test)]
     n_train_rows: usize,
+    /// Test diagnostics: what each member's training run did, in member order.
     #[cfg(test)]
-    outcome: TrainOutcome,
+    outcomes: Vec<TrainOutcome>,
     /// Bound inference storage to the same row count used for train chunks.
     inference_batch_size: usize,
 }
@@ -135,19 +135,29 @@ impl MlpFoldModel {
         &self.transform
     }
 
-    /// Mean loss over the final training epoch.
-    pub(crate) fn final_loss(&self) -> f32 {
-        self.final_loss
-    }
-
     /// Rows the optimizer actually saw.
     pub(crate) fn n_train_rows(&self) -> usize {
         self.n_train_rows
     }
 
-    /// What the training run did.
+    /// What member 0's training run did.
     pub(crate) fn outcome(&self) -> TrainOutcome {
-        self.outcome
+        self.outcomes[0]
+    }
+
+    /// What every member's training run did, in member order.
+    pub(crate) fn outcomes(&self) -> &[TrainOutcome] {
+        &self.outcomes
+    }
+
+    /// Member `member`'s own logits for `rows`, without averaging.
+    pub(crate) fn member_logits<D: FoldDataset>(
+        &self,
+        data: &D,
+        rows: &[usize],
+        member: usize,
+    ) -> Vec<f64> {
+        self.mean_logits(data, rows, member..member + 1)
     }
 }
 
@@ -342,8 +352,9 @@ impl FoldModel for MlpFoldModel {
     type Config = MlpConfig;
     type Error = MlpFoldError;
 
+    /// Every member reports each of its epochs.
     fn fit_progress_units(cfg: &MlpConfig) -> u64 {
-        cfg.epochs as u64
+        (cfg.epochs * cfg.ensemble_size.get()) as u64
     }
 
     fn fit<D: FoldDataset>(
@@ -390,10 +401,11 @@ impl FoldModel for MlpFoldModel {
     ///
     /// `fold` is NOT ignored: it is the only thing that distinguishes one
     /// fold's initialization from another's, via
-    /// [`MlpConfig::rng_for_fold`]. Passing the same `fold` for every fold
+    /// [`MlpConfig::rng_for_member`]. Passing the same `fold` for every fold
     /// would give every fold the same weight init and the same shuffle order --
     /// still leak-free, but the folds would be correlated in a way nothing
-    /// downstream would notice.
+    /// downstream would notice. The [`MlpConfig::ensemble_size`] members of one
+    /// fold share the transform and every row slice; only their RNG differs.
     ///
     /// Everything fitted here -- the cull set, the standardization moments, the
     /// imputation means, the weights -- comes from `train` and only `train`.
@@ -493,11 +505,6 @@ impl FoldModel for MlpFoldModel {
             None
         };
 
-        // Seeded from (config seed, fold index) alone -- see the module docs.
-        let mut rng = cfg.rng_for_fold(fold);
-        let mut net = Mlp::feedforward(width, &cfg.hidden, &mut rng);
-        let mut opt = Adam::new(cfg.lr).with_weight_decay(cfg.weight_decay);
-        let tag = format!("MLP fold {fold}: ");
         let n_train_batches = batch_count(fit_rows.len(), cfg.batch_size);
         let mut visit_train = |order: &[usize], consume: &mut dyn FnMut(&MlpBatch)| {
             visit_prefetched_batches(data, &fit_rows, &transform, cfg.batch_size, order, consume);
@@ -515,58 +522,74 @@ impl FoldModel for MlpFoldModel {
                 consume,
             );
         };
-        #[allow(clippy::type_complexity)]
-        let val_callback: Option<&mut dyn FnMut(&mut dyn FnMut(&MlpBatch))> = validation_rows
-            .is_some()
-            .then_some(&mut visit_val as &mut dyn FnMut(&mut dyn FnMut(&MlpBatch)));
-        let outcome = net.train_reporting_streaming(
-            cfg,
-            n_train_batches,
-            &mut visit_train,
-            val_callback,
-            &mut opt,
-            &mut rng,
-            &tag,
-            epoch_finished,
-        );
 
-        // Epoch numbers are 1-based, matching the per-epoch trace. `kept_epoch` /
-        // `best_held_out_loss` are `none` when there was no held-out set (early
-        // stopping off and the trace off) or when every measurement was NaN.
-        let kept_epoch = match outcome.best_epoch {
-            Some(b) => (b + 1).to_string(),
-            None => "none".to_string(),
-        };
-        let best_held_out = match outcome.best_val_loss {
-            Some(v) => format!("{v:.6}"),
-            None => "none".to_string(),
-        };
-        tracing::info!(
-            "MLP fold summary: fold={} epochs_run={} epoch_budget={} kept_epoch={} \
-             best_held_out_loss={} final_train_loss={:.6} restored={} train_rows={} \
-             fit_rows={} inputs={} lane_columns={}",
-            fold,
-            outcome.epochs_run,
-            cfg.epochs,
-            kept_epoch,
-            best_held_out,
-            outcome.final_train_loss,
-            outcome.restored,
-            train.len(),
-            fit_rows.len(),
-            width,
-            ncols,
-        );
+        // Every member trains on the same rows with the same stopping rule; each
+        // is seeded from (config seed, fold index, member index) alone.
+        let ensemble_size = cfg.ensemble_size.get();
+        let mut nets = Vec::with_capacity(ensemble_size);
+        #[cfg(test)]
+        let mut outcomes = Vec::with_capacity(ensemble_size);
+        for member in 0..ensemble_size {
+            let mut rng = cfg.rng_for_member(fold, member);
+            let mut net = Mlp::feedforward(width, &cfg.hidden, &mut rng);
+            let mut opt = Adam::new(cfg.lr).with_weight_decay(cfg.weight_decay);
+            let tag = format!("MLP fold {fold} member {member}: ");
+            #[allow(clippy::type_complexity)]
+            let val_callback: Option<&mut dyn FnMut(&mut dyn FnMut(&MlpBatch))> = validation_rows
+                .is_some()
+                .then_some(&mut visit_val as &mut dyn FnMut(&mut dyn FnMut(&MlpBatch)));
+            let outcome = net.train_reporting_streaming(
+                cfg,
+                n_train_batches,
+                &mut visit_train,
+                val_callback,
+                &mut opt,
+                &mut rng,
+                &tag,
+                epoch_finished,
+            );
+
+            // Epoch numbers are 1-based, matching the per-epoch trace. `kept_epoch` /
+            // `best_held_out_loss` are `none` when there was no held-out set (early
+            // stopping off and the trace off) or when every measurement was NaN.
+            let kept_epoch = match outcome.best_epoch {
+                Some(b) => (b + 1).to_string(),
+                None => "none".to_string(),
+            };
+            let best_held_out = match outcome.best_val_loss {
+                Some(v) => format!("{v:.6}"),
+                None => "none".to_string(),
+            };
+            tracing::info!(
+                "MLP fold summary: fold={} member={} epochs_run={} epoch_budget={} \
+                 kept_epoch={} best_held_out_loss={} final_train_loss={:.6} restored={} \
+                 train_rows={} fit_rows={} inputs={} lane_columns={}",
+                fold,
+                member,
+                outcome.epochs_run,
+                cfg.epochs,
+                kept_epoch,
+                best_held_out,
+                outcome.final_train_loss,
+                outcome.restored,
+                train.len(),
+                fit_rows.len(),
+                width,
+                ncols,
+            );
+            nets.push(net);
+            #[cfg(test)]
+            outcomes.push(outcome);
+        }
+        assert_eq!(nets.len(), ensemble_size);
 
         Ok(MlpFoldModel {
-            net: RefCell::new(net),
+            nets: RefCell::new(nets),
             transform,
-            #[cfg(test)]
-            final_loss: outcome.final_train_loss,
             #[cfg(test)]
             n_train_rows: fit_rows.len(),
             #[cfg(test)]
-            outcome,
+            outcomes,
             inference_batch_size: cfg.batch_size.max(1),
         })
     }
@@ -578,15 +601,15 @@ impl FoldModel for MlpFoldModel {
     /// rows it happened to be batched with, which is both a leak (the batch may
     /// contain rows the caller is holding out) and non-reproducible.
     ///
-    /// The returned score is the raw logit, not a probability: `assign_qval`
-    /// needs a monotone ranking and the sigmoid is a monotone no-op on it.
+    /// The returned score is the members' mean raw logit, not a probability:
+    /// `assign_qval` needs a monotone ranking and the sigmoid is a monotone no-op on it.
     ///
     /// Every returned value is FINITE, or this is an
     /// [`MlpFoldError::NonFiniteScore`] -- see that variant for why the check lives
-    /// here and not downstream.
+    /// here and not downstream. With several members the check runs on their
+    /// mean, the score actually returned.
     fn predict<D: FoldDataset>(&self, data: &D, rows: &[usize]) -> Result<Vec<f64>, MlpFoldError> {
-        let names = data.column_names();
-        let ncols = names.len();
+        let ncols = data.column_names().len();
         if ncols != self.transform.ncols_lane() {
             return Err(MlpFoldError::WidthMismatch {
                 fitted: self.transform.ncols_lane(),
@@ -597,43 +620,9 @@ impl FoldModel for MlpFoldModel {
             return Ok(Vec::new());
         }
 
-        // A column the TRAIN rows never saw a non-finite value in has no
-        // `_isna` companion, so a NaN arriving here is imputed to the train
-        // mean and becomes indistinguishable from an average row. That is a
-        // train/score distribution mismatch worth knowing about, and it is
-        // reported at runtime rather than asserted: `debug_assert!` compiles
-        // out in release, which is exactly where a production run would hit it.
-        let mut dirty_flags = vec![false; ncols];
-        let mut row = vec![0.0f64; ncols];
-        let mut scores = Vec::with_capacity(rows.len());
-        let mut net = self.net.borrow_mut();
-        let mut x = Tensor::default();
-        for chunk in rows.chunks(self.inference_batch_size) {
-            x.reshape(chunk.len(), self.transform.width());
-            for (k, &i) in chunk.iter().enumerate() {
-                data.get_values(i, &mut row);
-                self.transform.mark_dirty_clean(&row, &mut dirty_flags);
-                self.transform.apply(&row, x.row_mut(k));
-            }
-            let out = net.forward(&x);
-            scores.extend((0..chunk.len()).map(|i| out.row(i)[0] as f64));
-        }
-        let dirty: Vec<usize> = dirty_flags
-            .iter()
-            .enumerate()
-            .filter_map(|(j, &hit)| hit.then_some(j))
-            .collect();
-        if !dirty.is_empty() {
-            let dirty_names: Vec<&str> = dirty.iter().map(|&j| &*names[j]).collect();
-            tracing::warn!(
-                "MLP predict: {} scored rows carried non-finite values in {} column(s) that were \
-                 clean on the train rows, so they impute to the train mean with no _isna flag: \
-                 {:?}",
-                rows.len(),
-                dirty.len(),
-                dirty_names,
-            );
-        }
+        let ensemble_size = self.nets.borrow().len();
+        let scores = self.mean_logits(data, rows, 0..ensemble_size);
+        assert_eq!(scores.len(), rows.len());
 
         // A hard error, not a `debug_assert!`: release is where a diverged net
         // would actually be met, and the alternative is aborting in `assign_qval`
@@ -651,9 +640,94 @@ impl FoldModel for MlpFoldModel {
         Ok(scores)
     }
 
+    /// Mean of the members' input importance, in lane order.
     fn importance(&self) -> Vec<f32> {
-        let raw = self.net.borrow().input_importance();
+        let nets = self.nets.borrow();
+        let mut raw = vec![0.0f32; self.transform.width()];
+        for net in nets.iter() {
+            let member = net.input_importance();
+            assert_eq!(member.len(), raw.len());
+            for (sum, value) in raw.iter_mut().zip(member) {
+                *sum += value;
+            }
+        }
+        let count = nets.len() as f32;
+        for sum in &mut raw {
+            *sum /= count;
+        }
         fold_inputs_to_lanes(&self.transform, &raw)
+    }
+}
+
+impl MlpFoldModel {
+    /// Per row, the mean logit of the nets in `members`, in member order.
+    ///
+    /// Rows are transformed once per chunk and every member scores the same
+    /// transformed chunk, so the members can differ only by their weights. The
+    /// caller has already checked the lane width.
+    fn mean_logits<D: FoldDataset>(
+        &self,
+        data: &D,
+        rows: &[usize],
+        members: std::ops::Range<usize>,
+    ) -> Vec<f64> {
+        let names = data.column_names();
+        let ncols = names.len();
+        assert_eq!(ncols, self.transform.ncols_lane());
+        let mut nets = self.nets.borrow_mut();
+        let Some((first, rest)) = nets[members].split_first_mut() else {
+            panic!("an MLP fold model has at least one member to score with");
+        };
+        let count = (rest.len() + 1) as f64;
+
+        // A column the TRAIN rows never saw a non-finite value in has no
+        // `_isna` companion, so a NaN arriving here is imputed to the train
+        // mean and becomes indistinguishable from an average row. That is a
+        // train/score distribution mismatch worth knowing about, and it is
+        // reported at runtime rather than asserted: `debug_assert!` compiles
+        // out in release, which is exactly where a production run would hit it.
+        let mut dirty_flags = vec![false; ncols];
+        let mut row = vec![0.0f64; ncols];
+        let mut scores = Vec::with_capacity(rows.len());
+        let mut x = Tensor::default();
+        for chunk in rows.chunks(self.inference_batch_size) {
+            x.reshape(chunk.len(), self.transform.width());
+            for (k, &i) in chunk.iter().enumerate() {
+                data.get_values(i, &mut row);
+                self.transform.mark_dirty_clean(&row, &mut dirty_flags);
+                self.transform.apply(&row, x.row_mut(k));
+            }
+            let start = scores.len();
+            let out = first.forward(&x);
+            scores.extend((0..chunk.len()).map(|i| out.row(i)[0] as f64));
+            for net in rest.iter_mut() {
+                let out = net.forward(&x);
+                for (i, score) in scores[start..].iter_mut().enumerate() {
+                    *score += out.row(i)[0] as f64;
+                }
+            }
+            // Exact for one member, so `ensemble_size = 1` returns the net's logit.
+            for score in &mut scores[start..] {
+                *score /= count;
+            }
+        }
+        let dirty: Vec<usize> = dirty_flags
+            .iter()
+            .enumerate()
+            .filter_map(|(j, &hit)| hit.then_some(j))
+            .collect();
+        if !dirty.is_empty() {
+            let dirty_names: Vec<&str> = dirty.iter().map(|&j| &*names[j]).collect();
+            tracing::warn!(
+                "MLP predict: {} scored rows carried non-finite values in {} column(s) that were \
+                 clean on the train rows, so they impute to the train mean with no _isna flag: \
+                 {:?}",
+                rows.len(),
+                dirty.len(),
+                dirty_names,
+            );
+        }
+        scores
     }
 }
 
@@ -669,6 +743,7 @@ mod test {
         Distribution,
         Uniform,
     };
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     fn cfg(seed: u64) -> MlpConfig {
@@ -679,6 +754,14 @@ mod test {
             batch_size: 64,
             seed,
             ..MlpConfig::default()
+        }
+    }
+
+    /// `cfg(seed)` with one net per fold, for tests about a single net's internals.
+    fn single(seed: u64) -> MlpConfig {
+        MlpConfig {
+            ensemble_size: NonZeroUsize::new(1).unwrap(),
+            ..cfg(seed)
         }
     }
 
@@ -803,7 +886,7 @@ mod test {
             assert!(
                 auc > 0.85,
                 "seed {seed}: held-out AUC {auc} (final loss {})",
-                model.final_loss()
+                model.outcome().final_train_loss
             );
             assert!(
                 auc > best_raw + 0.05,
@@ -887,7 +970,7 @@ mod test {
         let data = dataset(feat, 3, y);
         let (train, held) = split(120);
 
-        let model = MlpFoldModel::fit(&cfg(7), &data, 0, &train, &[]).unwrap();
+        let model = MlpFoldModel::fit(&single(7), &data, 0, &train, &[]).unwrap();
         assert!(
             model
                 .predict(&data, &held)
@@ -898,7 +981,7 @@ mod test {
              would pass for the wrong reason"
         );
 
-        for (p, _grad, _decay) in model.net.borrow_mut().params_and_grads() {
+        for (p, _grad, _decay) in model.nets.borrow_mut()[0].params_and_grads() {
             p.fill(f32::NAN);
         }
 
@@ -1179,8 +1262,59 @@ mod test {
         let model =
             MlpFoldModel::fit_with_progress(&cfg(17), &data, 0, &train, &held, &advance).unwrap();
 
-        assert_eq!(ticks.load(Ordering::Relaxed), model.outcome().epochs_run);
-        assert!(model.outcome().epochs_run <= cfg(17).epochs);
+        let outcomes = model.outcomes();
+        assert_eq!(outcomes.len(), cfg(17).ensemble_size.get());
+        let epochs_run: usize = outcomes.iter().map(|outcome| outcome.epochs_run).sum();
+        assert_eq!(ticks.load(Ordering::Relaxed), epochs_run);
+        let units = MlpFoldModel::fit_progress_units(&cfg(17));
+        assert_eq!(units, (cfg(17).epochs * cfg(17).ensemble_size.get()) as u64);
+        assert!(epochs_run as u64 <= units);
+    }
+
+    /// Member 0 of an ensemble is the single-net fit: a one-member model
+    /// scores exactly what member 0 of a three-member model scores.
+    #[test]
+    fn a_one_member_ensemble_scores_exactly_as_member_zero() {
+        let (feat, y) = toy(200, 42, 0.0);
+        let data = dataset(feat, 3, y);
+        let (train, held) = split(400);
+        let three = MlpConfig {
+            ensemble_size: NonZeroUsize::new(3).unwrap(),
+            ..cfg(42)
+        };
+
+        let one = MlpFoldModel::fit(&single(42), &data, 1, &train, &[]).unwrap();
+        let ensemble = MlpFoldModel::fit(&three, &data, 1, &train, &[]).unwrap();
+        assert_eq!(
+            one.predict(&data, &held).unwrap(),
+            ensemble.member_logits(&data, &held, 0)
+        );
+        assert_eq!(one.outcome(), ensemble.outcome());
+    }
+
+    #[test]
+    fn an_ensemble_scores_the_mean_of_distinct_member_logits() {
+        let (feat, y) = toy(200, 13, 0.0);
+        let data = dataset(feat, 3, y);
+        let (train, held) = split(400);
+        let three = MlpConfig {
+            ensemble_size: NonZeroUsize::new(3).unwrap(),
+            ..cfg(13)
+        };
+
+        let model = MlpFoldModel::fit(&three, &data, 0, &train, &[]).unwrap();
+        assert_eq!(model.outcomes().len(), 3);
+        let members: Vec<Vec<f64>> = (0..3)
+            .map(|member| model.member_logits(&data, &held, member))
+            .collect();
+        assert_ne!(members[0], members[1], "members 0 and 1 share an init");
+        assert_ne!(members[1], members[2], "members 1 and 2 share an init");
+        assert_ne!(members[0], members[2], "members 0 and 2 share an init");
+
+        let mean: Vec<f64> = (0..held.len())
+            .map(|i| (members[0][i] + members[1][i] + members[2][i]) / 3.0)
+            .collect();
+        assert_eq!(model.predict(&data, &held).unwrap(), mean);
     }
 
     #[test]

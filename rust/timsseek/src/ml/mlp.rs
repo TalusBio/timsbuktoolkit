@@ -16,6 +16,7 @@ use rand::{
     Rng as _,
     SeedableRng,
 };
+use std::num::NonZeroUsize;
 
 /// Checked, safe boundary around [`sgemm`] for the layouts used by this MLP.
 /// Inputs may be row-major or transposed views via positive strides; output is
@@ -1003,6 +1004,18 @@ pub struct MlpConfig {
     /// Stop after this many non-improving validation epochs and restore the best
     /// weights. `None` runs the full epoch budget.
     pub early_stopping_patience: Option<usize>,
+    /// Nets trained per fold; the fold's score is the mean of their logits.
+    ///
+    /// On sparse runs most targets are null, so the MLP's held-out loss is flat
+    /// across weight settings that order the top of the score range differently;
+    /// a single net's ranking of weak real targets vs noise depends on its
+    /// initialisation (offline: 1.8% relative spread in R-vs-entrapment AUC
+    /// across seeds on identical rows). The mean logit of several independently
+    /// initialised nets keeps what the data determine and cancels the
+    /// init-specific part. All members of a fold share its train, stopping and
+    /// scoring rows, so the cross-fit leak boundary is unchanged. `1` trains the
+    /// single net [`Self::rng_for_member`] gives member 0.
+    pub ensemble_size: NonZeroUsize,
 }
 
 impl Default for MlpConfig {
@@ -1021,13 +1034,22 @@ impl MlpConfig {
             batch_size: 1024,
             seed: 0x2545_F491_4F6C_DD1D,
             early_stopping_patience: Some(3),
+            ensemble_size: NonZeroUsize::new(5).expect("5 is nonzero"),
         }
     }
 
-    /// Per-fold RNG: the configured seed mixed with the fold index, so folds
-    /// differ but a rerun of the same fold does not.
-    pub fn rng_for_fold(&self, fold: usize) -> StdRng {
-        StdRng::seed_from_u64(self.seed ^ (fold as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    /// Per-member RNG: the configured seed mixed with the fold and member
+    /// indices, so folds and members differ but a rerun of the same member does
+    /// not. Member 0's term is zero, so it draws the fold's historical
+    /// single-net sequence.
+    pub fn rng_for_member(&self, fold: usize, member: usize) -> StdRng {
+        StdRng::seed_from_u64(self.seed_for_member(fold, member))
+    }
+
+    fn seed_for_member(&self, fold: usize, member: usize) -> u64 {
+        self.seed
+            ^ (fold as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (member as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
     }
 }
 
@@ -1219,7 +1241,7 @@ mod test {
             early_stopping_patience: None,
             ..MlpConfig::default()
         };
-        let mut rng = cfg.rng_for_fold(0);
+        let mut rng = cfg.rng_for_member(0, 0);
         let mut net = Mlp::feedforward(1, &cfg.hidden, &mut rng);
         let before = net.eval_loss(&batch.x, &batch.y, &batch.w);
         let mut opt = Adam::new(cfg.lr).with_weight_decay(cfg.weight_decay);
@@ -1234,12 +1256,25 @@ mod test {
     }
 
     #[test]
-    fn fold_rng_is_stable_and_fold_specific() {
+    fn member_rng_is_stable_and_specific_to_fold_and_member() {
         let cfg = MlpConfig::default();
-        let mut a = cfg.rng_for_fold(2);
-        let mut b = cfg.rng_for_fold(2);
-        let mut c = cfg.rng_for_fold(3);
+        let mut a = cfg.rng_for_member(2, 1);
+        let mut b = cfg.rng_for_member(2, 1);
         assert_eq!(a.random::<u64>(), b.random::<u64>());
-        assert_ne!(a.random::<u64>(), c.random::<u64>());
+
+        // Member 0 keeps the single-net fold seed.
+        assert_eq!(
+            cfg.seed_for_member(2, 0),
+            cfg.seed ^ 2u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        );
+
+        // No member of any fold reuses another (fold, member)'s seed.
+        let mut seeds: Vec<u64> = (0..8)
+            .flat_map(|fold| (0..8).map(move |member| (fold, member)))
+            .map(|(fold, member)| cfg.seed_for_member(fold, member))
+            .collect();
+        seeds.sort_unstable();
+        seeds.dedup();
+        assert_eq!(seeds.len(), 64);
     }
 }

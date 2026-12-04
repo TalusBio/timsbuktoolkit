@@ -65,6 +65,12 @@ seed-to-seed noise.
 | `hybrid` | nonlinear + `lda_score` | per-fold cross-fit LDA feeding the GBM |
 | `mlp` (default) | all | cross-validated MLP (`ml/mlp.rs`) |
 
+Each MLP fold model is a seed ensemble (`MlpConfig::ensemble_size`, default 5):
+nets that differ only in initial weights and shuffle order, trained on the same
+rows through one fold-fitted input transform. A row's score is the members' mean
+logit. Member *m* of fold *f* is seeded from (seed, *f*, *m*); member 0 keeps the
+single-net seed, and the salt moves every member.
+
 Features are extracted by a **lane walk**, not a per-result method. GBM retains
 the resulting flat row-major frame; LDA and MLP stream the same row projection
 through scratch buffers. Projection happens over the already-shuffled slice so
