@@ -55,7 +55,9 @@ impl From<RescoreModel> for CliRescoreModel {
 /// read, so mixing the two has to be a parse error rather than a silent choice
 /// between them.
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(name = "timsseek", author, about, long_about = None)]
+#[command(version = env!("TIMSSEEK_DISPLAY_VERSION"))]
+#[command(before_help = concat!("timsseek ", env!("TIMSSEEK_DISPLAY_VERSION")))]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct Cli {
     #[command(subcommand)]
@@ -580,5 +582,20 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `--version` and the `--help` header name the commit the binary was built
+    /// from, the same one `summary.json` records.
+    #[test]
+    fn version_and_help_name_the_build_commit() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let version = command.get_version().expect("version is set").to_owned();
+        assert!(version.starts_with(env!("CARGO_PKG_VERSION")), "{version}");
+        if let Some(sha) = option_env!("TIMSSEEK_GIT_SHA") {
+            assert!(version.contains(sha), "{version} lacks {sha}");
+        }
+        let help = command.render_help().to_string();
+        assert!(help.starts_with(&format!("timsseek {version}")), "{help}");
     }
 }
