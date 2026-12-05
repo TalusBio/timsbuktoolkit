@@ -492,6 +492,10 @@ pub struct TimscentroidMetadata {
     /// See [`crate::indexing::IndexedTimstofPeaks::dropped_cycles`].
     #[serde(default)]
     pub dropped_cycles: Vec<crate::cycles::DroppedCycle>,
+    /// See [`crate::indexing::IndexedTimstofPeaks::raw_checksum`]. Absent in
+    /// indices saved before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_checksum: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -776,6 +780,7 @@ impl IndexedTimstofPeaks {
             ms2_window_groups: ms2_metas,
             mobility_kind: self.mobility_kind.clone(),
             dropped_cycles: self.dropped_cycles.clone(),
+            raw_checksum: self.raw_checksum.clone(),
         };
 
         let metadata_json = serde_json::to_string_pretty(&meta)?;
@@ -922,6 +927,7 @@ impl IndexedTimstofPeaks {
             // so a persisted non-`Ook0` run survives the round-trip.
             mobility_kind: meta.mobility_kind,
             dropped_cycles: meta.dropped_cycles,
+            raw_checksum: meta.raw_checksum,
         })
     }
 }

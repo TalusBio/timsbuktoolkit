@@ -856,6 +856,23 @@ impl std::fmt::Display for IndexSource {
 }
 use timscentroid::serialization::SerializationError;
 
+/// An index, how it was obtained, and a checksum of what it was read from.
+pub struct LoadedIndex {
+    pub index: IndexedTimstofPeaks,
+    pub source: IndexSource,
+    pub checksum: InputChecksum,
+}
+
+/// SHA-256 (hex) identifying a loaded input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputChecksum {
+    /// Of the raw files the index was built from, now or when its cache was saved.
+    Raw(String),
+    /// Of the decoded index, for a cache saved before raw checksums were
+    /// recorded. Stable for that cache, but not comparable with a `Raw` one.
+    Index(String),
+}
+
 /// Load an eagerly-materialized index from a URI.
 ///
 /// - `uri` -- local path or `s3://` URL. May point at a prebuilt `.idx`, a raw
@@ -871,7 +888,7 @@ pub fn load_index(
     backend: &dyn StagingBackend,
     save_sidecar: bool,
     centroid_cfg: IndexingCentroidingConfig,
-) -> Result<(IndexedTimstofPeaks, IndexSource), LoadIndexError> {
+) -> Result<LoadedIndex, LoadIndexError> {
     let resolved = resolve(&canonical_uri(uri))?;
     load_resolved(resolved, backend, save_sidecar, centroid_cfg)
 }
@@ -884,11 +901,20 @@ pub fn load_resolved(
     backend: &dyn StagingBackend,
     save_sidecar: bool,
     centroid_cfg: IndexingCentroidingConfig,
-) -> Result<(IndexedTimstofPeaks, IndexSource), LoadIndexError> {
+) -> Result<LoadedIndex, LoadIndexError> {
     match resolved {
         Resolved::Idx { loc } => {
-            let idx = IndexedTimstofPeaks::load_from_storage(loc).map_err(LoadIndexError::Load)?;
-            Ok((idx, IndexSource::CachedIdx))
+            let index =
+                IndexedTimstofPeaks::load_from_storage(loc).map_err(LoadIndexError::Load)?;
+            let checksum = match index.raw_checksum() {
+                Some(digest) => InputChecksum::Raw(digest.to_owned()),
+                None => InputChecksum::Index(index_checksum(&index)?),
+            };
+            Ok(LoadedIndex {
+                index,
+                source: IndexSource::CachedIdx,
+                checksum,
+            })
         }
         Resolved::Raw(input) => {
             // The one raw path: sniff → manifest → stage the declared files
@@ -902,12 +928,19 @@ pub fn load_resolved(
             if save_sidecar && caches_to_idx {
                 write_sidecar(&uri, &index)?;
             }
-            Ok((
+            let checksum = InputChecksum::Raw(
+                index
+                    .raw_checksum()
+                    .expect("a raw read records its checksum")
+                    .to_owned(),
+            );
+            Ok(LoadedIndex {
                 index,
-                IndexSource::BuiltFromRaw {
+                source: IndexSource::BuiltFromRaw {
                     reader: reader_name,
                 },
-            ))
+                checksum,
+            })
         }
     }
 }
@@ -918,10 +951,24 @@ pub enum LoadIndexError {
     Stage(#[from] StageError),
     #[error("index load from storage failed: {0:?}")]
     Load(SerializationError),
+    #[error("index checksum encoding failed: {0}")]
+    Checksum(bincode::error::EncodeError),
     #[error("sidecar save failed: {0:?}")]
     SidecarWrite(SerializationError),
     #[error(transparent)]
     LoadRaw(#[from] LoadRawError),
+}
+
+/// Hash the decoded index that will be searched; no storage is read again.
+fn index_checksum(index: &IndexedTimstofPeaks) -> Result<String, LoadIndexError> {
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+    let mut digest = Sha256::new();
+    bincode::serde::encode_into_std_write(index, &mut digest, bincode::config::standard())
+        .map_err(LoadIndexError::Checksum)?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn write_sidecar(orig_uri: &str, idx: &IndexedTimstofPeaks) -> Result<(), LoadIndexError> {

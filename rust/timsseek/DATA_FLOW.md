@@ -15,11 +15,12 @@ hits, then re-extract everything with the calibrated windows.
 | 3. Score | `phase3_score` | Re-extracts every peptide at its calibrated RT with the derived tolerances and computes the full feature set. |
 | 4. Compete | `target_decoy_compete` | Dedups by sequence and keeps the highest-scoring member of each decoy group. |
 | 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP holds each fitting fold's transformed rows (folds fit concurrently) and, during scoring, one fold's at a time; GBM retains its input frame. |
-| 6. Write | `execute_pipeline` -- `timsseek_cli/src/processing.rs` | Writes filtered results and optional feature-statistics sidecars, then completes the performance report. |
+| 6. Write | `execute_pipeline` -- `timsseek_cli/src/processing.rs` | Writes filtered results and optional feature-statistics sidecars. |
 
 `main()` → `process_single_file()` loads the raw index, builds a `Scorer`, and
 calls `processing::run_pipeline()` → `execute_pipeline()`, which runs all six
-phases and writes a performance report.
+phases, then writes `summary.json`: the input and its checksum, the library
+fingerprint, counts, skips and stage timings.
 
 The library is columnar: the scorer iterates `ReferenceLibrary` through a
 borrowed flyweight rather than owning per-peptide structs. `--calib-lib` lets a

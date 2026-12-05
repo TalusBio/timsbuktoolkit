@@ -48,6 +48,7 @@ pub use target_columns::test_handles;
 pub use target_columns::{
     FlatIdx,
     GroupCode,
+    KeySource,
     Row,
     RowIdx,
     TargetBuildError,

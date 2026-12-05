@@ -38,12 +38,17 @@ use crate::run_inputs::{
     ResolvedInputs,
     resolve_run_inputs,
 };
+use crate::run_summary::{
+    LibraryStamp,
+    RunInput,
+};
 use crate::{
     artifacts,
     build_library,
     errors,
     library_filter,
     processing,
+    run_summary,
 };
 
 /// A library that is not there, and the two ways out of it: point at one that
@@ -236,6 +241,8 @@ struct SearchRun<'a> {
     speclib: &'a timsseek::data_sources::reference_library::ReferenceLibrary,
     calib_lib: Option<&'a timsseek::data_sources::reference_library::ReferenceLibrary>,
     config: &'a Config,
+    library: &'a LibraryStamp,
+    config_hash: &'a str,
     trace_selection: Option<&'a TraceSelection>,
     sink: &'a OutputSink,
     overwrite: bool,
@@ -269,7 +276,11 @@ impl SearchRun<'_> {
             Some(resolved) => load_resolved(resolved, self.backend, self.save_sidecar, centroiding),
             None => load_index(raw_uri, self.backend, self.save_sidecar, centroiding),
         };
-        let (index, index_source) = loaded.map_err(|e| errors::CliError::Io {
+        let timsquery::LoadedIndex {
+            index,
+            source: index_source,
+            checksum: input_checksum,
+        } = loaded.map_err(|e| errors::CliError::Io {
             source: format!("load_index({raw_uri}): {e}"),
             path: Some(raw_uri.to_string()),
         })?;
@@ -289,7 +300,7 @@ impl SearchRun<'_> {
         if let Some(first) = index.dropped_cycles().first() {
             println!(
                 "WARNING: dropped {} incomplete acquisition cycle(s); first at frame {}, {:.2} s \
-                 (details in performance_report.json / run_report.json)",
+                 (details in summary.json / run_report.json)",
                 index.dropped_cycles().len(),
                 first.first_frame,
                 first.rt_seconds,
@@ -347,12 +358,21 @@ impl SearchRun<'_> {
                 .as_ref()
                 .is_some_and(|diagnostics| diagnostics.phase1_candidates),
         };
+        let input_uri = absolute_uri(raw_uri)?;
+        let input = RunInput {
+            run_name: &file_stem,
+            input_uri: &input_uri,
+            input_checksum: &input_checksum,
+            library: self.library,
+            config_hash: self.config_hash,
+        };
         let report = processing::run_pipeline(
             self.speclib,
             self.calib_lib,
             &pipeline,
             load_index_ms,
             &options,
+            &input,
         )
         .map_err(|e| errors::CliError::DataReading {
             source: format!("{}", e),
@@ -459,6 +479,37 @@ fn reload_library(
             })?;
     step.finish_with(format_args!("{} entries", library.len()));
     Ok(library)
+}
+
+/// Fingerprint the library as loaded, for every run searched against it.
+fn stamp_library(
+    library_uri: Option<String>,
+    policy: timsseek::LoadPolicy,
+    library: &timsseek::data_sources::reference_library::ReferenceLibrary,
+) -> Result<LibraryStamp, errors::CliError> {
+    let step = TimedStep::begin("Fingerprinting speclib");
+    let stamp = LibraryStamp::new(library_uri, policy, library).map_err(|error| {
+        errors::CliError::DataReading {
+            source: format!("fingerprint the library: {error}"),
+        }
+    })?;
+    step.finish();
+    Ok(stamp)
+}
+
+/// A local path made absolute, so `summary.json` names the file wherever it
+/// is read from; a remote URI as given.
+fn absolute_uri(uri: &str) -> Result<String, errors::CliError> {
+    let uri = expand_local_uri(uri);
+    if is_remote_uri(&uri) {
+        return Ok(uri);
+    }
+    std::path::absolute(&uri)
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| errors::CliError::Io {
+            source: format!("resolve an absolute path: {error}"),
+            path: Some(uri.clone()),
+        })
 }
 
 /// The traced precursors, resolved against the library they will be traced in.
@@ -649,6 +700,12 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         ))
         .as_millis() as u64;
     alloc_track::snap!("Loading speclib");
+    let library_uri = match &validated.library {
+        LibrarySource::File(uri) => Some(absolute_uri(uri)?),
+        LibrarySource::Build { out, .. } => Some(absolute_uri(&out.to_string_lossy())?),
+        LibrarySource::Fasta(_) => None,
+    };
+    let mut library_stamp = stamp_library(library_uri.clone(), load_policy, &speclib)?;
 
     let (mut calib_lib, _calib_td, load_calib_lib_ms, calib_lib_path) =
         match &validated.calib_lib_uri {
@@ -742,13 +799,21 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 calib_lib = Some(reload_library(calib_path, load_policy)?);
             }
             trace_selection = read_trace_selection(&config, &speclib)?;
+            library_stamp = stamp_library(library_uri.clone(), load_policy, &speclib)?;
         }
+        let config_hash = run_summary::config_hash(&config, args.max_qvalue).map_err(|error| {
+            errors::CliError::ParseError {
+                msg: format!("serialize the resolved config: {error}"),
+            }
+        })?;
         let search_run = SearchRun {
             backend: &backend,
             save_sidecar: save_sidecar_flag,
             speclib: &speclib,
             calib_lib: calib_lib.as_ref(),
             config: &config,
+            library: &library_stamp,
+            config_hash: &config_hash,
             trace_selection: trace_selection.as_ref(),
             sink: &sink,
             overwrite: validated.overwrite,
@@ -802,7 +867,10 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                     file_start.elapsed()
                 );
                 successful_files.push(raw_uri.clone());
-                let mut outputs = vec![format!("{sample_dest}/{}", artifacts::RESULTS_PARQUET)];
+                let mut outputs = vec![
+                    format!("{sample_dest}/{}", artifacts::RESULTS_PARQUET),
+                    format!("{sample_dest}/{}", artifacts::SUMMARY_JSON),
+                ];
                 if !args.no_feature_stats {
                     outputs.push(format!("{sample_dest}/{}", artifacts::FEATURE_STATS_TSV));
                     outputs.push(format!(

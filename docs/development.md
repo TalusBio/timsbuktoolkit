@@ -113,6 +113,40 @@ coverage, precursor-isotope method/reasons, fragment-isotope availability, and
 `decoys` (requested policy, resolved strategy, reason, stored-decoy count).
 Per-file `pipeline.raw_scores` records whether raw scoring was used.
 
+Each sample directory holds a `summary.json` describing that one run, against
+the library it was actually searched with:
+
+- identity: `run_name` (the sample directory), `input_uri`, `input_checksum`
+  and `input_checksum_kind`, `acquisition_kind` (`diaPASEF`, `DIA`,
+  `staggered DIA`), `faims_present`, `cycle_count`, `rt_range_seconds`,
+  `dropped_cycles`, `timsseek_version`, `timsseek_git_sha` (null outside a git
+  checkout) and `config_hash` (SHA-256 of the resolved config and
+  `--max-qvalue`);
+- library: `library_uri` (null for a library predicted in memory),
+  `load_policy`, `precursor_mz_range`, `library_fingerprint`,
+  `entry_key_fingerprint` and `key_source`;
+- `score_kind` (`raw` or `rescored`), and per kind `counts`, `skips` and
+  `timings_ms`. Counts are split by label: `targets_scored`/`decoys_scored`,
+  `targets_written`/`decoys_written`, and for rescored runs
+  `targets_after_competition`/`decoys_after_competition`. Raw scores carry no
+  fields for the stages they skip.
+
+`input_checksum` is the SHA-256 of the raw files the reader reads (manifest
+members framed by name and length, or the single file); a raw build records it
+in the `.idx` it saves, so a cached index reports it as `raw`. An index cached
+before that reports a hash of its decoded peaks as `index`, which is not
+comparable with a `raw` one.
+
+`library_fingerprint` is a SHA-256 over the library as searched: a header (RT
+axis, decoy strategy, isotopes, row count, library RT extent), then every row
+and fragment in search order, floats as bits. It identifies what was searched, not the file:
+the same entries from another format, decoy policy or precursor filter hash
+differently. `entry_key_fingerprint` hashes the rows' entry keys alone, which
+are the mzSpecLib `<Spectrum=N>` keys (`key_source.kind = spectrum_keys`) or,
+for other formats, row positions (`ordinals`): SHA-256 of the tag
+`timsseek-entry-keys-v1\0`, then each key as a little-endian `u64` in search
+order.
+
 
 Programmatic `TargetTable::Str` accepts an optional intensity sidecar. Scoring
 assigns unique packed unknown keys (currently at most 255 peaks per entry),

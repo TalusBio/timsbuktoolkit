@@ -49,7 +49,9 @@ use crate::uri::{
 static READERS: LazyLock<ReaderRegistry> = LazyLock::new(ReaderRegistry::with_builtins);
 
 /// A built index plus provenance: which reader built it, and whether that reader
-/// caches to `.idx` (so callers can decide whether to persist a sidecar).
+/// caches to `.idx` (so callers can decide whether to persist a sidecar). The
+/// index carries the SHA-256 of the files it was read from
+/// ([`IndexedTimstofPeaks::raw_checksum`]).
 pub struct RawRead {
     pub index: IndexedTimstofPeaks,
     pub reader_name: &'static str,
@@ -188,7 +190,9 @@ impl RawInput {
             }
             None => stage(backend, &source, &manifest)?,
         };
-        let index = reader.read(staged.source(), cfg)?;
+        let raw_checksum = staged.sha256()?;
+        let mut index = reader.read(staged.source(), cfg)?;
+        index.record_raw_checksum(raw_checksum);
         Ok(RawRead {
             index,
             reader_name: reader.name(),
@@ -290,6 +294,62 @@ mod tests {
             .unwrap();
         assert_eq!(read.reader_name, "mzdata");
         assert_eq!(read.index.fragmented_range(), range);
+    }
+
+    /// The checksum names the bytes read, not where they were read from: a
+    /// file read in place and the same file fetched from a store hash alike,
+    /// to the SHA-256 of the file.
+    #[test]
+    fn a_raw_read_records_the_checksum_of_the_file_it_read() {
+        use sha2::{
+            Digest,
+            Sha256,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mzml = dir.path().join("run.mzML");
+        let bytes = synthetic_mzml::synthetic_dia_mzml();
+        std::fs::write(&mzml, &bytes).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+
+        let cfg = IndexingCentroidingConfig::default();
+        let in_place = RawInput::from_uri(mzml.to_str().unwrap())
+            .unwrap()
+            .read(&backend(), &cfg)
+            .unwrap();
+        let fetched = remote(&mzml).read(&backend(), &cfg).unwrap();
+        assert_eq!(in_place.index.raw_checksum(), Some(expected.as_str()));
+        assert_eq!(fetched.index.raw_checksum(), Some(expected.as_str()));
+    }
+
+    /// A `.d` hashes its manifest members by name, so the same bytes under a
+    /// different member name, or a member the reader never reads, change it
+    /// or leave it alone accordingly.
+    #[test]
+    fn a_directory_checksum_covers_the_members_by_name() {
+        let checksum = |files: &[(&str, &[u8])]| {
+            let dir = tempfile::tempdir().unwrap();
+            let dotd = dir.path().join("run.d");
+            std::fs::create_dir(&dotd).unwrap();
+            for (name, bytes) in files {
+                std::fs::write(dotd.join(name), bytes).unwrap();
+            }
+            let input = RawInput::from_uri(dotd.to_str().unwrap()).unwrap();
+            let (reader, entry) = input.reader().unwrap();
+            let manifest = reader.manifest(&entry);
+            stage(&backend(), &input.source, &manifest)
+                .unwrap()
+                .sha256()
+                .unwrap()
+        };
+        let base = checksum(&[("analysis.tdf", b"a"), ("analysis.tdf_bin", b"b")]);
+        let unread = checksum(&[
+            ("analysis.tdf", b"a"),
+            ("analysis.tdf_bin", b"b"),
+            ("notes.txt", b"c"),
+        ]);
+        let swapped = checksum(&[("analysis.tdf", b"b"), ("analysis.tdf_bin", b"a")]);
+        assert_eq!(base, unread);
+        assert_ne!(base, swapped);
     }
 
     #[test]

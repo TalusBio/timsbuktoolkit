@@ -53,6 +53,7 @@ pub use timings::{
     RunReport,
     RunStatus,
     ScoreTimings,
+    TargetDecoyCounts,
 };
 
 pub const NUM_MS2_IONS: usize = 7;

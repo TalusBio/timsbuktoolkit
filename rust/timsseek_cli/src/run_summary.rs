@@ -1,0 +1,642 @@
+//! `summary.json`: one per searched run. What was searched (the input, the
+//! library as searched, the build and config), what came out (counts and
+//! skips), and how long each stage took.
+
+use std::path::Path;
+
+use serde::Serialize;
+use sha2::{
+    Digest,
+    Sha256,
+};
+use timscentroid::MobilityKind;
+use timscentroid::cycles::DroppedCycle;
+use timscentroid::dimension::FAIMS_CV_LABEL;
+use timscentroid::geometry::{
+    QuadrupoleIsolationScheme,
+    RingShape,
+};
+use timscentroid::rt_mapping::{
+    MS1CycleIndex,
+    RTIndex,
+    WindowCycleIndex,
+};
+use timsquery::models::PrecursorFilter;
+use timsquery::{
+    IndexedTimstofPeaks,
+    InputChecksum,
+};
+use timsseek::ReferenceLibrary;
+use timsseek::errors::TimsSeekError;
+use timsseek::scoring::{
+    PipelineReport,
+    SkipCounts,
+    TargetDecoyCounts,
+};
+
+use crate::artifacts::SUMMARY_JSON;
+use crate::library_fingerprint::LibraryFingerprint;
+
+/// The library a run searched, stamped once per load: a reload under a wider
+/// precursor filter is a different library and gets its own stamp.
+#[derive(Debug, Serialize)]
+pub(crate) struct LibraryStamp {
+    /// `None` for a library predicted in memory, which has no file.
+    library_uri: Option<String>,
+    load_policy: timsseek::LoadPolicy,
+    /// The inclusive precursor m/z range rows were read through; `None` when
+    /// read unfiltered. Not part of `load_policy`'s serialized form.
+    precursor_mz_range: Option<[f64; 2]>,
+    #[serde(flatten)]
+    fingerprint: LibraryFingerprint,
+}
+
+impl LibraryStamp {
+    /// # Errors
+    /// A row that fails to serialize into the fingerprint.
+    pub(crate) fn new(
+        library_uri: Option<String>,
+        load_policy: timsseek::LoadPolicy,
+        library: &ReferenceLibrary,
+    ) -> Result<Self, serde_json::Error> {
+        let precursor_mz_range = match load_policy.precursor {
+            PrecursorFilter::Unrestricted => None,
+            PrecursorFilter::Within(range) => Some([range.start(), range.end()]),
+        };
+        Ok(Self {
+            library_uri,
+            load_policy,
+            precursor_mz_range,
+            fingerprint: LibraryFingerprint::of(library)?,
+        })
+    }
+}
+
+/// What a run was asked to search, known before it is scored.
+pub(crate) struct RunInput<'a> {
+    pub run_name: &'a str,
+    pub input_uri: &'a str,
+    pub input_checksum: &'a InputChecksum,
+    pub library: &'a LibraryStamp,
+    pub config_hash: &'a str,
+}
+
+/// SHA-256 (hex) of the resolved config and the q-value cut, the two
+/// settings that decide a run's output beyond its input and library.
+///
+/// # Errors
+/// A config that fails to serialize.
+pub(crate) fn config_hash(
+    config: &crate::config::Config,
+    max_qvalue: f32,
+) -> Result<String, serde_json::Error> {
+    let bytes = serde_json::to_vec(&(config, max_qvalue))?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+impl RunInput<'_> {
+    /// Write `summary.json` into `output_dir`.
+    ///
+    /// # Errors
+    /// A failed serialization or write.
+    pub(crate) fn write(
+        &self,
+        index: &IndexedTimstofPeaks,
+        report: &PipelineReport,
+        output_dir: &Path,
+    ) -> Result<(), TimsSeekError> {
+        let (input_checksum, input_checksum_kind) = match self.input_checksum {
+            InputChecksum::Raw(digest) => (digest.as_str(), ChecksumKind::Raw),
+            InputChecksum::Index(digest) => (digest.as_str(), ChecksumKind::Index),
+        };
+        let acquisition = Acquisition::of(index);
+        let summary = RunSummary {
+            run_name: self.run_name,
+            input_uri: self.input_uri,
+            input_checksum,
+            input_checksum_kind,
+            acquisition_kind: acquisition.kind,
+            faims_present: acquisition.faims_present,
+            cycle_count: acquisition.cycle_count,
+            rt_range_seconds: acquisition.rt_range_seconds,
+            dropped_cycles: &report.dropped_cycles,
+            timsseek_version: env!("CARGO_PKG_VERSION"),
+            timsseek_git_sha: option_env!("TIMSSEEK_GIT_SHA"),
+            config_hash: self.config_hash,
+            library: self.library,
+            outcome: Outcome::of(report),
+        };
+        let path = output_dir.join(SUMMARY_JSON);
+        let json =
+            serde_json::to_vec_pretty(&summary).map_err(|error| TimsSeekError::ParseError {
+                msg: format!("serialize {SUMMARY_JSON}: {error}"),
+            })?;
+        std::fs::write(&path, json).map_err(|source| TimsSeekError::Io {
+            source,
+            path: Some(path),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct RunSummary<'a> {
+    run_name: &'a str,
+    input_uri: &'a str,
+    input_checksum: &'a str,
+    input_checksum_kind: ChecksumKind,
+    acquisition_kind: AcquisitionKind,
+    faims_present: bool,
+    cycle_count: u32,
+    rt_range_seconds: [f64; 2],
+    /// Incomplete acquisition cycles dropped while indexing.
+    dropped_cycles: &'a [DroppedCycle],
+    timsseek_version: &'static str,
+    /// `None` for a build outside a git checkout.
+    timsseek_git_sha: Option<&'static str>,
+    config_hash: &'a str,
+    #[serde(flatten)]
+    library: &'a LibraryStamp,
+    #[serde(flatten)]
+    outcome: Outcome<'a>,
+}
+
+/// What [`InputChecksum`] the run's `input_checksum` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ChecksumKind {
+    Raw,
+    Index,
+}
+
+/// The counts, skips and stage timings, shaped by how the run scored: raw
+/// scores skip calibration, competition and rescoring, so they carry no
+/// fields for those stages.
+#[derive(Serialize)]
+#[serde(tag = "score_kind", rename_all = "snake_case")]
+enum Outcome<'a> {
+    Raw {
+        counts: RawCounts,
+        skips: RawSkips<'a>,
+        timings_ms: RawTimings,
+    },
+    Rescored {
+        counts: RescoredCounts,
+        skips: RescoredSkips<'a>,
+        timings_ms: RescoredTimings,
+    },
+}
+
+#[derive(Serialize)]
+struct RawCounts {
+    targets_scored: usize,
+    decoys_scored: usize,
+    targets_written: usize,
+    decoys_written: usize,
+}
+
+#[derive(Serialize)]
+struct RawSkips<'a> {
+    phase3: &'a SkipCounts,
+}
+
+#[derive(Serialize)]
+struct RawTimings {
+    load_index: u64,
+    phase3_extraction_thread: u64,
+    phase3_scoring_thread: u64,
+    phase3_spectral_query_thread: u64,
+    phase3_assembly_thread: u64,
+}
+
+#[derive(Serialize)]
+struct RescoredCounts {
+    phase1_passed_filter: usize,
+    phase1_scored: usize,
+    targets_scored: usize,
+    decoys_scored: usize,
+    targets_after_competition: usize,
+    decoys_after_competition: usize,
+    targets_written: usize,
+    decoys_written: usize,
+    targets_at_1pct_qval: usize,
+    targets_at_5pct_qval: usize,
+    targets_at_10pct_qval: usize,
+}
+
+#[derive(Serialize)]
+struct RescoredSkips<'a> {
+    phase1: &'a SkipCounts,
+    phase3: &'a SkipCounts,
+}
+
+#[derive(Serialize)]
+struct RescoredTimings {
+    load_index: u64,
+    phase1_prescore: u64,
+    phase1_extraction_thread: u64,
+    phase1_scoring_thread: u64,
+    phase2_calibration: u64,
+    phase3_extraction_thread: u64,
+    phase3_scoring_thread: u64,
+    phase3_spectral_query_thread: u64,
+    phase3_assembly_thread: u64,
+    phase4_competition: u64,
+    phase5_rescore: u64,
+    phase6_output: u64,
+}
+
+impl<'a> Outcome<'a> {
+    fn of(report: &'a PipelineReport) -> Self {
+        let PipelineReport {
+            raw_scores,
+            load_index_ms,
+            phase1_prescore_ms,
+            phase1_detail,
+            phase2_calibration_ms,
+            phase3_extraction_thread_ms,
+            phase3_scoring_thread_ms,
+            phase3_spectral_query_thread_ms,
+            phase3_assembly_thread_ms,
+            phase4_competition_ms,
+            phase5_rescore_ms,
+            phase6_output_ms,
+            total_scored,
+            total_after_competition,
+            scored,
+            competed,
+            written,
+            targets_at_1pct_qval,
+            targets_at_5pct_qval,
+            targets_at_10pct_qval,
+            phase3_skips,
+            dropped_cycles: _,
+        } = report;
+        assert_eq!(scored.total(), *total_scored);
+        assert!(written.targets <= scored.targets);
+        assert!(written.decoys <= scored.decoys);
+        if *raw_scores {
+            assert_eq!(written, scored);
+            assert_eq!(*competed, TargetDecoyCounts::default());
+            return Self::Raw {
+                counts: RawCounts {
+                    targets_scored: scored.targets,
+                    decoys_scored: scored.decoys,
+                    targets_written: written.targets,
+                    decoys_written: written.decoys,
+                },
+                skips: RawSkips {
+                    phase3: phase3_skips,
+                },
+                timings_ms: RawTimings {
+                    load_index: *load_index_ms,
+                    phase3_extraction_thread: *phase3_extraction_thread_ms,
+                    phase3_scoring_thread: *phase3_scoring_thread_ms,
+                    phase3_spectral_query_thread: *phase3_spectral_query_thread_ms,
+                    phase3_assembly_thread: *phase3_assembly_thread_ms,
+                },
+            };
+        }
+        assert_eq!(competed.total(), *total_after_competition);
+        assert!(competed.targets <= scored.targets);
+        assert!(competed.decoys <= scored.decoys);
+        assert!(written.targets <= competed.targets);
+        assert!(written.decoys <= competed.decoys);
+        Self::Rescored {
+            counts: RescoredCounts {
+                phase1_passed_filter: phase1_detail.n_passed_filter,
+                phase1_scored: phase1_detail.n_scored,
+                targets_scored: scored.targets,
+                decoys_scored: scored.decoys,
+                targets_after_competition: competed.targets,
+                decoys_after_competition: competed.decoys,
+                targets_written: written.targets,
+                decoys_written: written.decoys,
+                targets_at_1pct_qval: *targets_at_1pct_qval,
+                targets_at_5pct_qval: *targets_at_5pct_qval,
+                targets_at_10pct_qval: *targets_at_10pct_qval,
+            },
+            skips: RescoredSkips {
+                phase1: &phase1_detail.skips,
+                phase3: phase3_skips,
+            },
+            timings_ms: RescoredTimings {
+                load_index: *load_index_ms,
+                phase1_prescore: *phase1_prescore_ms,
+                phase1_extraction_thread: millis(phase1_detail.extraction),
+                phase1_scoring_thread: millis(phase1_detail.scoring),
+                phase2_calibration: *phase2_calibration_ms,
+                phase3_extraction_thread: *phase3_extraction_thread_ms,
+                phase3_scoring_thread: *phase3_scoring_thread_ms,
+                phase3_spectral_query_thread: *phase3_spectral_query_thread_ms,
+                phase3_assembly_thread: *phase3_assembly_thread_ms,
+                phase4_competition: *phase4_competition_ms,
+                phase5_rescore: *phase5_rescore_ms,
+                phase6_output: *phase6_output_ms,
+            },
+        }
+    }
+}
+
+fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).expect("a stage takes under 584 million years")
+}
+
+/// The acquisition facts read off the index.
+struct Acquisition {
+    kind: AcquisitionKind,
+    faims_present: bool,
+    cycle_count: u32,
+    rt_range_seconds: [f64; 2],
+}
+
+impl Acquisition {
+    fn of(index: &IndexedTimstofPeaks) -> Self {
+        let cycle_map = index.ms1_cycle_mapping();
+        let (rt_start_ms, rt_end_ms) = cycle_map.range_milis();
+        let cycle_count = u32::try_from(cycle_map.len()).expect("a cycle count fits u32");
+        let kind = AcquisitionKind::of(index);
+        // The Bruker index reserves cycle zero and leaves its RT at zero.
+        let (cycle_count, rt_start_ms) = match (kind, rt_start_ms) {
+            (AcquisitionKind::DiaPasef, 0) => {
+                assert!(cycle_count > 1, "cycle_count={cycle_count}");
+                let first = cycle_map
+                    .rt_milis_for_index(&MS1CycleIndex::new(1))
+                    .expect("a diaPASEF index has a cycle after the reserved one");
+                (cycle_count - 1, first)
+            }
+            (
+                AcquisitionKind::DiaPasef | AcquisitionKind::Dia | AcquisitionKind::StaggeredDia,
+                _,
+            ) => (cycle_count, rt_start_ms),
+        };
+        assert!(
+            rt_start_ms <= rt_end_ms,
+            "start={rt_start_ms} end={rt_end_ms}"
+        );
+        Self {
+            kind,
+            faims_present: matches!(
+                index.mobility_kind(),
+                MobilityKind::Unsupported(label) if label == FAIMS_CV_LABEL
+            ),
+            cycle_count,
+            rt_range_seconds: [
+                f64::from(rt_start_ms) / 1000.0,
+                f64::from(rt_end_ms) / 1000.0,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+enum AcquisitionKind {
+    #[serde(rename = "diaPASEF")]
+    DiaPasef,
+    #[serde(rename = "DIA")]
+    Dia,
+    #[serde(rename = "staggered DIA")]
+    StaggeredDia,
+}
+
+impl AcquisitionKind {
+    fn of(index: &IndexedTimstofPeaks) -> Self {
+        // mzML uses the same placeholder isolation mobility bounds even when
+        // the scan declares 1/K0. Bruker windows carry calibrated bounds.
+        let mobility_bounded = index
+            .ms2_window_groups()
+            .iter()
+            .flat_map(|(scheme, _)| scheme.shapes())
+            .any(|shape| match shape {
+                RingShape::Aabb { im, mz: _ } => *im != (0.0, 2.0),
+                RingShape::Trapezoid { .. } | RingShape::Polygon(_) => true,
+            });
+        match (index.mobility_kind(), mobility_bounded) {
+            (MobilityKind::Ook0, true) => Self::DiaPasef,
+            (MobilityKind::Ook0, false)
+            | (MobilityKind::Absent | MobilityKind::Unsupported(_), true | false) => {
+                if alternates_windows(index) {
+                    Self::StaggeredDia
+                } else {
+                    Self::Dia
+                }
+            }
+        }
+    }
+}
+
+/// Whether the MS2 windows alternate between even and odd cycles, the way a
+/// staggered DIA scheme does: every window keeps an even/odd pattern, and a
+/// window only in even cycles overlaps one only in odd cycles in m/z. Needs
+/// two full repetitions; the last cycle may be missing windows it should have,
+/// never carry ones it should not.
+fn alternates_windows(index: &IndexedTimstofPeaks) -> bool {
+    let cycles = u32::try_from(index.ms1_cycle_mapping().len()).expect("a cycle count fits u32");
+    if cycles < 4 {
+        return false;
+    }
+    let last = cycles - 1;
+    let groups = index.ms2_window_groups();
+    let mut even_only = Vec::with_capacity(groups.len());
+    let mut odd_only = Vec::with_capacity(groups.len());
+    for (scheme, window) in groups {
+        let even = window.has_frame(WindowCycleIndex::new(0));
+        let odd = window.has_frame(WindowCycleIndex::new(1));
+        let breaks_pattern = (2..cycles).any(|cycle| {
+            let expected = if cycle.is_multiple_of(2) { even } else { odd };
+            let present = window.has_frame(WindowCycleIndex::new(cycle));
+            if cycle == last && last >= 4 {
+                present && !expected
+            } else {
+                present != expected
+            }
+        });
+        if breaks_pattern {
+            return false;
+        }
+        match (even, odd) {
+            (true, false) => even_only.push(mz_hull(scheme)),
+            (false, true) => odd_only.push(mz_hull(scheme)),
+            (true, true) | (false, false) => {}
+        }
+    }
+    even_only.iter().any(|&(even_lower, even_upper)| {
+        odd_only
+            .iter()
+            .any(|&(odd_lower, odd_upper)| even_lower < odd_upper && odd_lower < even_upper)
+    })
+}
+
+/// The m/z extent of a window's isolation shapes.
+fn mz_hull(scheme: &QuadrupoleIsolationScheme) -> (f64, f64) {
+    let mut hull = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut cover = |mz: f64| {
+        hull = (hull.0.min(mz), hull.1.max(mz));
+    };
+    for shape in scheme.shapes() {
+        match shape {
+            RingShape::Aabb { mz, im: _ } => {
+                cover(mz.0);
+                cover(mz.1);
+            }
+            RingShape::Trapezoid {
+                im: _,
+                mz_lo,
+                mz_hi,
+            } => {
+                cover(mz_lo.0.min(mz_lo.1));
+                cover(mz_hi.0.max(mz_hi.1));
+            }
+            RingShape::Polygon(polygon) => {
+                for point in polygon.exterior() {
+                    cover(point.x);
+                }
+            }
+        }
+    }
+    assert!(hull.0 <= hull.1, "a window has an isolation shape");
+    hull
+}
+
+#[cfg(test)]
+mod tests {
+    use timscentroid::indexing::{
+        IndexedPeak,
+        IndexedPeakGroup,
+    };
+    use timscentroid::rt_mapping::CycleToRTMapping;
+
+    use super::*;
+
+    /// A rescored run reports each count by target and decoy, so a reader
+    /// can tell an empty run from one whose targets all lost competition.
+    #[test]
+    fn rescored_counts_split_targets_and_decoys() {
+        let report = PipelineReport {
+            total_scored: 9,
+            total_after_competition: 5,
+            scored: TargetDecoyCounts {
+                targets: 5,
+                decoys: 4,
+            },
+            competed: TargetDecoyCounts {
+                targets: 3,
+                decoys: 2,
+            },
+            written: TargetDecoyCounts {
+                targets: 2,
+                decoys: 1,
+            },
+            targets_at_1pct_qval: 1,
+            ..PipelineReport::default()
+        };
+        let outcome = serde_json::to_value(Outcome::of(&report)).unwrap();
+        assert_eq!(outcome["score_kind"], "rescored");
+        assert_eq!(
+            outcome["counts"],
+            serde_json::json!({
+                "phase1_passed_filter": 0,
+                "phase1_scored": 0,
+                "targets_scored": 5,
+                "decoys_scored": 4,
+                "targets_after_competition": 3,
+                "decoys_after_competition": 2,
+                "targets_written": 2,
+                "decoys_written": 1,
+                "targets_at_1pct_qval": 1,
+                "targets_at_5pct_qval": 0,
+                "targets_at_10pct_qval": 0,
+            })
+        );
+    }
+
+    /// A DIA run without mobility: one MS2 window group per row of `presence`,
+    /// present in the cycles marked `true`.
+    fn overlapping_dia<const CYCLES: usize, const WINDOWS: usize>(
+        presence: [[bool; CYCLES]; WINDOWS],
+    ) -> IndexedTimstofPeaks {
+        let cycle_count = u32::try_from(CYCLES).unwrap();
+        let cycle_rts = || (1..=cycle_count).map(|cycle| cycle * 100).collect();
+        let (ms1, _) = IndexedPeakGroup::testing_new(
+            vec![IndexedPeak {
+                mz: 500.0,
+                intensity: 1.0,
+                mobility_ook0: Default::default(),
+                cycle_index: MS1CycleIndex::new(0),
+            }],
+            CycleToRTMapping::new(cycle_rts()),
+            4,
+        );
+        let mut ms2 = Vec::with_capacity(WINDOWS);
+        for (window, present) in presence.into_iter().enumerate() {
+            let cycle = present.iter().position(|is_present| *is_present).unwrap();
+            let (peaks, _) = IndexedPeakGroup::testing_new(
+                vec![IndexedPeak {
+                    mz: 300.0,
+                    intensity: 1.0,
+                    mobility_ook0: Default::default(),
+                    cycle_index: WindowCycleIndex::new(u32::try_from(cycle).unwrap()),
+                }],
+                CycleToRTMapping::new(cycle_rts()),
+                4,
+            );
+            let lower = 490.0 + 6.0 * f64::from(u32::try_from(window).unwrap());
+            let isolation =
+                QuadrupoleIsolationScheme::from_xxyy([(lower, lower + 12.0, 0.0, 2.0)].into_iter());
+            ms2.push((isolation, peaks.with_frame_presence(present.to_vec())));
+        }
+        IndexedTimstofPeaks::from_parts(ms1, ms2).with_mobility_kind(MobilityKind::Absent)
+    }
+
+    #[test]
+    fn static_overlapping_windows_are_dia() {
+        let index = overlapping_dia([[true; 4]; 2]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::Dia);
+        let acquisition = Acquisition::of(&index);
+        assert_eq!(acquisition.cycle_count, 4);
+        assert_eq!(acquisition.rt_range_seconds, [0.1, 0.4]);
+        assert!(!acquisition.faims_present);
+    }
+
+    #[test]
+    fn alternating_windows_are_staggered_dia() {
+        let index = overlapping_dia([[true, false, true, false], [false, true, false, true]]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::StaggeredDia);
+    }
+
+    #[test]
+    fn alternating_windows_allow_a_partial_or_empty_last_cycle() {
+        for last_window_present in [true, false] {
+            let index = overlapping_dia([
+                [true, false, true, false, last_window_present],
+                [true, false, true, false, false],
+                [false, true, false, true, false],
+            ]);
+            assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::StaggeredDia);
+        }
+    }
+
+    /// Two window sets taking turns without overlapping in m/z (here they
+    /// touch at one edge) are two DIA schemes interleaved, not a stagger.
+    /// Nor is a window every other cycle beside one in every cycle: nothing
+    /// alternates with it.
+    #[test]
+    fn alternating_disjoint_windows_are_dia() {
+        let index = overlapping_dia([
+            [true, false, true, false],
+            [true; 4],
+            [false, true, false, true],
+        ]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::Dia);
+        let index = overlapping_dia([[true; 4], [false, true, false, true]]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::Dia);
+    }
+
+    #[test]
+    fn alternating_windows_reject_unexpected_last_cycle_windows() {
+        let index = overlapping_dia([
+            [true, false, true, false, true],
+            [false, true, false, true, true],
+        ]);
+        assert_eq!(AcquisitionKind::of(&index), AcquisitionKind::Dia);
+    }
+}

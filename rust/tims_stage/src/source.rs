@@ -11,6 +11,10 @@ use std::path::{
 };
 
 use http::Uri;
+use sha2::{
+    Digest,
+    Sha256,
+};
 use timscentroid::StorageProvider;
 use timscentroid::reader::{
     Manifest,
@@ -108,6 +112,66 @@ impl StagedBundle {
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
+
+    /// SHA-256 (hex) of the files the reader reads. For a directory entry,
+    /// every required and present optional member in path order, each framed
+    /// by its relative name and byte length; for a file entry, its bytes.
+    /// Placeholders are left out: they are empty when staged and real when
+    /// read in place, and the reader never reads them either way.
+    ///
+    /// # Errors
+    /// A required member that cannot be read, or a member outside the entry.
+    pub fn sha256(&self) -> Result<String, StageError> {
+        let entry = self.src.entry_path();
+        let mut digest = Sha256::new();
+        if !entry.is_dir() {
+            let file = std::fs::File::open(&entry)?;
+            std::io::copy(&mut std::io::BufReader::new(file), &mut digest)?;
+            return Ok(format!("{:x}", digest.finalize()));
+        }
+        let Manifest {
+            entry: manifest_entry,
+            required,
+            optional,
+            placeholders: _,
+        } = &self.manifest;
+        let root = Path::new(manifest_entry.path());
+        let mut members: Vec<(&Uri, Presence)> =
+            Vec::with_capacity(required.len() + optional.len());
+        members.extend(required.iter().map(|uri| (uri, Presence::Required)));
+        members.extend(optional.iter().map(|uri| (uri, Presence::Optional)));
+        members.sort_unstable_by(|(first, _), (second, _)| first.path().cmp(second.path()));
+        for (uri, presence) in members {
+            let name = Path::new(uri.path()).strip_prefix(root).map_err(|_| {
+                StageError::ShapeMismatch(format!("manifest member {uri} is outside {root:?}"))
+            })?;
+            let file = match (std::fs::File::open(entry.join(name)), presence) {
+                (Ok(file), Presence::Required | Presence::Optional) => file,
+                (Err(error), Presence::Optional)
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue;
+                }
+                (Err(error), Presence::Required | Presence::Optional) => {
+                    return Err(StageError::Io(error));
+                }
+            };
+            let name = name.as_os_str().as_encoded_bytes();
+            let name_len = u64::try_from(name.len()).expect("a file name length fits u64");
+            digest.update(name_len.to_le_bytes());
+            digest.update(name);
+            digest.update(file.metadata()?.len().to_le_bytes());
+            std::io::copy(&mut std::io::BufReader::new(file), &mut digest)?;
+        }
+        Ok(format!("{:x}", digest.finalize()))
+    }
+}
+
+/// Whether a manifest member must be there.
+#[derive(Clone, Copy)]
+enum Presence {
+    Required,
+    Optional,
 }
 
 /// Stage the files `manifest` declares out of `source`.

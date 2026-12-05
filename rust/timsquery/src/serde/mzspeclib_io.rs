@@ -299,6 +299,7 @@ fn read_counting_degradation(
     }
     let mut frag_intens: Vec<f32> = Vec::new();
     let mut spectrum_keys = Vec::new();
+    let mut source_spectrum_count: u64 = 0;
     let mut related_keys = HashSet::new();
     let mut degradation = Degradation::default();
     // Read off the header before the iterator takes the parser, which is also
@@ -318,6 +319,7 @@ fn read_counting_degradation(
         .read_into(&mut record)
         .map_err(|e| TargetReadingError::SpeclibParse(e.to_string()))?
     {
+        source_spectrum_count += 1;
         // Outside the acquisition: decided on the record, before its peaks are
         // converted, so a dropped spectrum is never materialized, validated or
         // counted, and its key never reaches the arena.
@@ -383,13 +385,14 @@ fn read_counting_degradation(
     }
 
     if !related_keys.is_empty() {
-        for (row, key) in spectrum_keys.into_iter().enumerate() {
+        for (row, &key) in spectrum_keys.iter().enumerate() {
             if related_keys.contains(&key) && geom.inner.pending_groups[row].is_none() {
                 geom.inner.pending_groups[row] = Some(OwnedSourceId::Numeric(key as u64));
             }
         }
     }
 
+    geom.set_spectrum_keys(spectrum_keys, source_spectrum_count)?;
     let geom = geom.seal(policy.decoys)?;
     degradation.report(geom.n_rows());
 
@@ -2209,6 +2212,44 @@ mod tests {
         assert_eq!(ids, ["p1", "p2"]);
         assert_eq!(geom.scope().filter, filter);
         assert_eq!(geom.scope().rows_dropped, 2);
+    }
+
+    /// A row keeps the `<Spectrum=N>` key it was read under, whatever the
+    /// filter dropped around it, and the key source counts the whole file.
+    #[test]
+    fn rows_keep_their_spectrum_keys_through_the_filter() {
+        let (_dir, path) = precursor_library(&[(300.0, 2), (500.0, 2), (900.0, 2), (1300.0, 2)]);
+        let filter = crate::models::PrecursorFilter::padded(fragmented(400.0, 1200.0), 0.0, 0.0, 3);
+        let table = read_filtered(&path, filter);
+        let (_, geom) = ids_and_sidecar(&table);
+        let keys: Vec<u64> = geom.rows().map(|row| geom.entry_key(row)).collect();
+        assert_eq!(keys, [2, 3]);
+        assert_eq!(
+            geom.key_source(),
+            crate::models::KeySource::SpectrumKeys { count: 4 }
+        );
+    }
+
+    /// Two entries under one key would join as one entry across runs.
+    #[test]
+    fn a_repeated_spectrum_key_is_an_error() {
+        let (_dir, path) = precursor_library(&[(500.0, 2), (600.0, 2)]);
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("<Spectrum=2>", "<Spectrum=1>");
+        std::fs::write(&path, text).unwrap();
+        let error = read_mzspeclib_library_file(&path, LoadPolicy::default())
+            .err()
+            .expect("a repeated key fails the load");
+        assert!(
+            matches!(
+                error,
+                TargetReadingError::Build(crate::models::TargetBuildError::DuplicateSpectrumKey {
+                    key: 1
+                })
+            ),
+            "{error:?}"
+        );
     }
 
     /// A row just past the edge is dropped by the bare range and kept once the

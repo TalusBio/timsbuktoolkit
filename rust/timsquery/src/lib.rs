@@ -68,7 +68,9 @@ pub mod ion {
 pub use ion::IonAnnot;
 
 pub use crate::serde::index_serde::{
+    InputChecksum,
     LoadIndexError,
+    LoadedIndex,
     load_index,
     load_resolved,
 };
