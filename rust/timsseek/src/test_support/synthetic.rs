@@ -26,6 +26,7 @@ use crate::rt_calibration::{
     DerivationParams,
     ErrorStats,
 };
+use crate::scoring::QueryBounds;
 use crate::scoring::pipeline::Scorer;
 use crate::{
     ExpectedIntensity,
@@ -180,7 +181,6 @@ impl SyntheticRun {
         let index = build_index(&mut rng, &library, &elutions);
         let scorer = Scorer {
             index,
-            broad_tolerance: broad_tolerance(),
             fragmented_range: TupleRange::try_new(WINDOWS[0].0, WINDOWS[3].1)
                 .expect("windows span a valid range"),
             denoise_traces: crate::scoring::apex_finding::DEFAULT_DENOISE_TRACES,
@@ -235,7 +235,8 @@ impl SyntheticRun {
         let rt_seconds: Vec<f32> = (0..64).map(|_| (rng.normal() * 1.5) as f32).collect();
         CalibrationResult::from_measurements(
             state,
-            &self.scorer.broad_tolerance,
+            &broad_tolerance(),
+            self.scorer.index.ms1_cycle_mapping(),
             [&mz_ppm, &mz_ppm],
             ErrorStats::from_slice(&mobility_pct),
             ErrorStats::from_slice(&rt_seconds),
@@ -243,6 +244,13 @@ impl SyntheticRun {
         )
         .with_rt_axis(geom.rt_axis())
         .with_poisson_gain(Some(4.0))
+    }
+
+    /// Calibrant-search and raw-search bounds: [`broad_tolerance`] over the
+    /// whole run.
+    #[must_use]
+    pub fn broad_bounds(&self) -> QueryBounds {
+        QueryBounds::broad(&broad_tolerance(), self.scorer.index.ms1_cycle_mapping())
     }
 }
 

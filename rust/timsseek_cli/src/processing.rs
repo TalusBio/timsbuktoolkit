@@ -11,9 +11,12 @@ use crate::mem_log::{
 };
 use crate::run_summary::RunInput;
 use indicatif::ProgressIterator;
-use timsquery::IndexedTimstofPeaks;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
 use timsquery::models::tolerance::MzTolerance;
+use timsquery::{
+    IndexedTimstofPeaks,
+    Tolerance,
+};
 use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::errors::TimsSeekError;
 use timsseek::ml::qvalues::{
@@ -43,6 +46,7 @@ use timsseek::scoring::{
     CalibrationConfig,
     CompetedCandidate,
     PipelineReport,
+    QueryBounds,
     ScoreTimings,
     ScoredCandidate,
     SkipCounts,
@@ -137,6 +141,7 @@ fn write_feature_stats_sidecar(
 fn execute_raw_pipeline<I: ScorerQueriable>(
     library: &ReferenceLibrary,
     pipeline: &Scorer<I>,
+    broad: &QueryBounds,
     options: &PipelineOptions<'_>,
     mut trace: Option<PrecursorTrace<'_>>,
 ) -> Result<PipelineReport, TimsSeekError> {
@@ -156,10 +161,11 @@ fn execute_raw_pipeline<I: ScorerQueriable>(
         ..Default::default()
     };
     let mut timings = ScoreTimings::default();
-    let shadow = pipeline.prepare_shadows(None)?;
+    let shadow = pipeline.prepare_shadows(broad)?;
     let mut shadow_rows = shadow.as_ref().map(|_| Vec::default());
     let mut batch_scorer = pipeline.batch_scorer(
         library,
+        broad,
         None,
         trace.as_ref().map(|trace| &trace.phase3),
         shadow.as_ref(),
@@ -209,6 +215,9 @@ pub struct PipelineOptions<'a> {
     pub chunk_size: usize,
     pub output: &'a OutputConfig,
     pub max_qvalue: f32,
+    /// The configured `[analysis] tolerance`: calibrant search, the raw path and
+    /// the calibration fallback search with it.
+    pub tolerance: &'a Tolerance,
     pub calibration: &'a CalibrationConfig,
     pub no_feature_stats: bool,
     pub rescore_model: RescoreModel,
@@ -245,17 +254,19 @@ where
         + alloc_track::HeapSize,
 {
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
+    let broad = QueryBounds::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
     if !matches!(
         speclib.geometry().capabilities().decoys,
         timsquery::models::capabilities::DecoyStrategy::MassShift { .. }
     ) && speclib.geometry().n_stored_decoys() == 0
     {
-        return execute_raw_pipeline(speclib, pipeline, options, trace);
+        return execute_raw_pipeline(speclib, pipeline, &broad, options, trace);
     }
     let PipelineOptions {
         chunk_size,
         output: out_path,
         max_qvalue,
+        tolerance,
         calibration: calib_config,
         no_feature_stats,
         rescore_model,
@@ -293,6 +304,7 @@ where
     let (calibrants, phase1_timings, mut calib_dash_state) = phase1_prescore(
         phase1_lib,
         pipeline,
+        &broad,
         chunk_size,
         calib_config,
         main_lookup.as_ref(),
@@ -333,6 +345,7 @@ where
             phase1_lib,
             main_lookup.as_ref(),
             pipeline,
+            tolerance,
             calib_config,
         ) {
             Ok(calib) => {
@@ -341,7 +354,7 @@ where
             }
             Err(e) => {
                 tracing::error!("Calibration failed: {:?}. Using fallback.", e);
-                CalibrationResult::fallback(pipeline)
+                CalibrationResult::fallback(tolerance, pipeline.index.ms1_cycle_mapping())
             }
         }
     };
@@ -394,7 +407,7 @@ where
 
     calib_dash_hook::show_final(&mut calib_dash_state, &calibration);
 
-    let shadow = pipeline.prepare_shadows(Some(&calibration))?;
+    let shadow = pipeline.prepare_shadows(calibration.bounds())?;
 
     // === PHASE 3: Narrow scoring with calibrated tolerances ===
     info!("Phase 3: Scoring with calibrated extraction...");
@@ -616,7 +629,8 @@ fn phase3_score<I: ScorerQueriable>(
 
     let mut batch_scorer = pipeline.batch_scorer(
         speclib,
-        Some(calibration),
+        calibration.bounds(),
+        calibration.poisson_gain(),
         trace.map(|trace| &trace.phase3),
         shadow,
     );

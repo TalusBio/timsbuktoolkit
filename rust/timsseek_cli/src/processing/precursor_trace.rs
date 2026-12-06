@@ -692,13 +692,16 @@ mod tests {
         let mut trace = PrecursorTrace::new(&selection);
         let scorer = Scorer {
             index: EmptyIndex(CycleToRTMapping::new(vec![0, 1_000])),
-            broad_tolerance: Default::default(),
             fragmented_range: (400.0, 600.0).try_into().unwrap(),
             denoise_traces: true,
         };
         let batch: Vec<_> = library.geometry().flats().collect();
+        let broad = timsseek::scoring::QueryBounds::broad(
+            &timsquery::Tolerance::default(),
+            scorer.index.ms1_cycle_mapping(),
+        );
         let (scored, _, skips) = scorer
-            .batch_scorer(&library, None, Some(&trace.phase3), None)
+            .batch_scorer(&library, &broad, None, Some(&trace.phase3), None)
             .score(&batch);
         assert!(scored.is_empty());
         assert_eq!(skips.fragments_outside_scan_range, 3);

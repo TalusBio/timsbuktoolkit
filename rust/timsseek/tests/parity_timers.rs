@@ -109,10 +109,17 @@ fn stage_split_timer_bucket_mapping() {
 fn every_bucket_records_time_on_the_synthetic_run() {
     let run = SyntheticRun::build();
     let calibration = run.truth_calibration();
+    let broad = run.broad_bounds();
     let flats: Vec<FlatIdx> = run.library.geometry().flats().collect();
     let (scored, timings, _) = run
         .scorer
-        .batch_scorer(&run.library, Some(&calibration), None, None)
+        .batch_scorer(
+            &run.library,
+            calibration.bounds(),
+            calibration.poisson_gain(),
+            None,
+            None,
+        )
         .score(&flats);
     assert!(!scored.is_empty());
     let ScoreTimings {
@@ -134,7 +141,7 @@ fn every_bucket_records_time_on_the_synthetic_run() {
     let gated = run.scorer.phase1_gate(&run.library, flats, &mut prescore);
     let batch = gated.batches(gated.len()).next().expect("gated slots");
     run.scorer
-        .prescore_batches(&run.library, 100, run.library.rt_range(), None)
+        .prescore_batches(&run.library, &broad, 100, run.library.rt_range(), None)
         .score(batch, &mut prescore);
     assert!(prescore.extraction > Duration::ZERO);
     assert!(prescore.scoring > Duration::ZERO);

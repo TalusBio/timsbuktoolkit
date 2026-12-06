@@ -48,6 +48,7 @@ use timsseek::test_support::kernels::{
 use timsseek::test_support::synthetic::{
     LibraryOptions,
     SyntheticRun,
+    broad_tolerance,
 };
 
 use super::*;
@@ -124,6 +125,43 @@ fn stage_split_parity_e2e() {
         &[0, 2],
     );
     check_golden("e2e_report.json", &report_without_timings(&report), &[]);
+}
+
+/// A row's `calibrated_rt_seconds` is NaN exactly when its primary window is
+/// the full run (raw bounds, or a library without RT under a curve), and
+/// otherwise the curve's prediction at its library RT.
+#[test]
+fn stage_split_parity_calibrated_rt_nan_exactly_on_full_run() {
+    use timsseek::rt_calibration::LibraryRT;
+    use timsseek::scoring::QueryBounds;
+
+    let run = SyntheticRun::build();
+    let calibration = run.truth_calibration();
+    let rt_absent = run.library_with(LibraryOptions {
+        rt: false,
+        ..LibraryOptions::DEFAULT
+    });
+    let score = |library: &ReferenceLibrary, bounds: &QueryBounds| {
+        let flats: Vec<FlatIdx> = library.geometry().flats().collect();
+        let (rows, _, _) = run
+            .scorer
+            .batch_scorer(library, bounds, None, None, None)
+            .score(&flats);
+        assert!(!rows.is_empty());
+        rows.into_iter().map(|row| row.scoring.rt)
+    };
+    for rt in score(&run.library, calibration.bounds()) {
+        let window = calibration
+            .bounds()
+            .primary(Some(LibraryRT(rt.library_rt)))
+            .unwrap();
+        assert_eq!(
+            rt.calibrated_rt_seconds,
+            window.center().expect("a curve window has a center").0
+        );
+    }
+    assert!(score(&run.library, &run.broad_bounds()).all(|rt| rt.calibrated_rt_seconds.is_nan()));
+    assert!(score(&rt_absent, calibration.bounds()).all(|rt| rt.calibrated_rt_seconds.is_nan()));
 }
 
 /// The decoy-free (raw) path over the same run: full-RT scoring, shadows on,
@@ -249,6 +287,7 @@ fn run_e2e_on(
         chunk_size: CHUNK_SIZE,
         output: &output,
         max_qvalue: 1.0,
+        tolerance: &broad_tolerance(),
         calibration: &calibration,
         no_feature_stats: false,
         rescore_model: RescoreModel::default(),
@@ -279,12 +318,20 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
     let library = &run.library;
     let scorer = &run.scorer;
     let config = CalibrationConfig::default();
-    let (calibrants, _, _) =
-        calibration::phase1_prescore(library, scorer, CHUNK_SIZE, &config, None, None, None);
-    let calibration =
-        calibration::calibrate_from_phase1(calibrants, library, None, scorer, &config)
-            .expect("the synthetic run calibrates")
-            .with_rt_axis(library.geometry().rt_axis());
+    let broad = run.broad_bounds();
+    let (calibrants, _, _) = calibration::phase1_prescore(
+        library, scorer, &broad, CHUNK_SIZE, &config, None, None, None,
+    );
+    let calibration = calibration::calibrate_from_phase1(
+        calibrants,
+        library,
+        None,
+        scorer,
+        &broad_tolerance(),
+        &config,
+    )
+    .expect("the synthetic run calibrates")
+    .with_rt_axis(library.geometry().rt_axis());
     assert!(
         calibration.has_rt_calibration(),
         "the synthetic run fits an RT curve"
@@ -298,7 +345,13 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
         .collect();
     let mut scored = Vec::with_capacity(flats.len());
     let mut skips = SkipCounts::default();
-    let mut batch_scorer = scorer.batch_scorer(library, Some(&calibration), Some(&traces), None);
+    let mut batch_scorer = scorer.batch_scorer(
+        library,
+        calibration.bounds(),
+        calibration.poisson_gain(),
+        Some(&traces),
+        None,
+    );
     for batch in flats.chunks(CHUNK_SIZE) {
         let (rows, _, batch_skips) = batch_scorer.score(batch);
         scored.extend(rows);

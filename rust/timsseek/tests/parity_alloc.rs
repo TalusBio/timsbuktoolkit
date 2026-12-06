@@ -95,6 +95,7 @@ fn stage_split_allocation_baseline() {
 fn measure_all() -> Vec<Row> {
     let run = SyntheticRun::build();
     let calibration = run.truth_calibration();
+    let broad = run.broad_bounds();
     let num_cycles = run.scorer.index.ms1_cycle_mapping().len();
     let flats: Vec<FlatIdx> = run.library.geometry().flats().collect();
     let in_range = run.scorer.count_in_fragmented_range(&run.library);
@@ -115,9 +116,13 @@ fn measure_all() -> Vec<Row> {
     }
 
     // Phase 3, calibrated: warm the worker on every slot, then measure.
-    let mut scorer = run
-        .scorer
-        .batch_scorer(&run.library, Some(&calibration), None, None);
+    let mut scorer = run.scorer.batch_scorer(
+        &run.library,
+        calibration.bounds(),
+        calibration.poisson_gain(),
+        None,
+        None,
+    );
     let (warm, _, _) = scorer.score(&flats);
     let ((scored, _, _), allocated) = measure(|| scorer.score(&flats));
     assert_eq!(warm.len(), scored.len());
@@ -129,7 +134,9 @@ fn measure_all() -> Vec<Row> {
     drop((warm, scored, scorer));
 
     // Phase 3 without calibration (the raw / decoy-free path).
-    let mut scorer = run.scorer.batch_scorer(&run.library, None, None, None);
+    let mut scorer = run
+        .scorer
+        .batch_scorer(&run.library, &broad, None, None, None);
     let (warm, _, _) = scorer.score(&flats);
     let ((scored, _, _), allocated) = measure(|| scorer.score(&flats));
     assert_eq!(warm.len(), scored.len());
@@ -149,7 +156,7 @@ fn measure_all() -> Vec<Row> {
     let gated = run.scorer.phase1_gate(&run.library, flats, &mut timings);
     let mut prescore =
         run.scorer
-            .prescore_batches(&run.library, capacity, run.library.rt_range(), None);
+            .prescore_batches(&run.library, &broad, capacity, run.library.rt_range(), None);
     let batch = gated.batches(gated.len()).next().expect("gated slots");
     let warm = prescore.score(batch, &mut timings);
     let (heaps, allocated) = measure(|| prescore.score(batch, &mut timings));

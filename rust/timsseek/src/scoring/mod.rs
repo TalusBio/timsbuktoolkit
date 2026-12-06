@@ -11,6 +11,7 @@ pub mod phase1_dump;
 pub mod phase1_record;
 pub mod pipeline;
 pub mod plan;
+pub mod query_bounds;
 pub mod results;
 mod scores;
 mod shadow;
@@ -32,6 +33,7 @@ pub use pipeline::{
     Scorer,
     StratifiedCalibrantHeaps,
 };
+pub use query_bounds::QueryBounds;
 pub use results::{
     CompetedCandidate,
     FinalResult,

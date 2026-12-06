@@ -12,7 +12,7 @@
 //! | `fill_main` | `TraceScorer::prepare(Stage::Final)` on the calibrated extraction, smoothing on |
 //! | `find_calibrant`, `find_main` | `TraceScorer::suggest_apex` |
 //! | `measure_apex` | `TraceScorer::apex_evidence` + `TraceScorer::score_at` |
-//! | `spectral_requery` | `Scorer::execute_secondary_query` (recenter, refine, isotope) |
+//! | `spectral_requery` | `QueryBounds::at_apex` + `Scorer::execute_secondary_query` (recenter, refine, isotope) |
 //! | `spectral_blocks` | offsets, relative intensities and secondary lazyscores off the refined collector |
 //! | `project_lanes` | `write_competed_all_row` (the MLP's all-lane row) |
 
@@ -22,7 +22,11 @@ use crate::ml::{
     N_RESCORE_FOLDS,
     RescoreSeedSalt,
 };
-use crate::rt_calibration::CalibrationResult;
+use crate::rt_calibration::{
+    CalibrationResult,
+    ObservedRTSeconds,
+};
+use crate::scoring::QueryBounds;
 use crate::scoring::apex_finding::{
     ApexBlocks,
     ApexLocation,
@@ -42,11 +46,9 @@ use timscentroid::rt_mapping::{
     RTIndex,
 };
 use timsquery::models::FlatIdx;
-use timsquery::models::tolerance::RtTolerance;
 use timsquery::{
     ExtractionQuery,
     ResolvedRt,
-    RtSelection,
     Target,
 };
 
@@ -121,7 +123,13 @@ impl KernelFixture {
         extract_calibrated(&run, &calibration, flat, &mut main);
         let (scored, _, _) = run
             .scorer
-            .batch_scorer(&run.library, Some(&calibration), None, None)
+            .batch_scorer(
+                &run.library,
+                calibration.bounds(),
+                calibration.poisson_gain(),
+                None,
+                None,
+            )
             .score(&[flat]);
         let competed = scored
             .into_iter()
@@ -236,15 +244,12 @@ impl KernelFixture {
     /// Fills the worker's refined (and isotope) collectors.
     pub fn spectral_requery(&mut self) {
         let query = self.run.library.item_at(self.flat);
-        let spectral = self.calibration.get_spectral_tolerance();
-        let isotope = self.calibration.get_isotope_tolerance();
-        self.run.scorer.execute_secondary_query(
-            &query,
-            self.apex.as_ref().expect("measured in new"),
-            &spectral,
-            &isotope,
-            &mut self.main,
-        );
+        let bounds = self.calibration.bounds();
+        let apex = self.apex.as_ref().expect("measured in new");
+        let rt = bounds.at_apex(ObservedRTSeconds(apex.retention_time_ms as f32 / 1000.0));
+        self.run
+            .scorer
+            .execute_secondary_query(&query, rt, bounds, &mut self.main);
     }
 
     /// # Panics
@@ -317,23 +322,7 @@ fn fixed_flat(run: &SyntheticRun) -> FlatIdx {
 }
 
 fn extract_broad(run: &SyntheticRun, flat: FlatIdx, worker: &mut ScoringWorker) {
-    let query = run.library.item_at(flat);
-    let index = &run.scorer.index;
-    let tolerance = &run.scorer.broad_tolerance;
-    let rt = ResolvedRt::from_mapping(
-        RtSelection::FullRun,
-        &tolerance.rt,
-        index.ms1_cycle_mapping(),
-    )
-    .expect("full run resolves");
-    build_extraction_into(
-        &mut worker.extraction,
-        &ExtractionQuery::new(&query, rt),
-        index,
-        &tolerance.peak_tolerance(),
-        Some(TOP_N_FRAGMENTS),
-    )
-    .expect("fixed candidate extracts");
+    extract_within(run, &run.broad_bounds(), flat, worker);
 }
 
 /// The calibrated extraction Phase 3 builds for `flat`.
@@ -343,30 +332,31 @@ fn extract_calibrated(
     flat: FlatIdx,
     worker: &mut ScoringWorker,
 ) {
-    let query = run.library.item_at(flat);
-    let index = &run.scorer.index;
-    let library_rt = query.library_rt().expect("fixture rows carry RT");
-    let observed = calibration
-        .convert_irt(library_rt)
-        .expect("fixed candidate is on the curve");
-    let tolerance =
-        calibration.get_tolerance(query.mono_precursor_mz(), query.mobility_ook0(), library_rt);
+    let rt = extract_within(run, calibration.bounds(), flat, worker);
     assert!(
-        !matches!(tolerance.rt, RtTolerance::Unrestricted),
+        rt.center().is_some(),
         "a calibrated extraction restricts RT"
     );
-    let rt = ResolvedRt::from_mapping(
-        RtSelection::Centered(observed),
-        &tolerance.rt,
-        index.ms1_cycle_mapping(),
-    )
-    .expect("calibrated window resolves");
+}
+
+/// The primary extraction for `flat` within `bounds`; returns its window.
+fn extract_within(
+    run: &SyntheticRun,
+    bounds: &QueryBounds,
+    flat: FlatIdx,
+    worker: &mut ScoringWorker,
+) -> ResolvedRt {
+    let query = run.library.item_at(flat);
+    let rt = bounds
+        .primary(query.library_rt())
+        .expect("fixed candidate's window resolves");
     build_extraction_into(
         &mut worker.extraction,
         &ExtractionQuery::new(&query, rt),
-        index,
-        &tolerance.peak_tolerance(),
+        &run.scorer.index,
+        bounds.peak(),
         Some(TOP_N_FRAGMENTS),
     )
     .expect("fixed candidate extracts");
+    rt
 }

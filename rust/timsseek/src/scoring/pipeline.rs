@@ -28,10 +28,10 @@ use crate::data_sources::reference_library::{
     ScoredIdentity,
 };
 use crate::rt_calibration::{
-    CalibrationResult,
     LibraryRT,
     ObservedRTSeconds,
 };
+use crate::scoring::query_bounds::QueryBounds;
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
     IonAnnot,
@@ -56,11 +56,8 @@ use timsquery::{
     ExtractionQuery,
     KeyLike,
     MzMobilityStatsCollector,
-    PeakTolerance,
     ResolvedRt,
-    RtSelection,
     SpectralCollector,
-    Tolerance,
 };
 
 use super::accumulator::IonSearchAccumulator;
@@ -126,7 +123,9 @@ struct CandidateIdentity {
 
 #[derive(Clone, Copy)]
 struct BatchScoring<'a, 'index> {
-    calibration: Option<&'a CalibrationResult>,
+    bounds: &'a QueryBounds,
+    /// The calibration's Poisson gain; `None` leaves Poisson evidence missing.
+    poisson_gain: Option<f64>,
     shadow: Option<&'a ShadowRun<'index>>,
 }
 
@@ -134,6 +133,7 @@ struct BatchScoring<'a, 'index> {
 pub struct PrescoreBatch<'a, I: ScorerQueriable> {
     scorer: &'a Scorer<I>,
     library: &'a ReferenceLibrary,
+    bounds: &'a QueryBounds,
     capacity_per_band: usize,
     library_rt_range: Option<(f32, f32)>,
     workers: BlockWorkers<ScoringWorker>,
@@ -601,9 +601,6 @@ pub struct Scorer<I: ScorerQueriable> {
     /// Indexed peak data that implements the required query aggregators.
     pub index: I,
 
-    /// Broad tolerance used during the prescore phase.
-    pub broad_tolerance: Tolerance,
-
     /// m/z range where peptides were fragmented.
     /// Queries with precursors outside this range are filtered out.
     pub fragmented_range: TupleRange<f64>,
@@ -692,7 +689,10 @@ impl<I: ScorerQueriable> Scorer<I> {
         out
     }
 
-    /// Performs refined secondary query at detected apex with two-pass strategy.
+    /// Performs refined secondary query at detected apex with two-pass strategy:
+    /// the spectral pass (effective tolerance) recenters mobility for the
+    /// refined and isotope passes (refined tolerance), all in the at-apex
+    /// window `rt` ([`QueryBounds::at_apex`]).
     /// Results populate `worker.inner_collector` and `worker.isotope_collector` in place.
     #[cfg_attr(
         feature = "instrumentation",
@@ -701,29 +701,20 @@ impl<I: ScorerQueriable> Scorer<I> {
     pub(crate) fn execute_secondary_query(
         &self,
         query: &RefQuery<'_>,
-        apex: &ApexBlocks,
-        spectral_tol: &Tolerance,
-        isotope_tol: &Tolerance,
+        rt: ResolvedRt,
+        bounds: &QueryBounds,
         worker: &mut ScoringWorker,
     ) {
-        let apex_rt = RtSelection::Centered(calibrt::ObservedRTSeconds(
-            apex.retention_time_ms as f32 / 1000.0,
-        ));
-        let resolve = |tolerance: &Tolerance| {
-            ResolvedRt::from_mapping(apex_rt, &tolerance.rt, self.index.ms1_cycle_mapping())
-                .expect("detected apex lies inside acquisition")
-        };
-        let spectral_query = ExtractionQuery::new(query, resolve(spectral_tol));
+        let spectral_query = ExtractionQuery::new(query, rt);
         let inner = worker
             .inner_collector
             .get_or_insert_with(|| SpectralCollector::new(&spectral_query));
         inner.reset_with(&spectral_query);
-        self.index.add_query(inner, &spectral_tol.peak_tolerance());
+        self.index.add_query(inner, bounds.peak());
         let mobility = Self::get_mobility(inner);
-        let isotope_query =
-            ExtractionQuery::new(query, resolve(isotope_tol)).with_mobility(mobility as f32);
+        let isotope_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
         inner.reset_with(&isotope_query);
-        self.index.add_query(inner, &isotope_tol.peak_tolerance());
+        self.index.add_query(inner, bounds.refined());
         if !query.scoring_plan().fragment_isotopes().enabled {
             worker.isotope_collector = None;
             return;
@@ -733,7 +724,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             .get_or_insert_with(|| SpectralCollector::new(&isotope_query));
         isotope.reset_with(&isotope_query);
         crate::utils::elution_group_ops::shift_fragment_isotopes(isotope, 1);
-        self.index.add_query(isotope, &isotope_tol.peak_tolerance());
+        self.index.add_query(isotope, bounds.refined());
     }
 
     #[cfg_attr(
@@ -773,88 +764,8 @@ impl<I: ScorerQueriable> Scorer<I> {
 }
 
 impl<I: ScorerQueriable> Scorer<I> {
-    /// Build a chromatogram extraction using calibrated RT and per-query tolerance.
-    /// The speclib is NOT mutated -- CalibrationResult provides the RT conversion.
-    #[cfg_attr(
-        feature = "instrumentation",
-        tracing::instrument(skip_all, level = "trace")
-    )]
-    /// Populate `worker.extraction` with a calibrated-tolerance extraction.
-    /// Reuses the worker's backing `ChromatogramCollector` storage.
-    fn build_calibrated_extraction_into(
-        &self,
-        query: &RefQuery<'_>,
-        identity: CandidateIdentity,
-        calibration: &CalibrationResult,
-        worker: &mut ScoringWorker,
-    ) -> Result<super::apex_finding::CandidateMetadata, SkipReason> {
-        let original_rt = query.library_rt();
-        let calibrated_rt = if !calibration.has_rt_calibration() {
-            None
-        } else {
-            original_rt
-                .map(|rt| {
-                    calibration
-                        .convert_irt(rt)
-                        .map_err(|_| SkipReason::RetentionTimeOutOfBounds)
-                })
-                .transpose()?
-        };
-        if let (Some(original_rt), Some(observed_rt)) = (original_rt, calibrated_rt) {
-            let tolerance = calibration.get_tolerance(
-                query.mono_precursor_mz(),
-                query.mobility_ook0(),
-                original_rt,
-            );
-            let observed_query = ExtractionQuery::new(
-                query,
-                ResolvedRt::from_mapping(
-                    RtSelection::Centered(observed_rt),
-                    &tolerance.rt,
-                    self.index.ms1_cycle_mapping(),
-                )
-                .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?,
-            );
-            super::extraction::build_extraction_into(
-                &mut worker.extraction,
-                &observed_query,
-                &self.index,
-                &tolerance.peak_tolerance(),
-                Some(TOP_N_FRAGMENTS),
-            )?;
-        } else {
-            let tolerance = calibration.unrestricted_rt_tolerance();
-            super::extraction::build_extraction_into(
-                &mut worker.extraction,
-                &ExtractionQuery::new(
-                    query,
-                    ResolvedRt::from_mapping(
-                        RtSelection::FullRun,
-                        &self.broad_tolerance.rt,
-                        self.index.ms1_cycle_mapping(),
-                    )
-                    .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?,
-                ),
-                &self.index,
-                &tolerance.peak_tolerance(),
-                Some(TOP_N_FRAGMENTS),
-            )?;
-        }
-
-        Ok(super::apex_finding::CandidateMetadata {
-            is_target: identity.is_target,
-            charge: query.precursor_charge(),
-            handles: identity.handles,
-            source_id: identity.source_id,
-            library_rt: original_rt.map_or(f32::NAN, |r| r.0),
-            calibrated_rt_seconds: calibrated_rt.map_or(f32::NAN, |r| r.0),
-            ref_mobility_ook0: query.mobility_ook0(),
-            ref_precursor_mz: query.mono_precursor_mz(),
-        })
-    }
-
-    /// Score with calibrated extraction, or full-RT extraction when calibration
-    /// is absent. Both modes share apex scoring and the enabled secondary queries.
+    /// Score one candidate within `batch.bounds`: the primary window (curve or
+    /// full run), apex scoring and the enabled secondary queries.
     #[cfg_attr(
         feature = "instrumentation",
         tracing::instrument(skip_all, level = "trace")
@@ -868,7 +779,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         timings: &mut ScoreTimings,
         mut trace: Option<&mut Phase3Trace>,
     ) -> Result<ScoredCandidate, SkipReason> {
-        let calibration = batch.calibration;
+        let bounds = batch.bounds;
         let flat = identity.flat;
         if TRACE && let Some(trace) = trace.as_deref_mut() {
             trace.stage = Phase3Stage::ExpectedFragments;
@@ -882,41 +793,25 @@ impl<I: ScorerQueriable> Scorer<I> {
         let metadata = timed!(
             timings.extraction,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::extraction").in_scope(|| {
-                match calibration {
-                    Some(calibration) => {
-                        self.build_calibrated_extraction_into(query, identity, calibration, worker)
-                    }
-                    None => {
-                        let tolerance = self.broad_tolerance.clone().with_rt_tolerance(
-                            timsquery::models::tolerance::RtTolerance::Unrestricted,
-                        );
-                        super::extraction::build_extraction_into(
-                            &mut worker.extraction,
-                            &ExtractionQuery::new(
-                                query,
-                                ResolvedRt::from_mapping(
-                                    RtSelection::FullRun,
-                                    &self.broad_tolerance.rt,
-                                    self.index.ms1_cycle_mapping(),
-                                )
-                                .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?,
-                            ),
-                            &self.index,
-                            &tolerance.peak_tolerance(),
-                            Some(TOP_N_FRAGMENTS),
-                        )?;
-                        Ok(super::apex_finding::CandidateMetadata {
-                            is_target: identity.is_target,
-                            charge: query.precursor_charge(),
-                            handles: identity.handles,
-                            source_id: identity.source_id,
-                            library_rt: query.library_rt().map_or(f32::NAN, |r| r.0),
-                            calibrated_rt_seconds: f32::NAN,
-                            ref_mobility_ook0: query.mobility_ook0(),
-                            ref_precursor_mz: query.mono_precursor_mz(),
-                        })
-                    }
-                }
+                let library_rt = query.library_rt();
+                let rt = bounds.primary(library_rt)?;
+                super::extraction::build_extraction_into(
+                    &mut worker.extraction,
+                    &ExtractionQuery::new(query, rt),
+                    &self.index,
+                    bounds.peak(),
+                    Some(TOP_N_FRAGMENTS),
+                )?;
+                Ok::<_, SkipReason>(super::apex_finding::CandidateMetadata {
+                    is_target: identity.is_target,
+                    charge: query.precursor_charge(),
+                    handles: identity.handles,
+                    source_id: identity.source_id,
+                    library_rt: library_rt.map_or(f32::NAN, |r| r.0),
+                    calibrated_rt_seconds: rt.center().map_or(f32::NAN, |r| r.0),
+                    ref_mobility_ook0: query.mobility_ook0(),
+                    ref_precursor_mz: query.mono_precursor_mz(),
+                })
             })
         );
         if TRACE
@@ -955,50 +850,27 @@ impl<I: ScorerQueriable> Scorer<I> {
                         .scorer
                         .find_apex(scoring_ctx, &|idx| self.map_rt_index_to_milis(idx))
                         .map_err(|e| apex_error_to_skip(&e))?;
-                    let poisson = calibration
-                        .and_then(CalibrationResult::poisson_gain)
-                        .map_or(PoissonEvidence::MISSING, |gain| {
-                            compute_poisson_evidence(
-                                &worker.scorer.traces.apex_profile,
-                                apex.joint_apex_cycle,
-                                (apex.counts.rising_cycles, apex.counts.falling_cycles),
-                                &scoring_ctx.chromatograms.fragments,
-                                query.iter_expected_fragments(),
-                                gain,
-                            )
-                        });
+                    let poisson = batch.poisson_gain.map_or(PoissonEvidence::MISSING, |gain| {
+                        compute_poisson_evidence(
+                            &worker.scorer.traces.apex_profile,
+                            apex.joint_apex_cycle,
+                            (apex.counts.rising_cycles, apex.counts.falling_cycles),
+                            &scoring_ctx.chromatograms.fragments,
+                            query.iter_expected_fragments(),
+                            gain,
+                        )
+                    });
                     Ok::<_, SkipReason>((apex, poisson))
                 },
             )
         )?;
 
         timed!(timings.spectral_query, {
-            let spectral_tol = calibration.map_or_else(
-                || {
-                    self.broad_tolerance.clone().with_rt_tolerance(
-                        timsquery::models::tolerance::RtTolerance::Minutes((
-                            0.5 / 60.0,
-                            0.5 / 60.0,
-                        )),
-                    )
-                },
-                CalibrationResult::get_spectral_tolerance,
-            );
-            let isotope_tol = calibration.map_or_else(
-                || spectral_tol.clone(),
-                CalibrationResult::get_isotope_tolerance,
-            );
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::secondary_query").in_scope(
-                || {
-                    self.execute_secondary_query(
-                        query,
-                        &apex_score,
-                        &spectral_tol,
-                        &isotope_tol,
-                        worker,
-                    )
-                },
-            )
+            let rt = bounds.at_apex(ObservedRTSeconds(
+                apex_score.retention_time_ms as f32 / 1000.0,
+            ));
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::secondary_query")
+                .in_scope(|| self.execute_secondary_query(query, rt, bounds, worker))
         });
         let inner_collector = worker.inner_collector.as_ref().expect("set by secondary");
         let isotope_collector = worker.isotope_collector.as_ref();
@@ -1040,11 +912,14 @@ impl<I: ScorerQueriable> Scorer<I> {
         ))
     }
 
-    /// Create a scorer that keeps its scratch across Phase 3 batches.
+    /// Create a scorer that keeps its scratch across Phase 3 batches. Queries
+    /// look within `bounds`; `poisson_gain` (the calibration's) enables Poisson
+    /// evidence.
     pub fn batch_scorer<'a, 'index>(
         &'a self,
         library: &'a ReferenceLibrary,
-        calibration: Option<&'a CalibrationResult>,
+        bounds: &'a QueryBounds,
+        poisson_gain: Option<f64>,
         traces: Option<&'a TraceSlots>,
         shadow: Option<&'a ShadowRun<'index>>,
     ) -> BatchScorer<'a, 'index, I> {
@@ -1052,7 +927,8 @@ impl<I: ScorerQueriable> Scorer<I> {
             scorer: self,
             library,
             batch: BatchScoring {
-                calibration,
+                bounds,
+                poisson_gain,
                 shadow,
             },
             traces,
@@ -1152,38 +1028,23 @@ impl<I: ScorerQueriable> Scorer<I> {
     pub fn prescore(
         &self,
         query: &RefQuery<'_>,
+        bounds: &QueryBounds,
         worker: &mut ScoringWorker,
         timings: &mut PrescoreTimings,
     ) -> Result<(ApexLocation, RankScore), SkipReason> {
-        self.prescore_with_windows(
-            query,
-            worker,
-            timings,
-            self.prescore_rt(),
-            &self.broad_tolerance.peak_tolerance(),
-        )
-    }
-
-    fn prescore_rt(&self) -> Option<ResolvedRt> {
-        ResolvedRt::from_mapping(
-            RtSelection::FullRun,
-            &self.broad_tolerance.rt,
-            self.index.ms1_cycle_mapping(),
-        )
-        .ok()
+        self.prescore_within(query, bounds, worker, timings)
     }
 
     #[cfg_attr(
         feature = "instrumentation",
         tracing::instrument(name = "prescore", skip_all, level = "trace")
     )]
-    fn prescore_with_windows(
+    fn prescore_within(
         &self,
         query: &RefQuery<'_>,
+        bounds: &QueryBounds,
         worker: &mut ScoringWorker,
         timings: &mut PrescoreTimings,
-        rt: Option<ResolvedRt>,
-        peak_tolerance: &PeakTolerance,
     ) -> Result<(ApexLocation, RankScore), SkipReason> {
         gate_expected_fragments(query)?;
 
@@ -1192,9 +1053,9 @@ impl<I: ScorerQueriable> Scorer<I> {
             tracing::span!(tracing::Level::TRACE, "prescore::extraction").in_scope(|| {
                 super::extraction::build_extraction_into(
                     &mut worker.extraction,
-                    &ExtractionQuery::new(query, rt.ok_or(SkipReason::RetentionTimeOutOfBounds)?),
+                    &ExtractionQuery::new(query, bounds.primary(query.library_rt())?),
                     &self.index,
-                    peak_tolerance,
+                    bounds.peak(),
                     Some(TOP_N_FRAGMENTS),
                 )
             })
@@ -1219,25 +1080,6 @@ impl<I: ScorerQueriable> Scorer<I> {
             timings.n_scored += 1;
         }
         result
-    }
-
-    /// Phase 1 batch: prescore all peptides into bounded A/B, library-RT-stratified heaps.
-    #[cfg_attr(
-        feature = "instrumentation",
-        tracing::instrument(skip_all, level = "trace")
-    )]
-    pub fn prescore_partitioned_batch(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: &[FlatIdx],
-        capacity_per_band: usize,
-        library_rt_range: Option<(f32, f32)>,
-        dump: Option<&super::phase1_dump::Phase1Dump>,
-        timings: &mut PrescoreTimings,
-    ) -> StratifiedCalibrantHeaps {
-        let slots = self.phase1_gate(lib, flats.to_vec(), timings);
-        self.prescore_batches(lib, capacity_per_band, library_rt_range, dump)
-            .score(GatedBatch(&slots.0), timings)
     }
 
     /// The Phase-1 slots that pass [`Self::precursor_in_fragmented_range`], in
@@ -1268,11 +1110,13 @@ impl<I: ScorerQueriable> Scorer<I> {
         GatedSlots(gated)
     }
 
-    /// Create a scorer that keeps its scratch across Phase 1 batches; with
+    /// Create a scorer that keeps its scratch across Phase 1 batches, looking
+    /// within `bounds` (calibrant search uses [`QueryBounds::broad`]); with
     /// `dump`, every candidate it scores is also written there.
     pub fn prescore_batches<'a>(
         &'a self,
         library: &'a ReferenceLibrary,
+        bounds: &'a QueryBounds,
         capacity_per_band: usize,
         library_rt_range: Option<(f32, f32)>,
         dump: Option<&'a super::phase1_dump::Phase1Dump>,
@@ -1280,6 +1124,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         PrescoreBatch {
             scorer: self,
             library,
+            bounds,
             capacity_per_band,
             library_rt_range,
             workers: BlockWorkers::new(),
@@ -1353,8 +1198,7 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
         // `GatedBatch` comes from nowhere else.
 
         let num_cycles = scorer.num_cycles();
-        let rt = scorer.prescore_rt();
-        let peak_tolerance = scorer.broad_tolerance.peak_tolerance();
+        let bounds = self.bounds;
         let capacity_per_band = self.capacity_per_band;
         let library_rt_range = self.library_rt_range;
         let dump = self.dump;
@@ -1381,8 +1225,7 @@ impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
                 let mut rows = dump.map(super::phase1_dump::Rows::new);
                 for &flat in chunk {
                     let q = get_item(flat);
-                    let result =
-                        scorer.prescore_with_windows(&q, worker, &mut t, rt, &peak_tolerance);
+                    let result = scorer.prescore_within(&q, bounds, worker, &mut t);
                     if let Some(rows) = rows.as_mut() {
                         rows.push(library, &q, &result, worker, &|idx| {
                             scorer.map_rt_index_to_milis(idx)
@@ -1603,7 +1446,6 @@ mod tests {
         let window = QuadrupoleIsolationScheme::from_xxyy([(440.0, 560.0, 0.0, 2.0)].into_iter());
         Scorer {
             index: timscentroid::IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)]),
-            broad_tolerance: timsquery::Tolerance::default(),
             fragmented_range: (440.0, 560.0).try_into().unwrap(),
             denoise_traces: false,
         }
@@ -1652,7 +1494,13 @@ mod tests {
         );
 
         let flats: Vec<_> = lib.geometry().flats().collect();
-        let (results, _, skips) = scorer.batch_scorer(&lib, None, None, None).score(&flats);
+        let bounds = QueryBounds::broad(
+            &timsquery::Tolerance::default(),
+            scorer.index.ms1_cycle_mapping(),
+        );
+        let (results, _, skips) = scorer
+            .batch_scorer(&lib, &bounds, None, None, None)
+            .score(&flats);
         let out_of_range = usize::try_from(skips.precursor_out_of_fragmented_range).unwrap();
         assert_eq!(in_range, lib.len() - out_of_range);
         assert!(

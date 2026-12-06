@@ -16,6 +16,7 @@ use timsquery::{
     ResolvedRt,
     RtSelection,
     SpectralCollector,
+    Tolerance,
 };
 use timsseek::data_sources::reference_library::{
     MAX_FRAGMENTS,
@@ -52,6 +53,7 @@ use timsseek::scoring::{
     CALIBRANT_RT_BANDS,
     CalibrantCandidate,
     CalibrationConfig,
+    QueryBounds,
     StratifiedCalibrantHeaps,
 };
 use timsseek::{
@@ -623,9 +625,11 @@ pub(super) fn check_rt_scale_compatibility(
     feature = "instrumentation",
     tracing::instrument(skip_all, level = "trace")
 )]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn phase1_prescore<I: ScorerQueriable>(
     speclib: &ReferenceLibrary,
     pipeline: &Scorer<I>,
+    broad: &QueryBounds,
     chunk_size: usize,
     config: &CalibrationConfig,
     main_lookup: Option<&PrecursorFragmentLookup>,
@@ -672,7 +676,8 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
         }
     });
     let mut visited = 0usize;
-    let mut batch_scorer = pipeline.prescore_batches(speclib, capacity_per_band, rt_range, dump);
+    let mut batch_scorer =
+        pipeline.prescore_batches(speclib, broad, capacity_per_band, rt_range, dump);
 
     // Order individual flat indices, not source-order chunks: libraries are
     // commonly ordered by RT, sequence, or decoy variant, and a prefix stop
@@ -727,6 +732,7 @@ pub(super) fn calibrate_from_phase1<I>(
     phase1_lib: &ReferenceLibrary,
     main_lookup: Option<&PrecursorFragmentLookup>,
     pipeline: &Scorer<I>,
+    configured: &Tolerance,
     config: &CalibrationConfig,
 ) -> Result<CalibrationResult, CalibRtError>
 where
@@ -807,13 +813,10 @@ where
     }
 
     // === Step B: Measure m/z and mobility errors at calibrant apexes ===
-    let query_tolerance = pipeline
-        .broad_tolerance
-        .clone()
-        .with_rt_tolerance(RtTolerance::Minutes((
-            config.calibration_query_rt_window_minutes,
-            config.calibration_query_rt_window_minutes,
-        )));
+    let query_tolerance = configured.clone().with_rt_tolerance(RtTolerance::Minutes((
+        config.calibration_query_rt_window_minutes,
+        config.calibration_query_rt_window_minutes,
+    )));
 
     let mut mz_samples = MzErrorSamples::default();
     let mut mobility_errors_pct: Vec<f32> = Vec::with_capacity(candidates.len());
@@ -898,7 +901,8 @@ where
     );
     Ok(CalibrationResult::from_measurements(
         cal_state,
-        &pipeline.broad_tolerance,
+        configured,
+        cycle_mapping,
         [ms1_samples, ms2_samples],
         ErrorStats::from_slice(&mobility_errors_pct),
         ErrorStats::from_slice(&rt_residuals_seconds),
@@ -1193,11 +1197,34 @@ mod tests {
                     if cycle == 10 { 150.0 } else { 0.0 }
                 }),
             },
-            broad_tolerance: timsquery::Tolerance::default(),
             fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
             denoise_traces: false,
         };
         (library, pipeline)
+    }
+
+    fn broad_bounds(pipeline: &Scorer<TestIndex>) -> QueryBounds {
+        use timsseek::traits::MappableRTCycles;
+        QueryBounds::broad(
+            &timsquery::Tolerance::default(),
+            pipeline.index.ms1_cycle_mapping(),
+        )
+    }
+
+    /// Gate `flats` and prescore them as one batch into heaps of two per band.
+    fn prescore_slots(
+        pipeline: &Scorer<TestIndex>,
+        library: &ReferenceLibrary,
+        bounds: &QueryBounds,
+        flats: Vec<FlatIdx>,
+        dump: Option<&timsseek::scoring::phase1_dump::Phase1Dump>,
+    ) -> StratifiedCalibrantHeaps {
+        let mut timings = timsseek::scoring::PrescoreTimings::default();
+        let gated = pipeline.phase1_gate(library, flats, &mut timings);
+        let batch = gated.batches(gated.len()).next().expect("gated slots");
+        pipeline
+            .prescore_batches(library, bounds, 2, library.rt_range(), dump)
+            .score(batch, &mut timings)
     }
 
     #[test]
@@ -1212,24 +1239,18 @@ mod tests {
         let mut flats = library.geometry().flats();
         let broad = flats.next().unwrap();
         let narrow = flats.next().unwrap();
+        let bounds = broad_bounds(&pipeline);
         let mut worker = ScoringWorker::new(21, 1);
         let mut timings = PrescoreTimings::default();
         let (broad_location, _) = pipeline
-            .prescore(&library.item_at(broad), &mut worker, &mut timings)
+            .prescore(&library.item_at(broad), &bounds, &mut worker, &mut timings)
             .unwrap();
         let (narrow_location, _) = pipeline
-            .prescore(&library.item_at(narrow), &mut worker, &mut timings)
+            .prescore(&library.item_at(narrow), &bounds, &mut worker, &mut timings)
             .unwrap();
         assert!(broad_location.profile_value > narrow_location.profile_value);
 
-        let candidates = pipeline.prescore_partitioned_batch(
-            &library,
-            &[broad, narrow],
-            2,
-            library.rt_range(),
-            None,
-            &mut timings,
-        );
+        let candidates = prescore_slots(&pipeline, &library, &bounds, vec![broad, narrow], None);
         let mut heap = CalibrantHeap::new(1);
         assert_eq!(candidates.iter().count(), 2);
         for candidate in candidates.into_vec() {
@@ -1240,7 +1261,6 @@ mod tests {
 
     #[test]
     fn phase1_dump_writes_one_row_per_candidate() {
-        use timsseek::scoring::PrescoreTimings;
         use timsseek::scoring::phase1_dump::{
             IDENTITY_COLUMNS,
             Phase1Dump,
@@ -1256,15 +1276,8 @@ mod tests {
         );
         let (library, pipeline) = flat_and_spike_candidates();
         let flats: Vec<_> = library.geometry().flats().collect();
-        let mut timings = PrescoreTimings::default();
-        let heaps = pipeline.prescore_partitioned_batch(
-            &library,
-            &flats,
-            2,
-            library.rt_range(),
-            Some(&dump),
-            &mut timings,
-        );
+        let bounds = broad_bounds(&pipeline);
+        let heaps = prescore_slots(&pipeline, &library, &bounds, flats, Some(&dump));
         dump.finish().unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1328,18 +1341,18 @@ mod tests {
                 frag_intens: Some(vec![1.0]),
             })
             .unwrap();
+            let configured = timsquery::Tolerance {
+                ms1: MzTolerance::Ppm((20.0, 25.0)),
+                ms2: MzTolerance::Ppm((30.0, 35.0)),
+                mobility: MobilityTolerance::Pct((6.0, 7.0)),
+                ..Default::default()
+            };
             let pipeline = Scorer {
                 index: TestIndex {
                     rt: timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 30_000, 60_000]),
                     queries: Default::default(),
                     mobility_kind,
                     fragment_trace: None,
-                },
-                broad_tolerance: timsquery::Tolerance {
-                    ms1: MzTolerance::Ppm((20.0, 25.0)),
-                    ms2: MzTolerance::Ppm((30.0, 35.0)),
-                    mobility: MobilityTolerance::Pct((6.0, 7.0)),
-                    ..Default::default()
                 },
                 fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
                 denoise_traces: true,
@@ -1351,8 +1364,15 @@ mod tests {
                 speclib_index: lib.geometry().flats().next().unwrap(),
             };
             let config = CalibrationConfig::default();
-            let calibration =
-                calibrate_from_phase1(vec![candidate()], &lib, None, &pipeline, &config).unwrap();
+            let calibration = calibrate_from_phase1(
+                vec![candidate()],
+                &lib,
+                None,
+                &pipeline,
+                &configured,
+                &config,
+            )
+            .unwrap();
             assert!(!calibration.has_rt_calibration());
             assert_eq!(calibration.errors().ms1_mz_ppm.n, 6); // Two peaks per isotope (M+0..M+2).
             assert_eq!(calibration.errors().ms2_mz_ppm.n, 3);
@@ -1363,19 +1383,12 @@ mod tests {
             if expected_mobility_count > 0 {
                 assert!((calibration.errors().mobility_pct.mean - 1.0).abs() < 0.01);
             } else {
-                assert_eq!(
-                    calibration.mobility_tolerance(),
-                    &pipeline.broad_tolerance.mobility
-                );
+                assert_eq!(calibration.mobility_tolerance(), &configured.mobility);
             }
-            assert_eq!(
-                calibration.unrestricted_rt_tolerance().rt,
-                RtTolerance::Unrestricted
-            );
             let queries = pipeline.index.queries.lock().unwrap();
             assert_eq!(queries.len(), 1);
             assert_eq!(queries[0].0, 30.0);
-            assert_eq!(queries[0].1, pipeline.broad_tolerance.peak_tolerance());
+            assert_eq!(queries[0].1, configured.peak_tolerance());
             drop(queries);
             // Empty main-library lookup must not suppress auxiliary-library mass calibration.
             let calibration = calibrate_from_phase1(
@@ -1383,6 +1396,7 @@ mod tests {
                 &lib,
                 Some(&Default::default()),
                 &pipeline,
+                &configured,
                 &config,
             )
             .unwrap();
@@ -1391,8 +1405,10 @@ mod tests {
             assert!(!calibration.has_rt_calibration());
             // Prescore actually visits RT-free rows rather than returning early.
             if library_rt.is_none() {
+                use timsseek::traits::MappableRTCycles;
+                let broad = QueryBounds::broad(&configured, pipeline.index.ms1_cycle_mapping());
                 let (_, timings, _) =
-                    phase1_prescore(&lib, &pipeline, 10, &config, None, None, None);
+                    phase1_prescore(&lib, &pipeline, &broad, 10, &config, None, None, None);
                 assert_eq!(timings.n_passed_filter, 1);
                 assert_eq!(pipeline.index.queries.lock().unwrap().len(), 2);
             }

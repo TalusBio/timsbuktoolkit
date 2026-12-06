@@ -154,6 +154,7 @@ mod tests {
         let calibration = CalibrationResult::from_measurements(
             CalibrationState::deferred(10, 3).unwrap(),
             &Tolerance::default(),
+            &timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 600_000]),
             [&[2.0, 3.0], &[-4.0, -2.0]],
             ErrorStats::default(),
             ErrorStats::default(),

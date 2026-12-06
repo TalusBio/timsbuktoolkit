@@ -319,7 +319,6 @@ impl SearchRun<'_> {
 
         let pipeline = Scorer {
             index,
-            broad_tolerance: self.config.analysis.tolerance.clone(),
             fragmented_range,
             denoise_traces: self.config.analysis.denoise_traces,
         };
@@ -347,6 +346,7 @@ impl SearchRun<'_> {
             chunk_size: self.config.analysis.chunk_size,
             output: &file_output_config,
             max_qvalue: self.max_qvalue,
+            tolerance: &self.config.analysis.tolerance,
             calibration: &self.config.calibration,
             no_feature_stats: self.no_feature_stats,
             rescore_model: self.config.analysis.rescore_model,

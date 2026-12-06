@@ -512,7 +512,7 @@ pub struct ToleranceSummary {
     /// Half-width: the tolerance is `±rt_seconds`.
     ///
     /// A *fallback*: Phase 3 prefers the ridge half-width interpolated at each
-    /// query's own library RT (`CalibrationResult::get_tolerance`) and only falls
+    /// query's own library RT (`QueryBounds::primary` in `timsseek`) and only falls
     /// back to this MAD-derived scalar where the ridge has no measurement.
     pub rt_seconds: f64,
     pub n_calibrants: usize,
