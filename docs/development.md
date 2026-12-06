@@ -12,6 +12,34 @@ Reference for working on timsbuktoolkit. All binaries ship `--help` for CLI flag
 
 Run any with `--help` for the full flag list.
 
+## Crates
+
+| Crate | Role |
+|-------|------|
+| `timscentroid` | Raw data: timsTOF `.d` and mzML reading, centroiding, the peak index, cloud reads |
+| `timsquery` | Library targets (the arena), tolerances, extraction queries and collectors over the index |
+| `calibrt` | RT calibration: grid, ridge path, curve, `CalibrationSnapshot` |
+| `micromzpaf` | Packed fragment-ion annotations |
+| `array2d` | Dense 2D arrays (chromatogram storage) |
+| `timsseek` | Search library: reference library, scoring, RT/m/z calibration, rescoring and q-values, Parquet writer |
+| `timsseek_macros` | `#[derive(ScoreBlock)]` for the score blocks' Parquet columns and ML lanes |
+| `timsseek_cli` | `timsseek` binary: config, inputs, phase orchestration, reports, `build-library` |
+| `tims_stage` | S3 input resolution and staging |
+| `timsquery_cli` | `timsquery_cli` binary: low-level queries |
+| `timsquery_viewer` | GUI viewer: extraction, traces and scores per precursor; loads a search's `calibration.json` to project library RT, fits nothing |
+| `apex_sim` | Synthetic extractions for apex-scoring experiments (GUI and bench) |
+| `calib_dash`, `rescore_dash` | Dev-only terminal dashboards for calibration and rescoring (CLI features below) |
+| `alloc_track` | Dev-only counting allocator |
+| `timsquery_pyo3` | Python bindings for `timsquery` |
+
+`timsseek` modules: `data_sources` (the scoring view of a loaded library),
+`models` (expected intensities, decoy marking, load policy), `scoring`
+(extraction, trace scoring and apex pick in `apex_finding`, score `blocks`,
+batch pipeline, shadows, Parquet), `rt_calibration` (`CalibrationResult`,
+`calibration.json`), `ml` (rescoring models, cross-validation, q-values),
+`fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic
+run and kernel seams for the stage-split parity suite; feature `test-support`).
+
 ## Library inputs
 
 `timsquery_cli` uses the shared library reader registry: DIA-NN `.speclib`,
