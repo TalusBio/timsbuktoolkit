@@ -60,6 +60,8 @@ use tracing::{
 };
 
 mod calibration;
+#[cfg(test)]
+mod parity;
 pub(crate) mod precursor_trace;
 
 use precursor_trace::{

@@ -1,0 +1,768 @@
+//! Stage-split parity captures (checkpoint 0a).
+//!
+//! Every later checkpoint of the stage-split refactor must reproduce these
+//! captures on the synthetic run (`timsseek::test_support::synthetic`), or list
+//! each difference as float reordering. They are golden text files under
+//! `tests/parity/`, key columns first, so two checkpoints diff with `diff`. Run
+//! the whole suite with `task parity`.
+//!
+//! Three kinds of capture:
+//!
+//! - `e2e_*`: the production orchestration ([`super::execute_pipeline`]) with
+//!   shadows on, the Phase-1 dump and a precursor trace of every target row;
+//!   `e2e_raw_*` the same for a decoy-free library (the raw path). Their
+//!   outputs are the files a user gets.
+//! - `schema_*`, `lanes_*`: Parquet schemas (supervised and raw) and ordered
+//!   lane names for the fixture library, an RT-absent isotope-disabled one,
+//!   and a decoy-free one.
+//! - the library chain: the same phases called one by one with shadows off, so
+//!   the gate's two delicate boundaries are captured directly: per-slot Phase-3
+//!   outcomes before `IonSearchAccumulator` folds them into counts
+//!   (`slots.tsv`), and the winning slot's `FlatIdx` (as library id + variant)
+//!   before competition discards it (`winners.tsv`, which must hold a
+//!   mass-shift winner). Then the rescore inputs: fold assignment,
+//!   representative projected rows, the dashboard frame and q-values.
+//!
+//! `PARITY_BLESS=1` rewrites the goldens. A mismatch writes `<name>.actual`
+//! next to the golden (gitignored) and fails with the first differing line.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use timsquery::Target;
+use timsquery::models::{
+    FlatIdx,
+    RowIdx,
+};
+use timsseek::ScoringFields;
+use timsseek::ml::RescoreSeedSalt;
+use timsseek::scoring::pipeline::{
+    Phase3Stage,
+    Phase3Trace,
+};
+use timsseek::test_support::kernels::{
+    all_lane_row,
+    fold_assignment,
+};
+use timsseek::test_support::synthetic::{
+    LibraryOptions,
+    SyntheticRun,
+};
+
+use super::*;
+
+const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/parity");
+/// Small batches, so Phase 1 convergence checks and batch boundaries happen.
+const CHUNK_SIZE: usize = 64;
+/// Several threads, so `BlockWorkers` splits batches into blocks.
+const THREADS: usize = 4;
+/// Rows of the projected-row and dashboard-frame captures.
+const REPRESENTATIVE_ROWS: usize = 8;
+
+#[test]
+fn stage_split_parity_e2e() {
+    let run = SyntheticRun::build();
+    let dir = tempfile::tempdir().unwrap();
+    let selection_path = dir.path().join("trace_request.tsv");
+    write_trace_request(&run.library, &selection_path);
+    let selection = precursor_trace::TraceSelection::read(&selection_path, &run.library).unwrap();
+
+    let traced = dir.path().join("traced");
+    let plain = dir.path().join("plain");
+    let report = in_pool(|| run_e2e(&run, &traced, Some(&selection), true));
+    in_pool(|| run_e2e(&run, &plain, None, false));
+
+    let results = decode_results(&traced.join(RESULTS_PARQUET));
+    // Tracing and the dump only record; the scored output must not move.
+    assert_eq!(
+        results,
+        decode_results(&plain.join(RESULTS_PARQUET)),
+        "a traced run must write the same results as an untraced one"
+    );
+    check_golden("e2e_results.tsv", &results, &[0, 1, 2]);
+    let trace = read(&traced.join(crate::artifacts::PRECURSOR_TRACE_TSV));
+    let trace_key = [column(&trace, "library_id"), column(&trace, "variant")];
+    check_golden("e2e_precursor_trace.tsv", &trace, &trace_key);
+    check_golden(
+        "e2e_phase1_candidates.tsv",
+        &sorted_body(&read(&traced.join(PHASE1_CANDIDATES_TSV))),
+        &[0, 1, 2, 3],
+    );
+    check_golden(
+        "e2e_calibration.json",
+        &read(&traced.join("calibration.json")),
+        &[],
+    );
+    check_golden(
+        "e2e_feature_stats.tsv",
+        &read(&traced.join(crate::artifacts::FEATURE_STATS_TSV)),
+        &[0, 3],
+    );
+    check_golden(
+        "e2e_feature_importance.tsv",
+        &read(&traced.join(crate::artifacts::FEATURE_IMPORTANCE_TSV)),
+        &[0, 2],
+    );
+    check_golden("e2e_report.json", &report_without_timings(&report), &[]);
+}
+
+/// The decoy-free (raw) path over the same run: full-RT scoring, shadows on,
+/// no calibration, competition, rescoring or q-values.
+#[test]
+fn stage_split_parity_raw_e2e() {
+    let run = SyntheticRun::build();
+    let library = run.library_with(LibraryOptions {
+        decoys: timsseek::DecoyPolicy::Never,
+        ..LibraryOptions::DEFAULT
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let selection_path = dir.path().join("trace_request.tsv");
+    write_trace_request(&library, &selection_path);
+    let selection = precursor_trace::TraceSelection::read(&selection_path, &library).unwrap();
+    let traced = dir.path().join("traced");
+    let plain = dir.path().join("plain");
+    let report = in_pool(|| run_e2e_on(&library, &run, &traced, Some(&selection), false));
+    in_pool(|| run_e2e_on(&library, &run, &plain, None, false));
+    assert!(report.raw_scores, "a decoy-free library takes the raw path");
+
+    let results = decode_results(&traced.join(RESULTS_PARQUET));
+    assert_eq!(
+        results,
+        decode_results(&plain.join(RESULTS_PARQUET)),
+        "a traced raw run must write the same results as an untraced one"
+    );
+    check_golden("e2e_raw_results.tsv", &results, &[0, 1, 2]);
+    let trace = read(&traced.join(crate::artifacts::PRECURSOR_TRACE_TSV));
+    let trace_key = [column(&trace, "library_id"), column(&trace, "variant")];
+    check_golden("e2e_raw_precursor_trace.tsv", &trace, &trace_key);
+    check_golden("e2e_raw_report.json", &report_without_timings(&report), &[]);
+}
+
+/// Parquet schemas (supervised and raw) and lane names for three library
+/// shapes: the fixture, an RT-absent isotope-disabled one, and a decoy-free
+/// one. Only the empty batch reads the schema, so each is an empty file.
+#[test]
+fn stage_split_parity_schemas() {
+    let run = SyntheticRun::build();
+    let shapes = [
+        ("default", LibraryOptions::DEFAULT),
+        (
+            "rt_absent_isotopes_off",
+            LibraryOptions {
+                rt: false,
+                fragment_isotopes: false,
+                ..LibraryOptions::DEFAULT
+            },
+        ),
+        (
+            "no_decoys",
+            LibraryOptions {
+                decoys: timsseek::DecoyPolicy::Never,
+                ..LibraryOptions::DEFAULT
+            },
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (shape, options) in shapes {
+        let library = run.library_with(options);
+        if shape == "rt_absent_isotopes_off" {
+            assert!(!library.scoring_plan().fragment_isotopes().enabled);
+            assert_eq!(library.geometry().rt_axis(), &timsquery::RtAxis::Absent);
+        }
+        check_golden(
+            &format!("lanes_{shape}.tsv"),
+            &lane_names(&library),
+            &[0, 1],
+        );
+        for mode in ["supervised", "raw"] {
+            let path = dir.path().join(format!("{shape}_{mode}.parquet"));
+            let writer = if mode == "raw" {
+                timsseek::scoring::parquet_writer::ResultParquetWriter::raw(&path, 16, &library)
+            } else {
+                timsseek::scoring::parquet_writer::ResultParquetWriter::new(&path, 16, &library)
+            };
+            writer.unwrap().close().unwrap();
+            check_golden(&format!("schema_{shape}_{mode}.tsv"), &schema(&path), &[0]);
+        }
+    }
+}
+
+#[test]
+fn stage_split_parity_library_chain() {
+    let run = SyntheticRun::build();
+    let captures = in_pool(|| library_chain(&run));
+    for (name, text, key) in captures {
+        check_golden(name, &text, &key);
+    }
+}
+
+fn in_pool<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(THREADS)
+        .build()
+        .unwrap()
+        .install(work)
+}
+
+fn run_e2e(
+    run: &SyntheticRun,
+    out: &Path,
+    selection: Option<&precursor_trace::TraceSelection>,
+    phase1_candidates: bool,
+) -> timsseek::scoring::PipelineReport {
+    run_e2e_on(&run.library, run, out, selection, phase1_candidates)
+}
+
+fn run_e2e_on(
+    library: &ReferenceLibrary,
+    run: &SyntheticRun,
+    out: &Path,
+    selection: Option<&precursor_trace::TraceSelection>,
+    phase1_candidates: bool,
+) -> timsseek::scoring::PipelineReport {
+    std::fs::create_dir_all(out).unwrap();
+    let output = OutputConfig {
+        uri: out.to_str().unwrap().to_owned(),
+    };
+    let calibration = CalibrationConfig::default();
+    let options = PipelineOptions {
+        chunk_size: CHUNK_SIZE,
+        output: &output,
+        max_qvalue: 1.0,
+        calibration: &calibration,
+        no_feature_stats: false,
+        rescore_model: RescoreModel::default(),
+        rescore_seed_salt: RescoreSeedSalt::default(),
+        trace_selection: selection,
+        phase1_candidates,
+    };
+    execute_pipeline(library, None, &run.scorer, &options).unwrap()
+}
+
+/// Every target row, by sequence and charge, so the trace covers every slot.
+fn write_trace_request(library: &ReferenceLibrary, path: &Path) {
+    let geom = library.geometry();
+    let mut text = String::from("modified\tcharge\n");
+    for row in geom.rows() {
+        let peptide = geom
+            .analyte(row)
+            .peptide
+            .known()
+            .expect("fixture rows have peptides");
+        writeln!(text, "{}\t{}", peptide.residues, geom.charge(row)).unwrap();
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// The library chain, shadows off. Returns `(golden name, text, key columns)`.
+fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> {
+    let library = &run.library;
+    let scorer = &run.scorer;
+    let config = CalibrationConfig::default();
+    let (calibrants, _, _) =
+        calibration::phase1_prescore(library, scorer, CHUNK_SIZE, &config, None, None, None);
+    let calibration =
+        calibration::calibrate_from_phase1(calibrants, library, None, scorer, &config)
+            .expect("the synthetic run calibrates")
+            .with_rt_axis(library.geometry().rt_axis());
+    assert!(
+        calibration.has_rt_calibration(),
+        "the synthetic run fits an RT curve"
+    );
+
+    let slots = SlotIndex::new(library);
+    let flats: Vec<FlatIdx> = library.geometry().flats().collect();
+    let traces: HashMap<FlatIdx, std::sync::Mutex<Phase3Trace>> = flats
+        .iter()
+        .map(|&flat| (flat, Default::default()))
+        .collect();
+    let mut scored = Vec::with_capacity(flats.len());
+    let mut skips = SkipCounts::default();
+    for batch in flats.chunks(CHUNK_SIZE) {
+        let (rows, _, batch_skips) =
+            scorer.score_traced_batch(library, batch, Some(&calibration), &traces);
+        scored.extend(rows);
+        skips += batch_skips;
+    }
+    let slots_tsv = slot_outcomes(library, &flats, &traces, &skips);
+    let scored_tsv = scored_rows(library, &slots, &scored);
+
+    let competed = target_decoy_compete(scored, library, None);
+    let winners_tsv = winners(library, &slots, &competed);
+
+    let mut ordered = competed.clone();
+    let folds = fold_assignment(&mut ordered, RescoreSeedSalt::default());
+    let folds_tsv = fold_rows(library, &slots, &ordered, &folds);
+    let projected_tsv = projected_rows(library, &slots, &ordered);
+
+    let (finals, _) = rescore_with(
+        RescoreModel::default(),
+        RescoreSeedSalt::default(),
+        competed,
+        library,
+    )
+    .expect("the synthetic run rescores");
+    let dashboard_tsv = dashboard_frame(library, &slots, &finals);
+    let qvalues_tsv = qvalue_rows(library, &slots, &finals);
+
+    vec![
+        ("slots.tsv", slots_tsv, vec![0, 1]),
+        ("scored.tsv", scored_tsv, vec![0, 1]),
+        ("winners.tsv", winners_tsv, vec![0, 1]),
+        ("folds.tsv", folds_tsv, vec![1, 2]),
+        ("projected_rows.tsv", projected_tsv, vec![0, 1, 2]),
+        ("dashboard_frame.tsv", dashboard_tsv, vec![0, 1, 2]),
+        ("qvalues.tsv", qvalues_tsv, vec![0, 1]),
+    ]
+}
+
+/// Maps a scored row's identity back to the slot it was scored from, and names
+/// a slot by its library id and variant: stable across arena layouts.
+struct SlotIndex {
+    by_identity: HashMap<(RowIdx, bool, u64), FlatIdx>,
+}
+
+impl SlotIndex {
+    fn new(library: &ReferenceLibrary) -> Self {
+        let geom = library.geometry();
+        let mut by_identity = HashMap::with_capacity(library.len());
+        for flat in geom.flats() {
+            let (row, _) = geom.split_flat(flat);
+            let key = (
+                row,
+                geom.is_target(flat),
+                library.item_at(flat).mono_precursor_mz().to_bits(),
+            );
+            assert!(
+                by_identity.insert(key, flat).is_none(),
+                "ambiguous slot identity"
+            );
+        }
+        Self { by_identity }
+    }
+
+    fn flat_of(&self, scoring: &ScoringFields) -> FlatIdx {
+        let id = &scoring.identity;
+        self.by_identity[&(id.row, id.is_target, id.precursor_mz.to_bits())]
+    }
+}
+
+/// `library_id\tvariant`: the slot's stable name.
+fn slot_name(library: &ReferenceLibrary, flat: FlatIdx) -> String {
+    let geom = library.geometry();
+    let (row, variant) = geom.split_flat(flat);
+    format!("{}\t{variant}", geom.output_id(row))
+}
+
+fn stage_name(stage: Phase3Stage) -> &'static str {
+    match stage {
+        Phase3Stage::PrecursorRange => "precursor_range",
+        Phase3Stage::ExpectedFragments => "expected_fragments",
+        Phase3Stage::Extraction => "extraction",
+        Phase3Stage::Apex => "apex",
+        Phase3Stage::Finalize => "finalize",
+        Phase3Stage::Scored => "scored",
+    }
+}
+
+fn opt<T: std::fmt::Debug>(value: Option<T>) -> String {
+    value.map_or_else(String::new, |value| format!("{value:?}"))
+}
+
+/// One row per library slot: where Phase 3 stopped and why, before any count.
+/// The per-reason totals must equal the batch `SkipCounts`.
+fn slot_outcomes(
+    library: &ReferenceLibrary,
+    flats: &[FlatIdx],
+    traces: &HashMap<FlatIdx, std::sync::Mutex<Phase3Trace>>,
+    skips: &SkipCounts,
+) -> String {
+    let mut text = String::from(
+        "library_id\tvariant\tis_target\tstage\tskip\tmain_score\tapex_rt_seconds\t\
+         matched_fragments\trt_window_ms\n",
+    );
+    let mut recount = SkipCounts::default();
+    for &flat in flats {
+        let trace = traces[&flat].lock().unwrap();
+        if let Some(reason) = trace.skip {
+            recount.bump(reason);
+        }
+        let rt_window = trace.rt_window.map(|rt| {
+            let range = rt.range_millis();
+            format!("{}..{}", range.start(), range.end())
+        });
+        writeln!(
+            text,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            slot_name(library, flat),
+            library.geometry().is_target(flat),
+            stage_name(trace.stage),
+            opt(trace.skip),
+            opt(trace.main_score),
+            opt(trace.apex_rt_seconds),
+            opt(trace.matched_fragments),
+            rt_window.unwrap_or_default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        format!("{recount:?}"),
+        format!("{skips:?}"),
+        "per-slot rejects must add up to the folded skip counts"
+    );
+    text
+}
+
+/// Every Phase-3 row before competition: its slot, main score and rank, then
+/// its all-lane feature row (result-meta lanes NaN, as before rescore).
+fn scored_rows(
+    library: &ReferenceLibrary,
+    slots: &SlotIndex,
+    scored: &[ScoredCandidate],
+) -> String {
+    let names = timsseek::ml::qvalues::all_feature_name_set(library);
+    let mut text = String::from("library_id\tvariant\tis_target\tmain_score\trank");
+    for name in &names {
+        write!(text, "\t{name}").unwrap();
+    }
+    text.push('\n');
+    for row in scored {
+        let flat = slots.flat_of(&row.scoring);
+        write!(
+            text,
+            "{}\t{}\t{:?}\t{:?}",
+            slot_name(library, flat),
+            row.scoring.identity.is_target,
+            row.scoring.primary.main_score,
+            row.scoring.primary.rank(),
+        )
+        .unwrap();
+        let lanes = all_lane_row(library, &row.clone().into_competed());
+        assert_eq!(lanes.len(), names.len());
+        for value in lanes {
+            write!(text, "\t{value:?}").unwrap();
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// Competition winners, named by slot. The fixture must produce at least one
+/// mass-shift (variant > 0) winner: the identity competition must not lose.
+fn winners(
+    library: &ReferenceLibrary,
+    slots: &SlotIndex,
+    competed: &[CompetedCandidate],
+) -> String {
+    let mut text = String::from("library_id\tvariant\tis_target\tmain_score\n");
+    let mut mass_shift_winners = 0usize;
+    let mut lines = Vec::with_capacity(competed.len());
+    for row in competed {
+        let flat = slots.flat_of(&row.scoring);
+        let (_, variant) = library.geometry().split_flat(flat);
+        if variant > 0 {
+            mass_shift_winners += 1;
+        }
+        lines.push(format!(
+            "{}\t{}\t{:?}",
+            slot_name(library, flat),
+            row.scoring.identity.is_target,
+            row.scoring.primary.main_score
+        ));
+    }
+    assert!(
+        mass_shift_winners > 0,
+        "the fixture must have a mass-shift winner"
+    );
+    lines.sort_unstable();
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+fn lane_names(library: &ReferenceLibrary) -> String {
+    let linear = timsseek::ml::qvalues::linear_feature_name_set(library);
+    let nonlinear = timsseek::ml::qvalues::nonlinear_feature_name_set(library);
+    let all = timsseek::ml::qvalues::all_feature_name_set(library);
+    assert_eq!(all.len(), linear.len() + nonlinear.len());
+    let mut text = String::from("lane\tposition\tname\n");
+    for (lane, names) in [
+        ("linear", &linear),
+        ("nonlinear", &nonlinear),
+        ("all", &all),
+    ] {
+        for (position, name) in names.iter().enumerate() {
+            writeln!(text, "{lane}\t{position}\t{name}").unwrap();
+        }
+    }
+    text
+}
+
+fn fold_rows(
+    library: &ReferenceLibrary,
+    slots: &SlotIndex,
+    ordered: &[CompetedCandidate],
+    folds: &[u8],
+) -> String {
+    let mut text = String::from("position\tlibrary_id\tvariant\tfold\n");
+    for (position, (row, fold)) in ordered.iter().zip(folds).enumerate() {
+        let flat = slots.flat_of(&row.scoring);
+        writeln!(text, "{position}\t{}\t{fold}", slot_name(library, flat)).unwrap();
+    }
+    text
+}
+
+/// The first rows of the fold order, long format: one value per line.
+fn projected_rows(
+    library: &ReferenceLibrary,
+    slots: &SlotIndex,
+    ordered: &[CompetedCandidate],
+) -> String {
+    let names = timsseek::ml::qvalues::all_feature_name_set(library);
+    let mut text = String::from("library_id\tvariant\tlane_position\tname\tvalue\n");
+    for row in ordered.iter().take(REPRESENTATIVE_ROWS) {
+        let slot = slot_name(library, slots.flat_of(&row.scoring));
+        for (position, (name, value)) in names.iter().zip(all_lane_row(library, row)).enumerate() {
+            writeln!(text, "{slot}\t{position}\t{name}\t{value:?}").unwrap();
+        }
+    }
+    text
+}
+
+/// `feature_frame` (the rescore dashboard's input) for the best rows by
+/// q-value order, long format.
+fn dashboard_frame(
+    library: &ReferenceLibrary,
+    slots: &SlotIndex,
+    finals: &[timsseek::FinalResult],
+) -> String {
+    let rows = &finals[..REPRESENTATIVE_ROWS.min(finals.len())];
+    let (names, matrix) = timsseek::ml::qvalues::feature_frame(library, rows);
+    assert_eq!(matrix.len(), names.len() * rows.len());
+    let mut text = String::from("library_id\tvariant\tlane_position\tname\tvalue\n");
+    for (row, values) in rows.iter().zip(matrix.chunks_exact(names.len())) {
+        let slot = slot_name(library, slots.flat_of(&row.scoring));
+        for (position, (name, value)) in names.iter().zip(values).enumerate() {
+            writeln!(text, "{slot}\t{position}\t{name}\t{value:?}").unwrap();
+        }
+    }
+    text
+}
+
+fn qvalue_rows(
+    library: &ReferenceLibrary,
+    slots: &SlotIndex,
+    finals: &[timsseek::FinalResult],
+) -> String {
+    let mut text = String::from("library_id\tvariant\tis_target\tdiscriminant_score\tqvalue\n");
+    let mut lines: Vec<String> = finals
+        .iter()
+        .map(|row| {
+            format!(
+                "{}\t{}\t{:?}\t{:?}",
+                slot_name(library, slots.flat_of(&row.scoring)),
+                row.scoring.identity.is_target,
+                row.discriminant_score,
+                row.qvalue
+            )
+        })
+        .collect();
+    lines.sort_unstable();
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+fn report_without_timings(report: &timsseek::scoring::PipelineReport) -> String {
+    let mut value = serde_json::to_value(report).unwrap();
+    strip_timings(&mut value);
+    let counts = serde_json::json!({
+        "scored": [report.scored.targets, report.scored.decoys],
+        "competed": [report.competed.targets, report.competed.decoys],
+        "written": [report.written.targets, report.written.decoys],
+    });
+    value["label_counts"] = counts;
+    let mut text = serde_json::to_string_pretty(&value).unwrap();
+    text.push('\n');
+    text
+}
+
+/// Drops every wall-clock field (`*_ms`); counts and skips stay.
+fn strip_timings(value: &mut serde_json::Value) {
+    if let serde_json::Value::Object(map) = value {
+        map.retain(|key, _| !key.ends_with("_ms"));
+        for child in map.values_mut() {
+            strip_timings(child);
+        }
+    }
+}
+
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn column(text: &str, name: &str) -> usize {
+    text.lines()
+        .next()
+        .unwrap()
+        .split('\t')
+        .position(|header| header == name)
+        .unwrap_or_else(|| panic!("no {name} column"))
+}
+
+/// Header, then the body lines sorted: for files whose row order follows
+/// thread scheduling.
+fn sorted_body(text: &str) -> String {
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    let mut body: Vec<&str> = lines.collect();
+    body.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(header);
+    out.push('\n');
+    for line in body {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// `results.parquet` as TSV: every column, rows sorted by
+/// `(library_id, precursor_charge, precursor_mz)`, those three first.
+fn decode_results(path: &Path) -> String {
+    use arrow::array::{
+        Array,
+        AsArray,
+    };
+    use arrow::datatypes::{
+        DataType,
+        Float32Type,
+        Float64Type,
+        Int32Type,
+        Int64Type,
+        UInt8Type,
+        UInt16Type,
+        UInt32Type,
+        UInt64Type,
+    };
+    let file = std::fs::File::open(path).unwrap();
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut header: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        if header.is_empty() {
+            header = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+        }
+        let mut columns: Vec<Vec<String>> = Vec::with_capacity(batch.num_columns());
+        for array in batch.columns() {
+            let cell = |i: usize| -> String {
+                if array.is_null(i) {
+                    return "null".to_owned();
+                }
+                match array.data_type() {
+                    DataType::Float32 => {
+                        format!("{:?}", array.as_primitive::<Float32Type>().value(i))
+                    }
+                    DataType::Float64 => {
+                        format!("{:?}", array.as_primitive::<Float64Type>().value(i))
+                    }
+                    DataType::UInt8 => array.as_primitive::<UInt8Type>().value(i).to_string(),
+                    DataType::UInt16 => array.as_primitive::<UInt16Type>().value(i).to_string(),
+                    DataType::UInt32 => array.as_primitive::<UInt32Type>().value(i).to_string(),
+                    DataType::UInt64 => array.as_primitive::<UInt64Type>().value(i).to_string(),
+                    DataType::Int32 => array.as_primitive::<Int32Type>().value(i).to_string(),
+                    DataType::Int64 => array.as_primitive::<Int64Type>().value(i).to_string(),
+                    DataType::Boolean => array.as_boolean().value(i).to_string(),
+                    DataType::Utf8 => array.as_string::<i32>().value(i).to_owned(),
+                    other => panic!("results column type {other} has no TSV rendering"),
+                }
+            };
+            columns.push((0..batch.num_rows()).map(cell).collect());
+        }
+        for i in 0..batch.num_rows() {
+            rows.push(columns.iter().map(|column| column[i].clone()).collect());
+        }
+    }
+    let position = |name: &str| header.iter().position(|h| h == name).unwrap();
+    let key = [
+        position("library_id"),
+        position("precursor_charge"),
+        position("precursor_mz"),
+    ];
+    let order: Vec<usize> = key
+        .iter()
+        .copied()
+        .chain((0..header.len()).filter(|i| !key.contains(i)))
+        .collect();
+    let mut lines: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            order
+                .iter()
+                .map(|&i| row[i].as_str())
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect();
+    lines.sort_unstable();
+    let mut text = order
+        .iter()
+        .map(|&i| header[i].as_str())
+        .collect::<Vec<_>>()
+        .join("\t");
+    text.push('\n');
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+fn check_golden(name: &str, actual: &str, key: &[usize]) {
+    timsseek::test_support::golden::check(GOLDEN_DIR, name, actual, key);
+}
+
+/// One line per Parquet field (`position, name, type, nullable`), then the
+/// file's key-value metadata (`#key`, value).
+fn schema(path: &Path) -> String {
+    let file = std::fs::File::open(path).unwrap();
+    let builder =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let mut text = String::from("position\tname\ttype\tnullable\n");
+    for (position, field) in builder.schema().fields().iter().enumerate() {
+        writeln!(
+            text,
+            "{position}\t{}\t{}\t{}",
+            field.name(),
+            field.data_type(),
+            field.is_nullable()
+        )
+        .unwrap();
+    }
+    let metadata = builder.metadata().file_metadata().key_value_metadata();
+    let mut pairs: Vec<(String, String)> = metadata
+        .into_iter()
+        .flatten()
+        .filter(|pair| pair.key != "ARROW:schema")
+        .map(|pair| (pair.key.clone(), pair.value.clone().unwrap_or_default()))
+        .collect();
+    pairs.sort_unstable();
+    for (key, value) in pairs {
+        writeln!(text, "#{key}\t{}", value.replace('\n', "\\n")).unwrap();
+    }
+    text
+}

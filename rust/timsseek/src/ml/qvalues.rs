@@ -196,7 +196,7 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// Feature rows must be projected after this call because fold assignment and
 /// labels are positional. Building a frame first would misalign its rows after
 /// the shuffle without changing its shape.
-fn canonicalize_and_shuffle(data: &mut [CompetedCandidate], salt: RescoreSeedSalt) {
+pub(crate) fn canonicalize_and_shuffle(data: &mut [CompetedCandidate], salt: RescoreSeedSalt) {
     data.sort_unstable_by(|a, b| {
         (
             &a.scoring.identity.source_id,
@@ -667,7 +667,7 @@ fn nonlinear_ncols(library: &ReferenceLibrary) -> usize {
 fn linear_ncols(library: &ReferenceLibrary) -> usize {
     library.scoring_plan().linear_indices().len() + ResultMeta::LINEAR_LEN + Derived::LINEAR_LEN
 }
-fn all_ncols(library: &ReferenceLibrary) -> usize {
+pub(crate) fn all_ncols(library: &ReferenceLibrary) -> usize {
     linear_ncols(library) + nonlinear_ncols(library)
 }
 const _: () = assert!(LINEAR_NCOLS > 0 && BASE_NONLINEAR_NCOLS > 0);
@@ -760,7 +760,7 @@ fn project_nonlinear_row(
 /// Write one competed candidate's all-lane row into caller-owned scratch.
 /// This is the MLP boundary: raw `f64` values live for one row only and are
 /// transformed into a reusable `f32` batch buffer by the consumer.
-fn write_competed_all_row(
+pub(crate) fn write_competed_all_row(
     library: &ReferenceLibrary,
     candidate: &CompetedCandidate,
     out: &mut [f64],

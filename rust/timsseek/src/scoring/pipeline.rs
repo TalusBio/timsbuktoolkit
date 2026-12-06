@@ -191,7 +191,7 @@ impl ScoringWorker {
         Self::with_denoising(num_cycles, max_frags, false)
     }
 
-    pub(super) fn with_denoising(
+    pub(crate) fn with_denoising(
         num_cycles: usize,
         max_frags: usize,
         denoise_traces: bool,
@@ -594,7 +594,7 @@ pub struct SecondaryLazyScoresRaw {
 }
 
 /// Compute lazyscores from inner and isotope collectors.
-fn compute_secondary_lazyscores(
+pub(crate) fn compute_secondary_lazyscores(
     inner: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
     isotope: Option<&SpectralCollector<IonAnnot, f32>>,
 ) -> SecondaryLazyScoresRaw {
@@ -719,7 +719,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         feature = "instrumentation",
         tracing::instrument(skip_all, level = "trace")
     )]
-    fn execute_secondary_query(
+    pub(crate) fn execute_secondary_query(
         &self,
         query: &RefQuery<'_>,
         apex: &ApexBlocks,

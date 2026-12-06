@@ -8,6 +8,8 @@ pub mod models;
 pub mod protein;
 pub mod rt_calibration;
 pub mod scoring;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod traits;
 pub mod utils;
 pub use micromzpaf;
