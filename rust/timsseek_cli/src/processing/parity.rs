@@ -60,6 +60,25 @@ const THREADS: usize = 4;
 /// Rows of the projected-row and dashboard-frame captures.
 const REPRESENTATIVE_ROWS: usize = 8;
 
+/// Phase 3 timer keys are assigned inline on the raw and supervised paths,
+/// and the e2e captures strip `*_ms`, so a swapped assignment would pass
+/// them. Pin each counter-to-key assignment in the source on both paths.
+#[test]
+fn stage_split_parity_phase3_timer_keys() {
+    let source = include_str!("../processing.rs");
+    for counter in ["extraction", "scoring", "spectral_query", "assembly"] {
+        let key = format!("phase3_{counter}_thread_ms");
+        let raw = format!("report.{key} = timings.{counter}.as_millis() as u64;");
+        let supervised = format!("{key}: phase3_timings.{counter}.as_millis() as u64,");
+        assert_eq!(source.matches(&raw).count(), 1, "raw path: {raw}");
+        assert_eq!(
+            source.matches(&supervised).count(),
+            1,
+            "supervised path: {supervised}"
+        );
+    }
+}
+
 #[test]
 fn stage_split_parity_e2e() {
     let run = SyntheticRun::build();
