@@ -60,10 +60,11 @@ pub struct ScoreTimings {
     /// This is typically the bottleneck (~62% of total time).
     pub scoring: Duration,
 
-    /// Time spent refining search at detected apex (Stage 3: Spectral Query).
+    /// Time spent measuring the spectrum at the apex (Stage 3: Spectral Query):
+    /// the at-apex re-queries and their blocks.
     pub spectral_query: Duration,
 
-    /// Time spent assembling final results (Stage 4: Assembly).
+    /// Time spent assembling the row (Stage 4: Assembly).
     pub assembly: Duration,
 }
 

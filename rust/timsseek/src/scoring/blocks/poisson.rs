@@ -5,6 +5,7 @@ use timsquery::models::MzMajorIntensityArray;
 use timsseek_macros::ScoreBlock;
 
 use crate::data_sources::reference_library::MAX_FRAGMENTS;
+use crate::scoring::apex_finding::Located;
 use crate::scoring::pipeline::TOP_N_FRAGMENTS;
 
 const MAX_HALF_WIDTH: u32 = 9;
@@ -36,6 +37,28 @@ struct Fragment<'a> {
     fraction: f64,
     background: f64,
     on_is_zero: bool,
+}
+
+/// Poisson evidence at `located`'s pick, on its raw extraction and apex
+/// profile, against the unpruned `predicted` fragments.
+/// [`PoissonEvidence::MISSING`] without a calibration gain.
+pub(crate) fn measure_poisson(
+    located: &Located<'_, IonAnnot>,
+    predicted: impl Iterator<Item = (IonAnnot, f32)>,
+    gain: Option<f64>,
+) -> PoissonEvidence {
+    let Some(gain) = gain else {
+        return PoissonEvidence::MISSING;
+    };
+    let pick = located.pick();
+    compute_poisson_evidence(
+        located.traces().apex_profile(),
+        pick.cycle(),
+        (pick.rising_cycles(), pick.falling_cycles()),
+        &located.extraction().chromatograms.fragments,
+        predicted,
+        gain,
+    )
 }
 
 pub(crate) fn compute_poisson_evidence(

@@ -1,6 +1,6 @@
 //! Count families. `ApexCounts` are peak-shape counts at the apex; the single
-//! `FinalizeCounts` field is the number of scored fragment ions (known only at
-//! finalize).
+//! `FinalizeCounts` field is the number of scored fragment ions, set when the
+//! row is assembled.
 
 use timsseek_macros::ScoreBlock;
 
@@ -15,7 +15,7 @@ pub struct ApexCounts {
     pub npeaks: u8,
 }
 
-/// Stage: finalize (number of scored fragment ions).
+/// Stage: row assembly (number of scored fragment ions).
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct FinalizeCounts {
     #[feat(raw)]

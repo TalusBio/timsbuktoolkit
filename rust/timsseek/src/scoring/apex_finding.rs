@@ -9,18 +9,10 @@
 
 use std::ops::Range;
 
-use crate::data_sources::reference_library::RowHandles;
-use timsquery::models::OwnedSourceId;
-
 use super::traces::{
     ElutionTraces,
     Filled,
 };
-use super::{
-    NUM_MS1_IONS,
-    NUM_MS2_IONS,
-};
-use crate::IonAnnot;
 use crate::errors::DataProcessingError;
 use crate::models::ExpectedIntensities;
 use crate::scoring::blocks::apex_evidence::{
@@ -38,43 +30,8 @@ use crate::scoring::blocks::counts::ApexCounts;
 use crate::scoring::blocks::intensities::Intensities;
 use crate::scoring::blocks::lazy::ApexLazyScores;
 use crate::scoring::blocks::primary::PrimaryScores;
-use crate::utils::top_n_array::TopNArray;
 use timsquery::models::aggregators::ChromatogramCollector;
 use timsquery::traits::KeyLike;
-use timsquery::{
-    MzMobilityStatsCollector,
-    SpectralCollector,
-};
-
-/// Reference values and library handles carried through candidate scoring.
-/// Chemistry stays in the owning library, resolved through `handles.row`.
-#[derive(Debug, Clone)]
-pub struct CandidateMetadata {
-    /// Whether this scored variant is a target rather than a decoy.
-    pub is_target: bool,
-
-    pub charge: u8,
-
-    /// The arena row scored and the group it competes in. The ids a reader
-    /// wants are resolved from these at the writer.
-    pub handles: RowHandles,
-
-    /// Stable library identity, independent of arena storage order.
-    pub source_id: OwnedSourceId,
-
-    /// Retention time from spectral library (unit-agnostic: iRT, minutes, or seconds).
-    pub library_rt: f32,
-
-    /// Calibrated retention time in seconds (predicted observed RT for this run).
-    /// NaN when no prediction is available.
-    pub calibrated_rt_seconds: f32,
-
-    /// Reference ion mobility (ook0) from library.
-    pub ref_mobility_ook0: f32,
-
-    /// Reference precursor m/z from library.
-    pub ref_precursor_mz: f64,
-}
 
 /// The expected intensities of one query and the chromatograms extracted for
 /// it, on one cycle axis.
@@ -212,8 +169,9 @@ impl<'a, K: KeyLike> Located<'a, K> {
     }
 }
 
-/// The apex-stage score blocks at one [`Located`], plus the RT the finalize
-/// stage reads and the FWHM shadows and the calibrant dump read.
+/// The apex-stage score blocks at one [`Located`], plus the FWHM shadows and
+/// the calibrant dump read and the pick's RT the viewers read. Main scoring,
+/// the calibrant dump and the viewers share this one result.
 #[derive(Debug, Clone, Copy)]
 pub struct ApexBlocks {
     /// Full width at half maximum of the raw cosine profile at the apex, in
@@ -481,50 +439,6 @@ fn sum_intensities_at<K: KeyLike>(
         }
     }
     (sum, count)
-}
-
-/// Raw collector of the relative intensities of the MS1 and MS2 ions
-/// (relative to total intensity of the respective MS level). Projected into
-/// the [`crate::scoring::blocks::relative_intensities::RelativeIntensities`]
-/// block via `from_collector`.
-#[derive(Debug, Clone, Copy)]
-pub struct RelativeIntensityCollector {
-    pub ms1: TopNArray<NUM_MS1_IONS, f32>,
-    pub ms2: TopNArray<NUM_MS2_IONS, f32>,
-}
-
-impl RelativeIntensityCollector {
-    pub fn new(agg: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>) -> Self {
-        let mut ms1: TopNArray<NUM_MS1_IONS, f32> = TopNArray::new();
-        let mut ms2: TopNArray<NUM_MS2_IONS, f32> = TopNArray::new();
-
-        let tot_l1p_ms1: f64 = agg
-            .iter_precursors()
-            .map(|(_k, v)| v.weight())
-            .sum::<f64>()
-            .ln_1p();
-        let tot_l1p_ms2: f64 = agg
-            .iter_fragments()
-            .map(|(_k, v)| v.weight())
-            .sum::<f64>()
-            .ln_1p();
-
-        agg.iter_precursors().for_each(|((k, _mz), v)| {
-            // Note isotope keys < 0 mean 'decoy' isotopes
-            let weight = v.weight();
-            if k >= 0i8 && weight > 0.0 {
-                ms1.push((weight.ln_1p() - tot_l1p_ms1) as f32);
-            }
-        });
-
-        agg.iter_fragments().for_each(|(_k, v)| {
-            let weight = v.weight();
-            if weight > 0.0 {
-                ms2.push((weight.ln_1p() - tot_l1p_ms2) as f32);
-            }
-        });
-        Self { ms1, ms2 }
-    }
 }
 
 #[cfg(test)]

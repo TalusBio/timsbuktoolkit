@@ -48,9 +48,13 @@ search never does.
   `main_score` combines them multiplicatively -- evidence scaled by a product
   over the apex features.
 
-Phase 3 then refines in two passes (query at the apex for observed mobility,
-re-query tightly around it for main and isotope patterns) and assembles
-`ScoringFields`.
+Phase 3 then measures Poisson evidence on the raw pick and the spectrum at
+the apex (`measure_spectrum`, `scoring/spectrum.rs`): a query at the apex for
+the observed mobility, a tight re-query around it for the offsets, relative
+intensities and lazyscore, and an isotope-shifted re-query when the library
+enables fragment isotopes. Its kernel (`scoring/pipeline.rs`) assembles the
+`ScoringFields` row from these blocks, neutralizing mobility once when the
+run has no scoreable mobility axis.
 
 ## Rescoring
 

@@ -10,22 +10,22 @@
 //! - [`CalibrantWorker`]: extraction scratch and raw trace buffers; apex
 //!   measurement scratch only when the calibrant dump is on.
 //! - [`MainWorker`]: extraction scratch, trace buffers (smoothing buffers only
-//!   when main scoring smooths), apex measurement scratch and the spectral
-//!   re-query collectors.
+//!   when main scoring smooths), apex measurement scratch and the
+//!   [`SpectrumScratch`] collectors.
 //!
 //! ## Scoring Pipeline
 //!
 //! 1. **Calibrant search**: broad extraction, raw fill, [`profile_argmax`],
 //!    and the [`calibrant_rank`] at the pick.
-//! 2. **Main scoring**: extraction within the bounds, fill, [`profile_argmax`],
-//!    [`measure_apex`], Poisson evidence, the spectral re-query and finalize.
+//! 2. **Main scoring**, one kernel per query: [`Scorer::admits`], extraction
+//!    within the bounds, fill, [`profile_argmax`], [`measure_apex`], Poisson
+//!    evidence on the raw pick, [`QueryBounds::at_apex`], [`measure_spectrum`]
+//!    and `assemble_row`; or a reject with its stage.
 
 use crate::data_sources::reference_library::{
     ExpectedIntensity,
     RefQuery,
     ReferenceLibrary,
-    RowHandles,
-    ScoredIdentity,
 };
 use crate::rt_calibration::{
     LibraryRT,
@@ -49,13 +49,14 @@ use timscentroid::rt_mapping::{
     RTIndex,
 };
 use timsquery::models::FlatIdx;
-use timsquery::traits::Target;
+use timsquery::traits::{
+    KeyLike,
+    Target,
+};
 use timsquery::utils::TupleRange;
 use timsquery::{
     ExtractionQuery,
-    MzMobilityStatsCollector,
     ResolvedRt,
-    SpectralCollector,
 };
 
 use super::accumulator::IonSearchAccumulator;
@@ -65,23 +66,23 @@ use super::apex_finding::{
     Extraction,
     Located,
     Pick,
-    RelativeIntensityCollector,
     measure_apex,
     profile_argmax,
 };
+use super::blocks::counts::FinalizeCounts;
+use super::blocks::identity::Identity;
 use super::blocks::poisson::{
     PoissonEvidence,
-    compute_poisson_evidence,
+    measure_poisson,
 };
-use super::hyperscore::single_lazyscore;
-use super::offsets::MzMobilityOffsets;
+use super::blocks::rt::Rt;
+use super::blocks::shadow::ShadowScores;
 use super::phase1_record::Phase1Record;
 use super::rank::{
     RankScore,
     calibrant_rank,
 };
 use super::results::{
-    FinalizeInputs,
     ScoredCandidate,
     ScoringFields,
 };
@@ -90,6 +91,11 @@ use super::skip::{
     SkipCounts,
     SkipReason,
     apex_error_to_skip,
+};
+use super::spectrum::{
+    SpectralBlocks,
+    SpectrumScratch,
+    measure_spectrum,
 };
 use super::timings::{
     PrescoreTimings,
@@ -155,13 +161,6 @@ impl Rejected {
     fn at(stage: Phase3Stage) -> impl Fn(SkipReason) -> Self {
         move |reason| Self { stage, reason }
     }
-}
-
-struct CandidateIdentity {
-    flat: FlatIdx,
-    handles: RowHandles,
-    source_id: timsquery::models::OwnedSourceId,
-    is_target: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -239,13 +238,12 @@ impl CalibrantWorker {
 
 /// One main-scoring thread's scratch: the extraction, trace buffers
 /// (smoothing buffers only when `smoothing` is on), apex measurement scratch
-/// and the spectral re-query collectors.
+/// and the at-apex spectrum collectors.
 pub struct MainWorker {
     pub(crate) extraction: Option<Extraction<IonAnnot>>,
     pub(crate) traces: TraceBuffers,
     pub(crate) apex: ApexScratch,
-    pub(crate) inner_collector: Option<SpectralCollector<IonAnnot, MzMobilityStatsCollector>>,
-    pub(crate) isotope_collector: Option<SpectralCollector<IonAnnot, f32>>,
+    pub(crate) spectrum: SpectrumScratch,
 }
 
 impl MainWorker {
@@ -256,8 +254,7 @@ impl MainWorker {
             extraction: None,
             traces: TraceBuffers::new(TraceSpec::new(smoothing), num_cycles, TOP_N_FRAGMENTS),
             apex: ApexScratch::new(TOP_N_FRAGMENTS),
-            inner_collector: None,
-            isotope_collector: None,
+            spectrum: SpectrumScratch::default(),
         }
     }
 }
@@ -542,40 +539,66 @@ fn gate_expected_fragments(query: &RefQuery<'_>) -> Result<(), SkipReason> {
     Ok(())
 }
 
-/// Raw secondary lazyscores produced during scoring; projected into the
-/// [`crate::scoring::blocks::lazy::SecondaryLazyScores`] block via `From`.
-#[derive(Debug, Clone, Copy)]
-pub struct SecondaryLazyScoresRaw {
-    pub lazyscore: f32,
-    pub iso_lazyscore: f32,
-    pub isotope_lazyscore_log_diff: f32,
-}
-
-/// Compute lazyscores from inner and isotope collectors.
-pub(crate) fn compute_secondary_lazyscores(
-    inner: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
-    isotope: Option<&SpectralCollector<IonAnnot, f32>>,
-) -> SecondaryLazyScoresRaw {
-    let lazyscore = single_lazyscore(
-        inner
-            .iter_fragments()
-            .map(|((_k, _mz), v)| v.weight() as f32),
-    );
-    let iso_lazyscore = isotope.map_or(f32::NAN, |isotope| {
-        single_lazyscore(isotope.iter_fragments().map(|((_k, _mz), v)| *v))
-    });
-    let isotope_lazyscore_log_diff = lazyscore.ln_1p() - iso_lazyscore.ln_1p();
-    SecondaryLazyScoresRaw {
-        lazyscore,
-        iso_lazyscore,
-        isotope_lazyscore_log_diff,
+/// The row of one scored query: identity and library RT from `query`; the
+/// calibrated RT (the primary window's center, NaN on the full run), the
+/// observed apex RT and the scored fragment count from `located`; the measured
+/// blocks moved in. Without a scoreable mobility axis (mzML/FAIMS) the
+/// observed mobility is a sentinel, so every mobility feature is NaN.
+fn assemble_row<K: KeyLike>(
+    query: &RefQuery<'_>,
+    located: &Located<'_, K>,
+    apex: ApexBlocks,
+    poisson: PoissonEvidence,
+    spectral: SpectralBlocks,
+    mobility_scoreable: bool,
+) -> ScoringFields {
+    let ApexBlocks {
+        peak_width_cycles: _,
+        retention_time_ms: _,
+        evidence,
+        features,
+        primary,
+        counts,
+        intensities,
+        apex_lazy,
+    } = apex;
+    let SpectralBlocks {
+        mobility,
+        ion_errors,
+        rel_intensities,
+        secondary_lazy,
+    } = spectral;
+    let chromatograms = &located.extraction().chromatograms;
+    let n_scored_fragments = u8::try_from(chromatograms.fragments.num_ions())
+        .expect("pruned extractions keep at most TOP_N_FRAGMENTS fragment rows");
+    let mut row = ScoringFields {
+        identity: Identity::of(query),
+        rt: Rt::new(
+            query.library_rt().map_or(f32::NAN, |rt| rt.0),
+            chromatograms.rt.center().map_or(f32::NAN, |rt| rt.0),
+            located.pick().retention_time_ms() as f32 / 1000.0,
+        ),
+        mobility,
+        primary,
+        evidence,
+        features,
+        apex_lazy,
+        secondary_lazy,
+        counts,
+        finalize_counts: FinalizeCounts { n_scored_fragments },
+        intensities,
+        ion_errors,
+        rel_intensities,
+        shadow: ShadowScores::default(),
+        poisson,
+    };
+    if !mobility_scoreable {
+        row.neutralize_mobility();
     }
+    row
 }
 
-/// Multi-stage pipeline for scoring peptide queries against indexed MS data.
-///
-/// Pipeline stages: build context → find apex → refine → finalize.
-/// Uses progressive tolerance refinement, metadata separation, and buffer reuse for high throughput.
+/// The index and the fragmented precursor range scoring runs against.
 pub struct Scorer<I: ScorerQueriable> {
     /// Indexed peak data that implements the required query aggregators.
     pub index: I,
@@ -591,29 +614,26 @@ pub struct Scorer<I: ScorerQueriable> {
 impl<I: ScorerQueriable> Scorer<I> {
     /// The precursor-range gate shared by Phase 1 and Phase 3: a query is
     /// scored only when its precursor m/z limits overlap the acquisition's
-    /// fragmented range. Phase 3 skips the rest as
-    /// [`SkipReason::PrecursorOutOfFragmentedRange`] before any extraction.
+    /// fragmented range. Phase 3 rejects the rest as
+    /// [`SkipReason::PrecursorOutOfFragmentedRange`], its first check.
     ///
     /// The predicate is [`timsquery::models::precursor_in_fragmented_range`].
     /// A library load keeps a superset of what passes here (a padded range
     /// widened by the charge-1 decoy and isotope reach, tested on the mono), so
     /// this gate still runs on a filtered library and still skips its edge rows.
-    pub fn precursor_in_fragmented_range(&self, query: &RefQuery<'_>) -> bool {
+    pub fn admits(&self, query: &RefQuery<'_>) -> bool {
         timsquery::models::precursor_in_fragmented_range(
             self.fragmented_range,
             query.precursor_mz_limits(),
         )
     }
 
-    /// Library entries that pass [`Self::precursor_in_fragmented_range`].
+    /// Library entries that pass [`Self::admits`].
     ///
     /// Phase 3 yields at most one result per entry and none for an entry the
     /// gate rejects, so this is an upper bound on its result count.
     pub fn count_in_fragmented_range(&self, library: &ReferenceLibrary) -> usize {
-        let count = library
-            .iter()
-            .filter(|query| self.precursor_in_fragmented_range(query))
-            .count();
+        let count = library.iter().filter(|query| self.admits(query)).count();
         assert!(
             count <= library.len(),
             "count={count} len={}",
@@ -627,210 +647,84 @@ impl<I: ScorerQueriable> Scorer<I> {
         (lo as f64 / 1000.0, hi as f64 / 1000.0)
     }
 
-    /// Calculates the weighted mean ion mobility across fragments and precursors.
-    fn get_mobility(item: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>) -> f64 {
-        // Calculate weighted mean mobility from fragments
-        let (sum_weights, sum_mobilities) = item
-            .iter_fragments()
-            .filter_map(|((_k, _mz), v)| {
-                v.mean_mobility().ok().map(|mobility| {
-                    let weight = v.weight().log2();
-                    (weight, mobility * weight)
-                })
-            })
-            .fold((0.0, 0.0), |(other_w, other_m), (this_w, this_m)| {
-                (this_w + other_w, this_m + other_m)
-            });
-
-        // Same calculation for precursors
-        let (p_sum_weights, p_sum_mobilities) = item
-            .iter_precursors()
-            .filter_map(|((_k, _mz), v)| {
-                v.mean_mobility().ok().map(|mobility| {
-                    let weight = v.weight().log2();
-                    (weight, mobility * weight)
-                })
-            })
-            .fold((0.0, 0.0), |(other_w, other_m), (this_w, this_m)| {
-                (this_w + other_w, this_m + other_m)
-            });
-
-        let total_weight = sum_weights + p_sum_weights;
-        let out = if total_weight == 0.0 {
-            // No mobility information available
-            0.0
-        } else {
-            (sum_mobilities + p_sum_mobilities) / total_weight
-        };
-
-        assert!(out >= 0.0);
-        assert!(out <= 2.0, "Mobility {} outside expected range [0, 2]", out);
-        out
-    }
-
-    /// Performs refined secondary query at detected apex with two-pass strategy:
-    /// the spectral pass (effective tolerance) recenters mobility for the
-    /// refined and isotope passes (refined tolerance), all in the at-apex
-    /// window `rt` ([`QueryBounds::at_apex`]).
-    /// Results populate `worker.inner_collector` and `worker.isotope_collector` in place.
+    /// Main scoring of one query within `batch.bounds`: the range gate, the
+    /// primary extraction, the pick and its apex blocks, Poisson evidence,
+    /// the at-apex spectrum and the row. A traced candidate gets its
+    /// extraction window written here; the caller records the outcome.
     #[cfg_attr(
         feature = "instrumentation",
         tracing::instrument(skip_all, level = "trace")
     )]
-    pub(crate) fn execute_secondary_query(
+    fn score_main<const TRACE: bool>(
         &self,
         query: &RefQuery<'_>,
-        rt: ResolvedRt,
-        bounds: &QueryBounds,
-        worker: &mut MainWorker,
-    ) {
-        let spectral_query = ExtractionQuery::new(query, rt);
-        let inner = worker
-            .inner_collector
-            .get_or_insert_with(|| SpectralCollector::new(&spectral_query));
-        inner.reset_with(&spectral_query);
-        self.index.add_query(inner, bounds.peak());
-        let mobility = Self::get_mobility(inner);
-        let isotope_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
-        inner.reset_with(&isotope_query);
-        self.index.add_query(inner, bounds.refined());
-        if !query.scoring_plan().fragment_isotopes().enabled {
-            worker.isotope_collector = None;
-            return;
-        }
-        let isotope = worker
-            .isotope_collector
-            .get_or_insert_with(|| SpectralCollector::new(&isotope_query));
-        isotope.reset_with(&isotope_query);
-        crate::utils::elution_group_ops::shift_fragment_isotopes(isotope, 1);
-        self.index.add_query(isotope, bounds.refined());
-    }
-
-    #[cfg_attr(
-        feature = "instrumentation",
-        tracing::instrument(skip_all, level = "trace")
-    )]
-    fn finalize_results(
-        &self,
-        metadata: &super::apex_finding::CandidateMetadata,
-        nqueries: u8,
-        apex: ApexBlocks,
-        poisson: PoissonEvidence,
-        inner_collector: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
-        isotope_collector: Option<&SpectralCollector<IonAnnot, f32>>,
-    ) -> ScoredCandidate {
-        let offsets = MzMobilityOffsets::new(inner_collector, metadata.ref_mobility_ook0 as f64);
-        let rel_inten = RelativeIntensityCollector::new(inner_collector);
-        let secondary_lazy = compute_secondary_lazyscores(inner_collector, isotope_collector);
-
-        let mut scoring = ScoringFields::compute(FinalizeInputs {
-            metadata,
-            offsets: &offsets,
-            rel_inten,
-            secondary_lazy,
-            nqueries,
-            apex,
-            poisson,
-        });
-
-        // No searchable mobility axis (mzML/FAIMS) → the observed mobility is a
-        // sentinel, so drop every mobility feature to NaN (forust-missing).
-        if !self.index.mobility_kind().is_scoreable() {
-            scoring.neutralize_mobility();
-        }
-        ScoredCandidate::new(scoring)
-    }
-}
-
-impl<I: ScorerQueriable> Scorer<I> {
-    /// Score one candidate within `batch.bounds`: the primary window (curve or
-    /// full run), apex scoring and the enabled secondary queries. A traced
-    /// candidate gets its extraction window written here; the caller records
-    /// the outcome.
-    #[cfg_attr(
-        feature = "instrumentation",
-        tracing::instrument(skip_all, level = "trace")
-    )]
-    fn score_extraction<const TRACE: bool>(
-        &self,
-        query: &RefQuery<'_>,
-        identity: CandidateIdentity,
+        flat: FlatIdx,
         batch: BatchScoring<'_, '_>,
         worker: &mut MainWorker,
         timings: &mut ScoreTimings,
         trace: Option<&mut Phase3Trace>,
     ) -> Result<ScoredCandidate, Rejected> {
-        let bounds = batch.bounds;
-        let flat = identity.flat;
+        if !self.admits(query) {
+            return Err(Rejected {
+                stage: Phase3Stage::PrecursorRange,
+                reason: SkipReason::PrecursorOutOfFragmentedRange,
+            });
+        }
         gate_expected_fragments(query).map_err(Rejected::at(Phase3Stage::ExpectedFragments))?;
+        let bounds = batch.bounds;
+        let MainWorker {
+            extraction,
+            traces,
+            apex: apex_scratch,
+            spectrum,
+        } = worker;
 
-        let metadata = timed!(
+        let extracted = timed!(
             timings.extraction,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::extraction").in_scope(|| {
-                let library_rt = query.library_rt();
-                let rt = bounds.primary(library_rt)?;
                 super::extraction::build_extraction_into(
-                    &mut worker.extraction,
-                    &ExtractionQuery::new(query, rt),
+                    &mut *extraction,
+                    &ExtractionQuery::new(query, bounds.primary(query.library_rt())?),
                     &self.index,
                     bounds.peak(),
-                )?;
-                Ok::<_, SkipReason>(super::apex_finding::CandidateMetadata {
-                    is_target: identity.is_target,
-                    charge: query.precursor_charge(),
-                    handles: identity.handles,
-                    source_id: identity.source_id,
-                    library_rt: library_rt.map_or(f32::NAN, |r| r.0),
-                    calibrated_rt_seconds: rt.center().map_or(f32::NAN, |r| r.0),
-                    ref_mobility_ook0: query.mobility_ook0(),
-                    ref_precursor_mz: query.mono_precursor_mz(),
-                })
+                )
             })
         );
         if TRACE
             && let Some(trace) = trace
             && matches!(
-                metadata,
-                Ok(_) | Err(SkipReason::FragmentsOutsideScanRange | SkipReason::NoObservedSignal)
+                extracted,
+                Ok(()) | Err(SkipReason::FragmentsOutsideScanRange | SkipReason::NoObservedSignal)
             )
         {
             // These outcomes all reached a freshly reset collector.
             trace.rt_window = Some(
-                worker
-                    .extraction
+                extraction
                     .as_ref()
                     .expect("extraction set by query")
                     .chromatograms
                     .rt,
             );
         }
-        let metadata = metadata.map_err(Rejected::at(Phase3Stage::Extraction))?;
+        extracted.map_err(Rejected::at(Phase3Stage::Extraction))?;
+        let extraction = extraction
+            .as_ref()
+            .expect("extraction set by build_extraction_into");
 
-        let (pick, apex_score, poisson) = timed!(
+        let (located, apex, poisson) = timed!(
             timings.scoring,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::apex_scoring").in_scope(
-                || {
-                    let extraction = worker
-                        .extraction
-                        .as_ref()
-                        .expect("extraction set by build_extraction_into");
-                    let located =
-                        Located::new(worker.traces.fill(extraction), profile_argmax, &|idx| {
-                            self.map_rt_index_to_milis(idx)
-                        })?;
-                    let apex = measure_apex(&located, &mut worker.apex)?;
-                    let pick = *located.pick();
-                    let poisson = batch.poisson_gain.map_or(PoissonEvidence::MISSING, |gain| {
-                        compute_poisson_evidence(
-                            located.traces().apex_profile(),
-                            pick.cycle(),
-                            (pick.rising_cycles(), pick.falling_cycles()),
-                            &extraction.chromatograms.fragments,
-                            query.iter_expected_fragments(),
-                            gain,
-                        )
-                    });
-                    Ok::<_, crate::errors::DataProcessingError>((pick, apex, poisson))
+                move || {
+                    let located = Located::new(traces.fill(extraction), profile_argmax, &|idx| {
+                        self.map_rt_index_to_milis(idx)
+                    })?;
+                    let apex = measure_apex(&located, apex_scratch)?;
+                    let poisson = measure_poisson(
+                        &located,
+                        query.iter_expected_fragments(),
+                        batch.poisson_gain,
+                    );
+                    Ok::<_, crate::errors::DataProcessingError>((located, apex, poisson))
                 },
             )
         )
@@ -838,44 +732,42 @@ impl<I: ScorerQueriable> Scorer<I> {
             stage: Phase3Stage::Apex,
             reason: apex_error_to_skip(&e),
         })?;
+        let pick = *located.pick();
 
-        timed!(timings.spectral_query, {
+        let spectral = timed!(timings.spectral_query, {
             let rt = bounds.at_apex(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::secondary_query")
-                .in_scope(|| self.execute_secondary_query(query, rt, bounds, worker))
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum")
+                .in_scope(|| measure_spectrum(&self.index, query, rt, bounds, spectrum))
         });
-        let inner_collector = worker.inner_collector.as_ref().expect("set by secondary");
-        let isotope_collector = worker.isotope_collector.as_ref();
 
-        let scoring_ctx = worker
-            .extraction
-            .as_ref()
-            .expect("extraction set by build_extraction_into");
-        let nqueries = scoring_ctx.chromatograms.fragments.num_ions() as u8;
         let shadow_context = batch.shadow.and_then(|shadow| {
             shadow.context(
                 query,
                 flat,
-                scoring_ctx.chromatograms.cycle_offset(),
+                extraction.chromatograms.cycle_offset(),
                 pick.cycle(),
-                apex_score.peak_width_cycles,
+                apex.peak_width_cycles,
             )
         });
-        Ok(timed!(
+        let scoring = timed!(
             timings.assembly,
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::finalize").in_scope(|| {
-                let mut candidate = self.finalize_results(
-                    &metadata,
-                    nqueries,
-                    apex_score,
-                    poisson,
-                    inner_collector,
-                    isotope_collector,
-                );
-                candidate.shadow_context = shadow_context;
-                candidate
-            })
-        ))
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
+                || {
+                    assemble_row(
+                        query,
+                        &located,
+                        apex,
+                        poisson,
+                        spectral,
+                        self.index.mobility_kind().is_scoreable(),
+                    )
+                }
+            )
+        );
+        Ok(ScoredCandidate {
+            scoring,
+            shadow_context,
+        })
     }
 
     /// Create a scorer that keeps its scratch across Phase 3 batches. Queries
@@ -914,15 +806,14 @@ impl<I: ScorerQueriable> Scorer<I> {
         let num_cycles = self.num_cycles();
         // `fold_reduce` scores contiguous blocks, driving the flyweight by
         // index; the flyweight itself is never stored.
-        // Precursor-range gate over the flyweight geometry.
-        let filter_fn = |q: &RefQuery<'_>| self.precursor_in_fragmented_range(q);
         // All Phase 3 extractions retain at most this many fragment rows.
         let max_frags = TOP_N_FRAGMENTS;
 
-        // One-shot count of pre-filter rejects. filter_fn is cheap (range check);
-        // a second pass keeps the rayon hot loop free of synchronised counters.
-        let precursor_oofr_count =
-            flats.iter().filter(|&&f| !filter_fn(&get_item(f))).count() as u32;
+        // Range rejects, also folded by the kernel.
+        let precursor_oofr_count = flats
+            .iter()
+            .filter(|&&f| !self.admits(&get_item(f)))
+            .count() as u32;
 
         let mut results = workers.fold_reduce(
             flats,
@@ -953,27 +844,12 @@ impl<I: ScorerQueriable> Scorer<I> {
                     } else {
                         None
                     };
-                    if !filter_fn(&q) {
-                        if TRACE && let Some(mut trace) = trace {
-                            trace.record(&Err(Rejected {
-                                stage: Phase3Stage::PrecursorRange,
-                                reason: SkipReason::PrecursorOutOfFragmentedRange,
-                            }));
-                        }
-                        continue;
-                    }
                     let _span =
                         tracing::span!(tracing::Level::TRACE, "score_calibrated_item").entered();
                     let mut t = ScoreTimings::default();
-                    let identity = CandidateIdentity {
-                        flat,
-                        handles: q.handles(),
-                        source_id: q.output_id().to_owned_id(),
-                        is_target: q.is_target(),
-                    };
-                    let result = self.score_extraction::<TRACE>(
+                    let result = self.score_main::<TRACE>(
                         &q,
-                        identity,
+                        flat,
                         batch,
                         worker,
                         &mut t,
@@ -1089,7 +965,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         result
     }
 
-    /// The Phase-1 slots that pass [`Self::precursor_in_fragmented_range`], in
+    /// The Phase-1 slots that pass [`Self::admits`], in
     /// their given order; the rest are counted as skips.
     ///
     /// Phase 1 gates before it forms batches and counts visits, so both cover
@@ -1104,7 +980,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         let gated: Vec<FlatIdx> = flats
             .into_iter()
             .filter(|&flat| {
-                let passes = self.precursor_in_fragmented_range(&lib.item_at(flat));
+                let passes = self.admits(&lib.item_at(flat));
                 if !passes {
                     timings
                         .skips
@@ -1296,6 +1172,117 @@ mod tests {
             frag_intens: Some(vec![1.0, 0.5]),
         })
         .expect("fixture is a valid reference library")
+    }
+
+    /// A row assembled from a real pick on a seven-cycle extraction (full-run
+    /// window) and fixed spectral blocks, its mobility axis scoreable or not.
+    fn assembled(main_score: f32, mobility_scoreable: bool) -> ScoringFields {
+        use super::super::apex_finding::tests::{
+            extraction,
+            rt_ms,
+        };
+        use super::super::blocks::ion_errors::IonErrors;
+        use super::super::blocks::lazy::SecondaryLazyScores;
+        use super::super::blocks::mobility::Mobility;
+        use super::super::blocks::relative_intensities::RelativeIntensities;
+
+        let lib = tiny_lazy_lib();
+        let query = lib.item_at(lib.geometry().flats().next().unwrap());
+        let candidate = extraction(
+            &[0.0, 1.0, 4.0, 21.0, 7.0, 1.0, 0.0],
+            &[0.0, 1.0, 1.0, 8.0, 2.0, 0.0, 0.0],
+        );
+        let mut traces = TraceBuffers::new(TraceSpec::new(Smoothing::Off), 7, 1);
+        let located = Located::new(traces.fill(&candidate), profile_argmax, &rt_ms).unwrap();
+        let mut apex = measure_apex(&located, &mut ApexScratch::new(1)).unwrap();
+        apex.primary.main_score = main_score;
+        let spectral = SpectralBlocks {
+            mobility: Mobility {
+                obs_mobility: 1.01,
+                delta_ms1_ms2_mobility: 0.02,
+                sq_delta_ms1_ms2_mobility: 0.0004,
+            },
+            ion_errors: IonErrors {
+                ms2_mz_errors: [1.5; super::super::NUM_MS2_IONS],
+                ms2_mobility_errors: [0.5; super::super::NUM_MS2_IONS],
+                ms1_mz_errors: [2.5; super::super::NUM_MS1_IONS],
+                ms1_mobility_errors: [0.25; super::super::NUM_MS1_IONS],
+            },
+            rel_intensities: RelativeIntensities::sample_default(),
+            secondary_lazy: SecondaryLazyScores::sample_default(),
+        };
+        assemble_row(
+            &query,
+            &located,
+            apex,
+            PoissonEvidence::MISSING,
+            spectral,
+            mobility_scoreable,
+        )
+    }
+
+    #[test]
+    fn rows_without_a_scoreable_mobility_axis_drop_only_mobility_features() {
+        let tims = assembled(5.0, true);
+        let mzml = assembled(5.0, false);
+
+        assert_eq!(tims.identity.precursor_mobility, 1.0);
+        assert_eq!(tims.mobility.obs_mobility, 1.01);
+        assert_eq!(tims.ion_errors.ms2_mobility_errors[0], 0.5);
+        assert!(mzml.identity.precursor_mobility.is_nan());
+        assert!(mzml.mobility.obs_mobility.is_nan());
+        assert!(mzml.mobility.delta_ms1_ms2_mobility.is_nan());
+        assert!(mzml.mobility.sq_delta_ms1_ms2_mobility.is_nan());
+        assert!(
+            mzml.ion_errors
+                .ms2_mobility_errors
+                .iter()
+                .all(|e| e.is_nan())
+        );
+        assert!(
+            mzml.ion_errors
+                .ms1_mobility_errors
+                .iter()
+                .all(|e| e.is_nan())
+        );
+
+        // Everything else is the same row: the m/z errors, and every block
+        // the axis does not feed.
+        assert_eq!(mzml.ion_errors.ms2_mz_errors, tims.ion_errors.ms2_mz_errors);
+        assert_eq!(mzml.ion_errors.ms1_mz_errors, tims.ion_errors.ms1_mz_errors);
+        let other_lanes = |row: &ScoringFields| {
+            let mut lanes = row.rt.nonlinear_feature_array().to_vec();
+            lanes.extend(row.primary.nonlinear_feature_array());
+            lanes.extend(row.evidence.nonlinear_feature_array());
+            lanes.extend(row.features.nonlinear_feature_array());
+            lanes.extend(row.counts.nonlinear_feature_array());
+            lanes.extend(row.finalize_counts.nonlinear_feature_array());
+            lanes.extend(row.intensities.nonlinear_feature_array());
+            lanes.extend(row.rel_intensities.nonlinear_feature_array());
+            lanes.extend(row.secondary_lazy.linear_feature_array());
+            lanes.extend(row.apex_lazy.linear_feature_array());
+            lanes.into_iter().map(f64::to_bits).collect::<Vec<_>>()
+        };
+        assert_eq!(other_lanes(&mzml), other_lanes(&tims));
+
+        // RT: the pick's, and NaN calibrated RT on a full-run window.
+        assert_eq!(tims.rt.obs_rt_seconds, 3.0);
+        assert!(tims.rt.calibrated_rt_seconds.is_nan());
+        assert_eq!(tims.finalize_counts.n_scored_fragments, 1);
+    }
+
+    #[test]
+    fn an_infinite_main_score_keeps_its_rank() {
+        let infinite = assembled(f32::INFINITY, true);
+        let finite = assembled(f32::MAX, true);
+        assert_eq!(infinite.primary.rank(), f32::INFINITY);
+        assert!(
+            infinite
+                .primary
+                .rank()
+                .total_cmp(&finite.primary.rank())
+                .is_gt()
+        );
     }
 
     #[test]

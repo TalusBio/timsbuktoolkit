@@ -2,11 +2,6 @@
 // (macro vs type), so both are in scope here unambiguously.
 use timsseek_macros::ScoreBlock;
 
-use super::apex_finding::{
-    ApexBlocks,
-    CandidateMetadata,
-    RelativeIntensityCollector,
-};
 use super::blocks::apex_evidence::ApexEvidence;
 use super::blocks::apex_features::ApexFeatures;
 use super::blocks::counts::{
@@ -31,30 +26,14 @@ use super::blocks::{
     SchemaSink,
     ScoreBlock,
 };
-use super::offsets::MzMobilityOffsets;
-use super::pipeline::SecondaryLazyScoresRaw;
 use super::shadow::ShadowContext;
-
-/// Inputs for the finalize-stage assembly of [`ScoringFields`]. Constructing
-/// this struct IS the completeness guarantee: a score that needs data not yet
-/// present forces one new field here plus one line at the single construction
-/// site (`pipeline::finalize_results`).
-pub struct FinalizeInputs<'a> {
-    pub metadata: &'a CandidateMetadata,
-    pub offsets: &'a MzMobilityOffsets,
-    pub rel_inten: RelativeIntensityCollector,
-    pub secondary_lazy: SecondaryLazyScoresRaw,
-    pub nqueries: u8,
-    pub poisson: PoissonEvidence,
-    /// Apex-stage blocks, moved in at zero cost.
-    pub apex: ApexBlocks,
-}
 
 /// Shared scoring fields produced by Phase 3, as a composition of typed
 /// blocks. Each block owns its parquet/ML projections (`columns`, the lane
-/// methods) in one file under [`super::blocks`]; the finalize-stage blocks own
-/// their `compute` there too, while the apex-stage blocks are built in
-/// [`super::apex_finding`].
+/// methods) in one file under [`super::blocks`]. Main scoring measures them
+/// at their readers ([`super::apex_finding::measure_apex`], Poisson,
+/// [`super::spectrum::measure_spectrum`]) and assembles the row in its kernel
+/// (`pipeline::assemble_row`), which moves each block in by name.
 ///
 /// The `#[block]` fields make this a DELEGATING `#[derive(ScoreBlock)]`: the
 /// same derive that projects a leaf block's `#[feat(...)]` scalars walks this
@@ -69,10 +48,9 @@ pub struct FinalizeInputs<'a> {
 /// is `[f64; N]` with `N` known at compile time and no runtime length
 /// bookkeeping anywhere below it.
 ///
-/// [`Self::compute`] (per-block dep signatures vary) and
 /// [`Self::neutralize_mobility`] (only the mobility-derived blocks
-/// participate) stay hand-written below: adding a block is a two-place edit
-/// (this list + `compute`), not five.
+/// participate) stays hand-written below: adding a block is a two-place edit
+/// (this list + the row assembly), not five.
 #[derive(Debug, Clone, ScoreBlock)]
 pub struct ScoringFields {
     #[block]
@@ -108,30 +86,6 @@ pub struct ScoringFields {
 }
 
 impl ScoringFields {
-    /// Assemble every finalize-stage block, moving the apex blocks in.
-    pub fn compute(inp: FinalizeInputs) -> Self {
-        let obs_rt_seconds = inp.apex.retention_time_ms as f32 / 1000.0;
-        Self {
-            identity: Identity::compute(inp.metadata),
-            rt: Rt::compute(inp.metadata, obs_rt_seconds),
-            mobility: Mobility::compute(inp.offsets),
-            primary: inp.apex.primary,
-            evidence: inp.apex.evidence,
-            features: inp.apex.features,
-            apex_lazy: inp.apex.apex_lazy,
-            secondary_lazy: SecondaryLazyScores::from(inp.secondary_lazy),
-            counts: inp.apex.counts,
-            finalize_counts: FinalizeCounts {
-                n_scored_fragments: inp.nqueries,
-            },
-            intensities: inp.apex.intensities,
-            ion_errors: IonErrors::compute(inp.offsets),
-            rel_intensities: RelativeIntensities::from_collector(&inp.rel_inten),
-            shadow: ShadowScores::default(),
-            poisson: inp.poisson,
-        }
-    }
-
     /// Zero out (as NaN) every mobility-derived field. Used when the run's
     /// mobility axis is not a searchable TIMS 1/K0 (mzML/FAIMS). Each block
     /// NaNs its own mobility-derived fields (including derived squares), so a

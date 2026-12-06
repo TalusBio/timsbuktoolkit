@@ -38,8 +38,10 @@ Run any with `--help` for the full flag list.
 peak tolerances, calibrated or broad; `extraction`: query extraction and
 pruning; `traces`: the per-cycle trace fill into worker-owned buffers and its
 optional smoothed view; `apex_finding`: the finder, `Located` and
-`measure_apex`; `rank`: the calibrant rank; score `blocks`; `pipeline`: the
-calibrant and main workers and batch scorers; shadows; Parquet),
+`measure_apex`; `spectrum`: `measure_spectrum`, the at-apex recenter, refine
+and isotope re-queries and their blocks; `rank`: the calibrant rank; score
+`blocks`; `pipeline`: the calibrant and main workers, the main kernel with
+its row assembly, and batch scorers; shadows; Parquet),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
 diagnostics, `calibration.json`), `ml` (rescoring models, cross-validation, q-values),
 `fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic

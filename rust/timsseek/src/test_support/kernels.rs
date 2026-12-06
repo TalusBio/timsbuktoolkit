@@ -12,8 +12,8 @@
 //! | `fill_main` | `TraceBuffers::fill` of a main worker on the calibrated extraction, smoothing on |
 //! | `find_calibrant`, `find_main` | `Located::new` with `profile_argmax` on a held fill |
 //! | `measure_apex` | `measure_apex` on the held main `Located` |
-//! | `spectral_requery` | `QueryBounds::at_apex` + `Scorer::execute_secondary_query` (recenter, refine, isotope) |
-//! | `spectral_blocks` | offsets, relative intensities and secondary lazyscores off the refined collector |
+//! | `spectral_requery` | `QueryBounds::at_apex` + `SpectrumScratch::requery`, the re-query chain of `measure_spectrum` (recenter, refine, isotope) |
+//! | `spectral_blocks` | `SpectrumScratch::blocks`, the blocks of `measure_spectrum` off the held collectors |
 //! | `project_lanes` | `write_competed_all_row` (the MLP's all-lane row) |
 //!
 //! The finder and `measure_apex` seams time a held fill, as the 0a seams timed
@@ -37,19 +37,17 @@ use crate::scoring::apex_finding::{
     Extraction,
     Located,
     Pick,
-    RelativeIntensityCollector,
     measure_apex,
     profile_argmax,
 };
 use crate::scoring::extraction::build_extraction_into;
-use crate::scoring::offsets::MzMobilityOffsets;
 use crate::scoring::pipeline::{
     CalibrantWorker,
     MainWorker,
-    SecondaryLazyScoresRaw,
     TOP_N_FRAGMENTS,
 };
 use crate::scoring::results::CompetedCandidate;
+use crate::scoring::spectrum::SpectralBlocks;
 use crate::scoring::traces::{
     Filled,
     Smoothing,
@@ -269,30 +267,19 @@ impl KernelFixture {
         let rt = bounds.at_apex(ObservedRTSeconds(
             self.pick.retention_time_ms() as f32 / 1000.0,
         ));
-        self.run
-            .scorer
-            .execute_secondary_query(&query, rt, bounds, &mut self.main);
+        self.main
+            .spectrum
+            .requery(&self.run.scorer.index, &query, rt, bounds);
     }
 
     /// # Panics
     ///
     /// Panics if `spectral_requery` has not run; it runs in `new`.
     #[must_use]
-    pub fn spectral_blocks(
-        &self,
-    ) -> (
-        MzMobilityOffsets,
-        RelativeIntensityCollector,
-        SecondaryLazyScoresRaw,
-    ) {
-        let inner = self.main.inner_collector.as_ref().expect("requeried");
-        let isotope = self.main.isotope_collector.as_ref();
-        let reference_mobility = f64::from(self.run.library.item_at(self.flat).mobility_ook0());
-        (
-            MzMobilityOffsets::new(inner, reference_mobility),
-            RelativeIntensityCollector::new(inner),
-            crate::scoring::pipeline::compute_secondary_lazyscores(inner, isotope),
-        )
+    pub fn spectral_blocks(&self) -> SpectralBlocks {
+        self.main
+            .spectrum
+            .blocks(&self.run.library.item_at(self.flat))
     }
 
     /// Projects the fixed competed row into reused scratch; returns its sum so

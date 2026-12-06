@@ -17,6 +17,7 @@ pub mod results;
 mod scores;
 mod shadow;
 pub mod skip;
+pub mod spectrum;
 pub mod timings;
 pub mod traces;
 mod window_map;

@@ -48,13 +48,14 @@ const BUCKETS: [(&str, &str, &str); 6] = [
     (
         "ScoreTimings.spectral_query",
         "phase3_spectral_query_thread_ms",
-        "Phase 3 execute_secondary_query: recenter, refine, isotope re-extraction",
+        "Phase 3 measure_spectrum: at-apex window, recenter, refine and isotope re-extraction; \
+         offsets, relative intensities, secondary lazyscores",
     ),
     (
         "ScoreTimings.assembly",
         "phase3_assembly_thread_ms",
-        "Phase 3 finalize_results: offsets, relative intensities, secondary lazyscores, \
-         ScoringFields::compute, mobility neutralization",
+        "Phase 3 assemble_row: identity, RT, scored fragment count, blocks moved in, mobility \
+         neutralization",
     ),
 ];
 

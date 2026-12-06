@@ -1,13 +1,17 @@
 //! Candidate identity and precursor metadata. Chemistry is resolved from the
 //! owning library by row; source_id remains owned for canonical rescoring order.
 
+use timsquery::Target;
 use timsquery::models::{
     GroupCode,
     OwnedSourceId,
     RowIdx,
 };
 
-use crate::scoring::apex_finding::CandidateMetadata;
+use crate::data_sources::reference_library::{
+    RefQuery,
+    ScoredIdentity,
+};
 use crate::scoring::blocks::{
     ColSink,
     NameSink,
@@ -40,15 +44,18 @@ impl Identity {
     /// resolves from `row`.
     pub const NONLINEAR_LEN: usize = 3;
 
-    pub fn compute(metadata: &CandidateMetadata) -> Self {
+    /// The scored slot's identity; allocates the owned source id.
+    #[must_use]
+    pub fn of(query: &RefQuery<'_>) -> Self {
+        let handles = query.handles();
         Self {
-            row: metadata.handles.row,
-            group: metadata.handles.group,
-            source_id: metadata.source_id.clone(),
-            precursor_mz: metadata.ref_precursor_mz,
-            precursor_charge: metadata.charge,
-            precursor_mobility: metadata.ref_mobility_ook0,
-            is_target: metadata.is_target,
+            row: handles.row,
+            group: handles.group,
+            source_id: query.output_id().to_owned_id(),
+            precursor_mz: query.mono_precursor_mz(),
+            precursor_charge: query.precursor_charge(),
+            precursor_mobility: query.mobility_ook0(),
+            is_target: query.is_target(),
         }
     }
 

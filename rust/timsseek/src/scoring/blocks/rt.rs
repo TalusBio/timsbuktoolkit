@@ -1,12 +1,9 @@
-//! Retention-time family. Finalize-stage: reads library/calibrated RT from
-//! metadata and the observed apex RT (`inp.apex.retention_time_ms`), so it is
-//! cheap arithmetic on an apex scalar -- not a straddle.
+//! Retention-time family, set when the row is assembled: the library RT, the
+//! calibrated RT (the center of the primary window) and the observed apex RT.
 
 use timsseek_macros::ScoreBlock;
 
-use crate::scoring::apex_finding::CandidateMetadata;
-
-/// Stage: finalize (reads apex retention time).
+/// Stage: row assembly (library RT, primary window, pick).
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Rt {
     pub library_rt: f32,
@@ -18,12 +15,14 @@ pub struct Rt {
 }
 
 impl Rt {
-    pub fn compute(metadata: &CandidateMetadata, obs_rt_seconds: f32) -> Self {
+    /// `calibrated_rt_seconds` is NaN when the primary window is the full run.
+    #[must_use]
+    pub fn new(library_rt: f32, calibrated_rt_seconds: f32, obs_rt_seconds: f32) -> Self {
         Self {
-            library_rt: metadata.library_rt,
-            calibrated_rt_seconds: metadata.calibrated_rt_seconds,
+            library_rt,
+            calibrated_rt_seconds,
             obs_rt_seconds,
-            calibrated_delta_rt: obs_rt_seconds - metadata.calibrated_rt_seconds,
+            calibrated_delta_rt: obs_rt_seconds - calibrated_rt_seconds,
         }
     }
 }
