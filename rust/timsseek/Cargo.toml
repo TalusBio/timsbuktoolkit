@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 alloc_track = { path = "../alloc_track" }
-regex = "1.10.6"
 
 # Gradient boosted tree
 forust-ml = "0.5.0"

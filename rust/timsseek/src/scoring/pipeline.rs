@@ -27,7 +27,6 @@ use crate::data_sources::reference_library::{
     RowHandles,
     ScoredIdentity,
 };
-use crate::errors::DataProcessingError;
 use crate::rt_calibration::{
     CalibrationResult,
     LibraryRT,
@@ -63,7 +62,6 @@ use timsquery::{
     SpectralCollector,
     Tolerance,
 };
-use tracing::warn;
 
 use super::accumulator::IonSearchAccumulator;
 use super::apex_finding::{
@@ -89,7 +87,6 @@ use super::skip::{
     SkipCounts,
     SkipReason,
     apex_error_to_skip,
-    finalize_error_to_skip,
 };
 use super::stage::RankScore;
 use super::timings::{
@@ -349,15 +346,6 @@ impl StratifiedCalibrantHeaps {
         self.heaps[group][band].push(candidate)
     }
 
-    pub fn merge(mut self, other: Self) -> Self {
-        for (left_group, right_group) in self.heaps.iter_mut().zip(other.heaps) {
-            for (left, right) in left_group.iter_mut().zip(right_group) {
-                left.merge_in_place(right);
-            }
-        }
-        self
-    }
-
     pub fn merge_in_place(&mut self, other: Self) {
         for (left_group, right_group) in self.heaps.iter_mut().zip(other.heaps) {
             for (left, right) in left_group.iter_mut().zip(right_group) {
@@ -423,11 +411,6 @@ impl CalibrantHeap {
         );
     }
 
-    pub fn merge(mut self, other: Self) -> Self {
-        self.merge_in_place(other);
-        self
-    }
-
     pub fn merge_in_place(&mut self, other: Self) {
         for item in other.best {
             self.push(item);
@@ -437,10 +420,6 @@ impl CalibrantHeap {
     /// Best first.
     pub fn into_vec(self) -> Vec<CalibrantCandidate> {
         self.best.into_iter().rev().collect()
-    }
-
-    pub fn len(&self) -> usize {
-        self.best.len()
     }
 
     /// Best first, like [`Self::into_vec`].
@@ -769,7 +748,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         poisson: PoissonEvidence,
         inner_collector: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
         isotope_collector: Option<&SpectralCollector<IonAnnot, f32>>,
-    ) -> Result<ScoredCandidate, DataProcessingError> {
+    ) -> ScoredCandidate {
         let offsets = MzMobilityOffsets::new(inner_collector, metadata.ref_mobility_ook0 as f64);
         let rel_inten = RelativeIntensityCollector::new(inner_collector);
         let secondary_lazy = compute_secondary_lazyscores(inner_collector, isotope_collector);
@@ -789,7 +768,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         if !self.index.mobility_kind().is_scoreable() {
             scoring.neutralize_mobility();
         }
-        Ok(ScoredCandidate::new(scoring))
+        ScoredCandidate::new(scoring)
     }
 }
 
@@ -1044,74 +1023,21 @@ impl<I: ScorerQueriable> Scorer<I> {
             trace.apex_rt_seconds = Some(apex_score.retention_time_ms as f32 / 1000.0);
             trace.matched_fragments = Some(nqueries);
         }
-        timed!(
+        Ok(timed!(
             timings.assembly,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::finalize").in_scope(|| {
-                self.finalize_results(
+                let mut candidate = self.finalize_results(
                     &metadata,
                     nqueries,
                     apex_score,
                     poisson,
                     inner_collector,
                     isotope_collector,
-                )
-                .map(|mut candidate| {
-                    candidate.shadow_context = shadow_context;
-                    candidate
-                })
-                .map_err(|e| {
-                    warn!("Error in scoring: {:?}", e);
-                    finalize_error_to_skip(&e)
-                })
+                );
+                candidate.shadow_context = shadow_context;
+                candidate
             })
-        )
-    }
-
-    /// Phase 3 batch: Score all peptides with calibrated tolerances.
-    #[cfg_attr(
-        feature = "instrumentation",
-        tracing::instrument(skip_all, level = "trace")
-    )]
-    pub fn score_calibrated_batch(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: &[FlatIdx],
-        calibration: &CalibrationResult,
-    ) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
-        self.score_shadow_batch(lib, flats, Some(calibration), None, None)
-    }
-
-    /// Score spectra over the acquisition's full RT range, without calibration
-    /// or assumptions about the library's RT units. No FDR is assigned here.
-    pub fn score_raw_batch(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: &[FlatIdx],
-    ) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
-        self.score_shadow_batch(lib, flats, None, None, None)
-    }
-
-    pub fn score_traced_batch(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: &[FlatIdx],
-        calibration: Option<&CalibrationResult>,
-        traces: &HashMap<FlatIdx, Mutex<Phase3Trace>>,
-    ) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
-        self.score_shadow_batch(lib, flats, calibration, Some(traces), None)
-    }
-
-    /// Score a Phase 3 batch and capture the run-local shadow context.
-    pub fn score_shadow_batch(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: &[FlatIdx],
-        calibration: Option<&CalibrationResult>,
-        traces: Option<&HashMap<FlatIdx, Mutex<Phase3Trace>>>,
-        shadow: Option<&ShadowRun<'_>>,
-    ) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
-        self.batch_scorer(lib, calibration, traces, shadow)
-            .score(flats)
+        ))
     }
 
     /// Create a scorer that keeps its scratch across Phase 3 batches.

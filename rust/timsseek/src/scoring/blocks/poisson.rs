@@ -12,7 +12,7 @@ const MAX_ON_CYCLES: usize = (2 * MAX_HALF_WIDTH + 1) as usize;
 const OFF_GUARD_CYCLES: u32 = 2;
 const OFF_FLANK_CYCLES: u32 = 4;
 
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct PoissonEvidence {
     #[feat(ln1p)]
     pub ms2_poisson_llr: f64,

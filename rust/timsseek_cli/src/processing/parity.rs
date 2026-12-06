@@ -298,9 +298,9 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
         .collect();
     let mut scored = Vec::with_capacity(flats.len());
     let mut skips = SkipCounts::default();
+    let mut batch_scorer = scorer.batch_scorer(library, Some(&calibration), Some(&traces), None);
     for batch in flats.chunks(CHUNK_SIZE) {
-        let (rows, _, batch_skips) =
-            scorer.score_traced_batch(library, batch, Some(&calibration), &traces);
+        let (rows, _, batch_skips) = batch_scorer.score(batch);
         scored.extend(rows);
         skips += batch_skips;
     }

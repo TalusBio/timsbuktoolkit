@@ -10,7 +10,7 @@ use timsseek_macros::ScoreBlock;
 use crate::scoring::offsets::MzMobilityOffsets;
 
 /// Stage: finalize (from `MzMobilityOffsets`).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Mobility {
     #[feat(raw, linear = false)]
     pub obs_mobility: f32,

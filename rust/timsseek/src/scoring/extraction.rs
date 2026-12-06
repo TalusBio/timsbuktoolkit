@@ -1,4 +1,4 @@
-//! Shared extraction builder -- used by both CLI (Scorer) and viewer.
+//! Library-query extraction into reused worker buffers.
 
 use crate::data_sources::reference_library::ExpectedIntensity;
 use crate::models::ExpectedIntensities;
@@ -16,42 +16,6 @@ use timsquery::{
 };
 
 use super::skip::SkipReason;
-
-/// Build an extraction from borrowed source geometry and resolved acquisition RT.
-///
-/// top_n_fragments:
-///   Some(n) -> filter_zero_intensity_ions + select_top_n_fragments(n)
-///   None    -> no filtering, all ions kept
-pub fn build_extraction<T, I>(
-    query: &ExtractionQuery<'_, impl timsquery::Target<Label = T>>,
-    mut expected_intensities: ExpectedIntensities<T>,
-    index: &I,
-    tolerance: &PeakTolerance,
-    top_n_fragments: Option<usize>,
-) -> Result<Extraction<T>, SkipReason>
-where
-    T: KeyLike,
-    I: QueriableData<ChromatogramCollector<T, f32>> + MappableRTCycles,
-{
-    let cycle_mapping = index.ms1_cycle_mapping();
-
-    let mut agg = ChromatogramCollector::new(query, cycle_mapping)
-        .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
-
-    index.add_query(&mut agg, tolerance);
-
-    classify_post_add_query(&agg)?;
-
-    if let Some(n) = top_n_fragments {
-        super::pipeline::filter_zero_intensity_ions(&mut agg, &mut expected_intensities);
-        super::pipeline::select_top_n_fragments(&mut agg, &mut expected_intensities, n);
-    }
-
-    Ok(Extraction {
-        expected_intensities,
-        chromatograms: agg,
-    })
-}
 
 /// Fast-path classification of a freshly-populated collector before any
 /// per-cycle scoring runs. Uses the counters bumped inside `add_query`:
@@ -167,6 +131,28 @@ mod tests {
         Row,
         TargetColumnsBuilder,
     };
+
+    /// The reference the reusing path is checked against: a fresh collector
+    /// and owned expected intensities, filtered the same way.
+    fn materialized_extraction(
+        query: &ExtractionQuery<'_, impl timsquery::Target<Label = IonAnnot>>,
+        mut expected_intensities: ExpectedIntensities<IonAnnot>,
+        index: &TestIndex,
+        tolerance: &PeakTolerance,
+        top_n_fragments: Option<usize>,
+    ) -> Extraction<IonAnnot> {
+        let mut agg = ChromatogramCollector::new(query, index.ms1_cycle_mapping()).unwrap();
+        index.add_query(&mut agg, tolerance);
+        classify_post_add_query(&agg).unwrap();
+        if let Some(n) = top_n_fragments {
+            super::super::pipeline::filter_zero_intensity_ions(&mut agg, &mut expected_intensities);
+            super::super::pipeline::select_top_n_fragments(&mut agg, &mut expected_intensities, n);
+        }
+        Extraction {
+            expected_intensities,
+            chromatograms: agg,
+        }
+    }
 
     #[test]
     fn extraction_preserves_source_coordinate() {
@@ -305,14 +291,13 @@ mod tests {
                     query.expected_precursor_envelope(),
                 )
                 .unwrap();
-                let baseline = build_extraction(
+                let baseline = materialized_extraction(
                     &owned_query,
                     expected,
                     &index,
                     &tolerance.peak_tolerance(),
                     top_n,
-                )
-                .unwrap();
+                );
                 build_extraction_into(
                     &mut slot,
                     &direct_query,

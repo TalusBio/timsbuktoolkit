@@ -7,7 +7,7 @@ use timsseek_macros::ScoreBlock;
 use crate::scoring::apex_finding::CandidateMetadata;
 
 /// Stage: finalize (reads apex retention time).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Rt {
     pub library_rt: f32,
     #[feat(round, linear = false)]

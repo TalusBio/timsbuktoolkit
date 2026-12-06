@@ -32,7 +32,6 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 timsrust = { workspace = true }
-rayon = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 

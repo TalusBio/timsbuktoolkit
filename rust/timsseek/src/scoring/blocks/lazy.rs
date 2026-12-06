@@ -9,13 +9,12 @@
 //! `linear = false`, so they all land in the LINEAR lane -- the live path the
 //! ML consumer reads.
 
-use serde::Serialize;
 use timsseek_macros::ScoreBlock;
 
 use crate::scoring::pipeline::SecondaryLazyScoresRaw;
 
 /// Stage: apex (traces are dead by finalize).
-#[derive(Debug, Clone, Copy, Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ApexLazyScores {
     #[feat(ln1p)]
     pub apex_lazyscore: f32,
@@ -26,7 +25,7 @@ pub struct ApexLazyScores {
 }
 
 /// Stage: finalize (from the secondary-query inner/isotope collectors).
-#[derive(Debug, Clone, Copy, Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct SecondaryLazyScores {
     #[feat(ln1p)]
     pub ms2_lazyscore: f32,
@@ -35,7 +34,7 @@ pub struct SecondaryLazyScores {
 }
 
 /// Requires a usable fragment charge and representable +1 isotope for every peak.
-#[derive(Debug, Clone, Copy, Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct FragmentIsotopeScores {
     #[feat(ln1p)]
     pub ms2_isotope_lazyscore: f32,

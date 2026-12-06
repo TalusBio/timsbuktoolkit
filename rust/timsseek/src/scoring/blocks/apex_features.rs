@@ -25,7 +25,7 @@ use crate::scoring::denoise::ShapeTraces;
 
 /// The 11 apex-local features.
 /// Stage: apex (computed while chromatogram buffers are live).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ApexFeatures {
     #[feat(raw)]
     pub peak_shape: f32,
@@ -74,37 +74,14 @@ impl ApexFeatureScratch {
     }
 }
 
-/// Compute all 11 apex-local features at the apex.
+/// Compute all 11 apex-local features at `joint_apex` (the apex-profile pick).
 ///
-/// `fragments` and `precursors` are the raw chromatogram data.
-/// `expected` contains both fragment and precursor predicted intensities.
-/// `cosine_profile` is C(t) = cos(t)^3 * I(t).
-/// `precursor_trace` is the summed precursor intensity trace.
-/// `joint_apex` is the apex cycle index (Pass 1's weighted-apex_profile pick).
-/// `peak_width_cycles` is the FWHM of the cosine profile at that apex.
-pub fn compute_apex_features<T: KeyLike + Default>(
-    fragments: &MzMajorIntensityArray<T, f32>,
-    precursors: &MzMajorIntensityArray<i8, f32>,
-    expected: &ExpectedIntensities<T>,
-    cosine_profile: &[f32],
-    precursor_trace: &[f32],
-    joint_apex: usize,
-    peak_width_cycles: f32,
-) -> ApexFeatures {
-    compute_apex_features_with_traces(
-        fragments,
-        precursors,
-        expected,
-        (cosine_profile, precursor_trace),
-        joint_apex,
-        peak_width_cycles,
-        None,
-        &mut ApexFeatureScratch::new(fragments.num_ions()),
-    )
-}
-
+/// `raw_profiles` is the raw (cosine profile, summed precursor trace) pair;
+/// `shape`, when present, replaces the fragment rows and both profiles with
+/// their smoothed copies for the shape features. `peak_width_cycles` is the
+/// FWHM of the cosine profile at the apex.
 #[allow(clippy::too_many_arguments)]
-pub(in crate::scoring) fn compute_apex_features_with_traces<T: KeyLike + Default>(
+pub(in crate::scoring) fn compute_apex_features<T: KeyLike + Default>(
     fragments: &MzMajorIntensityArray<T, f32>,
     precursors: &MzMajorIntensityArray<i8, f32>,
     expected: &ExpectedIntensities<T>,

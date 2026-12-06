@@ -1,4 +1,3 @@
-use calibrt::LibraryRT;
 use eframe::egui;
 use egui::Color32;
 use egui_dock::{
@@ -14,7 +13,7 @@ use timsquery::ion::IonAnnot;
 use timsquery::models::tolerance::Tolerance;
 use timsquery::serde::IndexedPeaksHandle;
 
-use crate::calibration::ViewerCalibrationState;
+use crate::calibration::ViewerCalibration;
 use crate::chromatogram_processor::SmoothingMethod;
 use crate::cli::Cli;
 use crate::computed_state::{
@@ -303,8 +302,8 @@ pub struct ViewerApp {
     /// Countdown duration in seconds before capture
     screenshot_delay_secs: f32,
 
-    /// Calibration state machine (background scoring + calibrt)
-    calibration: ViewerCalibrationState,
+    /// Loaded RT calibration, for library-RT projection
+    calibration: ViewerCalibration,
 }
 
 fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
@@ -377,7 +376,7 @@ impl ViewerApp {
                         cancellation_token: None,
                         screenshot_state: ScreenshotState::default(),
                         screenshot_delay_secs: 3.0,
-                        calibration: ViewerCalibrationState::from_snapshot(
+                        calibration: ViewerCalibration::from_snapshot(
                             state.calibration_snapshot,
                             state.calibration_rt_axis,
                         ),
@@ -417,7 +416,7 @@ impl ViewerApp {
             cancellation_token: None,
             screenshot_state: ScreenshotState::default(),
             screenshot_delay_secs: 3.0,
-            calibration: ViewerCalibrationState::default(),
+            calibration: ViewerCalibration::default(),
         }
     }
 
@@ -558,22 +557,9 @@ impl ViewerApp {
             // If calibration is available, project the library RT to measured RT
             let elution_group_owned = elution_group.clone();
             let observed_rt = elution_group.rt().and_then(|rt| {
-                let curve = self
-                    .calibration
-                    .calibration_state
-                    .as_ref()
-                    .filter(|_| &self.calibration.library_rt_axis == rt.axis)
-                    .and_then(|cs| cs.curve());
-                match curve {
-                    Some(curve) => match curve.predict(LibraryRT(rt.value.0 as f64)) {
-                        Ok(rt) => Some(timsquery::ObservedRTSeconds(rt.0 as f32)),
-                        Err(calibrt::CalibRtError::OutOfBounds(seconds)) => {
-                            Some(timsquery::ObservedRTSeconds(seconds as f32))
-                        }
-                        Err(_) => None,
-                    },
-                    None => None,
-                }
+                self.calibration
+                    .project(rt.value.0, rt.axis)
+                    .map(|seconds| timsquery::ObservedRTSeconds(seconds as f32))
             });
             let expected_intensities_owned = expected_intensities.clone();
             let settings = ChromatogramSettings {
@@ -729,17 +715,7 @@ impl ViewerApp {
                             elution_groups.get_elem(selected_idx as usize)
                         && let Some(rt) = elution_group.rt()
                     {
-                        let calibrated_rt = self
-                            .calibration
-                            .calibration_state
-                            .as_ref()
-                            .filter(|_| &self.calibration.library_rt_axis == rt.axis)
-                            .and_then(|cs| cs.curve())
-                            .and_then(|curve| match curve.predict(LibraryRT(rt.value.0 as f64)) {
-                                Ok(y) => Some(y.0),
-                                Err(calibrt::CalibRtError::OutOfBounds(y)) => Some(y),
-                                Err(_) => None,
-                            });
+                        let calibrated_rt = self.calibration.project(rt.value.0, rt.axis);
                         // Only measured seconds belong on the acquisition-time plot.
                         if matches!(rt.axis, timsquery::RtAxis::Seconds) {
                             self.computed.insert_reference_line(
@@ -1467,15 +1443,6 @@ impl eframe::App for ViewerApp {
         // Check if background computation completed
         self.check_chromatogram_completion();
 
-        // Poll calibration background thread
-        if self.calibration.poll() {
-            ctx.request_repaint();
-        }
-        // Keep polling while calibration is running (egui won't repaint without input otherwise)
-        if self.calibration.is_active() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        }
-
         // Generate MS2 spectrum and mobility data if RT was clicked
         self.handle_rt_click();
 
@@ -1518,7 +1485,7 @@ struct AppTabViewer<'a> {
     mobility_panel: &'a mut MobilityPanel,
     screenshot_delay_secs: &'a mut f32,
     screenshot_state: &'a mut ScreenshotState,
-    calibration: &'a mut ViewerCalibrationState,
+    calibration: &'a mut ViewerCalibration,
 }
 
 impl<'a> AppTabViewer<'a> {
@@ -1765,19 +1732,7 @@ impl<'a> TabViewer for AppTabViewer<'a> {
                     .render(ui, self.computed.mobility_data());
             }
             Pane::Calibration => {
-                // Get selected peptide's library RT for overlay on heatmap
-                let selected_library_rt = self.ui.selected_index.and_then(|idx| {
-                    let eg_data = self.data.elution_groups.as_ref()?;
-                    let (eg, _) = eg_data.get_elem(idx).ok()?;
-                    eg.rt().map(|rt| rt.value.0 as f64)
-                });
-                self.calibration.render_panel(
-                    ui,
-                    &self.data.indexed_data,
-                    &self.data.elution_groups,
-                    &mut self.data.tolerance,
-                    selected_library_rt,
-                );
+                self.calibration.render_panel(ui, &self.data.indexed_data);
             }
         }
     }

@@ -17,7 +17,7 @@ use crate::scoring::{
 };
 
 /// Stage: finalize (per-ion m/z and mobility errors from the apex offsets).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct IonErrors {
     #[feat(raw, isna)]
     pub ms2_mz_errors: [f32; NUM_MS2_IONS],

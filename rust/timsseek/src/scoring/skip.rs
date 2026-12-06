@@ -37,8 +37,6 @@ pub enum SkipReason {
     ApexInsufficientData,
     /// NaN / Inf surfaced in scoring math (indicates upstream data pathology).
     ApexNonFiniteScore,
-    /// `finalize_results` failed to assemble the ScoredCandidate.
-    FinalizeError,
     /// Invariant violation (KeyNotFound / IndexOutOfBounds / VectorLength).
     /// Non-zero counts here indicate a bug, not data quality.
     InvariantViolation,
@@ -55,7 +53,6 @@ impl SkipReason {
             Self::ApexEmptyData => "empty apex data",
             Self::ApexInsufficientData => "insufficient apex data",
             Self::ApexNonFiniteScore => "non-finite apex score",
-            Self::FinalizeError => "finalization error",
             Self::InvariantViolation => "invariant violation",
         }
     }
@@ -86,21 +83,6 @@ pub fn apex_error_to_skip(err: &DataProcessingError) -> SkipReason {
     }
 }
 
-/// Same mapping, but scoped to the finalize phase so unmapped failures land
-/// in the `FinalizeError` bucket rather than `ApexEmptyData`.
-pub fn finalize_error_to_skip(err: &DataProcessingError) -> SkipReason {
-    match err {
-        DataProcessingError::ExpectedSlicesSameLength { .. } => SkipReason::InvariantViolation,
-        DataProcessingError::TimsQueryDataProcessingError { error, .. } => {
-            match classify_tq_error(error) {
-                SkipReason::InvariantViolation => SkipReason::InvariantViolation,
-                _ => SkipReason::FinalizeError,
-            }
-        }
-        _ => SkipReason::FinalizeError,
-    }
-}
-
 /// Per-reason skip counts for a single phase. Mergeable across rayon workers
 /// via `AddAssign`; serialized into `PipelineReport`.
 #[derive(Debug, Default, Clone, Copy, Serialize)]
@@ -113,6 +95,7 @@ pub struct SkipCounts {
     pub apex_empty_data: u32,
     pub apex_insufficient_data: u32,
     pub apex_non_finite_score: u32,
+    /// Always 0: assembling a scored row cannot fail. Kept so the report key stays.
     pub finalize_error: u32,
     pub invariant_violation: u32,
 }
@@ -130,7 +113,6 @@ impl SkipCounts {
             SkipReason::ApexEmptyData => &mut self.apex_empty_data,
             SkipReason::ApexInsufficientData => &mut self.apex_insufficient_data,
             SkipReason::ApexNonFiniteScore => &mut self.apex_non_finite_score,
-            SkipReason::FinalizeError => &mut self.finalize_error,
             SkipReason::InvariantViolation => &mut self.invariant_violation,
         };
         *slot = slot.saturating_add(1);
@@ -205,7 +187,7 @@ impl SkipCounts {
                 apex_non_finite_score,
                 SkipReason::ApexNonFiniteScore.as_str(),
             ),
-            (finalize_error, SkipReason::FinalizeError.as_str()),
+            (finalize_error, "finalization error"),
             (invariant_violation, SkipReason::InvariantViolation.as_str()),
         ]
     }
@@ -286,10 +268,10 @@ mod tests {
         a.bump(SkipReason::RetentionTimeOutOfBounds);
         let mut b = SkipCounts::default();
         b.bump(SkipReason::RetentionTimeOutOfBounds);
-        b.bump(SkipReason::FinalizeError);
+        b.bump(SkipReason::InvariantViolation);
         a += b;
         assert_eq!(a.retention_time_out_of_bounds, 2);
-        assert_eq!(a.finalize_error, 1);
+        assert_eq!(a.invariant_violation, 1);
         assert_eq!(a.total(), 3);
     }
 

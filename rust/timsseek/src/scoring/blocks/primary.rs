@@ -4,7 +4,7 @@ use timsseek_macros::ScoreBlock;
 
 /// Stage: apex (main_score is the weighted product at the joint apex;
 /// deltas compare against the 2nd/3rd global peaks).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct PrimaryScores {
     #[feat(log2)]
     pub main_score: f32,
@@ -15,9 +15,8 @@ pub struct PrimaryScores {
 }
 
 impl PrimaryScores {
-    /// What [`Stage::Final`](crate::scoring::Stage::Final) ranks candidates
-    /// by. `TraceScorer::rank_at` and every later sort read it here, so the
-    /// two cannot disagree. May be non-finite; `rank_at` rejects that.
+    /// What main scoring ranks candidates by. Every later sort reads it here,
+    /// so no two can disagree. May be non-finite.
     pub fn rank(&self) -> f32 {
         self.main_score
     }

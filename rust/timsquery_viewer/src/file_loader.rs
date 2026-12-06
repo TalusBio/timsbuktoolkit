@@ -164,7 +164,7 @@ impl FileLoader {
 ///
 /// This is the SAME columnar `ReferenceLibrary` arena the timsseek CLI scores
 /// (loaded via `ReferenceLibrary::from_file`). Iteration is via `item_at(flat)`
-/// `RefQuery` flyweights: the geometry feeds `build_extraction` + `TraceScorer`
+/// `RefQuery` flyweights: the geometry feeds extraction + `TraceScorer`
 /// and the reference intensities + isotope envelope come from the flyweight's
 /// `ExpectedIntensity` impl, which routes the envelope through
 /// library-wide C/S plan (composition or mass-estimated counts). There is no private
@@ -201,16 +201,12 @@ impl ElutionGroupData {
     /// The scored slot at UI ordinal `idx`. The viewer's lists are ordinals
     /// into its own display order; this is the one place an ordinal becomes an
     /// arena index, and it is checked against the arena.
-    pub fn flat(&self, idx: usize) -> FlatIdx {
+    fn flat(&self, idx: usize) -> FlatIdx {
         self.inner
             .geometry()
             .flats()
             .nth(idx)
             .expect("row ordinal past the end of the library")
-    }
-
-    pub fn rt_axis(&self) -> &timsquery::RtAxis {
-        self.inner.geometry().rt_axis()
     }
 
     fn item_at(&self, idx: usize) -> RefQuery<'_> {

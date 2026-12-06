@@ -4,7 +4,7 @@
 use timsseek_macros::ScoreBlock;
 
 /// Stage: apex (intensity sums at the joint apex).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Intensities {
     #[feat(ln1p)]
     pub ms2_summed_intensity: f32,

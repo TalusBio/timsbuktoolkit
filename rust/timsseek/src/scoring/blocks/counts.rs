@@ -5,7 +5,7 @@
 use timsseek_macros::ScoreBlock;
 
 /// Stage: apex (peak-shape counts).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ApexCounts {
     #[feat(raw)]
     pub rising_cycles: u8,
@@ -16,7 +16,7 @@ pub struct ApexCounts {
 }
 
 /// Stage: finalize (number of scored fragment ions).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct FinalizeCounts {
     #[feat(raw)]
     pub n_scored_fragments: u8,

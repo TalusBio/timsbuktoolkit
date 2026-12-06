@@ -697,7 +697,9 @@ mod tests {
             denoise_traces: true,
         };
         let batch: Vec<_> = library.geometry().flats().collect();
-        let (scored, _, skips) = scorer.score_traced_batch(&library, &batch, None, &trace.phase3);
+        let (scored, _, skips) = scorer
+            .batch_scorer(&library, None, Some(&trace.phase3), None)
+            .score(&batch);
         assert!(scored.is_empty());
         assert_eq!(skips.fragments_outside_scan_range, 3);
 

@@ -1,30 +1,10 @@
-//! Logic for finding the apex of a peptide elution profile.
+//! Per-extraction trace scoring: the per-cycle traces of one extraction, the
+//! apex pick on them, and the apex-stage score blocks.
 //!
-//! An efficient, accumulator-based scoring engine that avoids intermediate
-//! data transposition.
-//!
-//! # Usage
-//!
-//! ```ignore
-//! use timsseek::scoring::apex_finding::{TraceScorer, CandidateContext};
-//!
-//! // 1. Create a reusable scorer (one per thread)
-//! let mut scorer = TraceScorer::new(chromatogram_collector.num_cycles());
-//!
-//! // 2. Create the context for a specific query
-//! let context = CandidateContext {
-//!     is_target: true,
-//!     charge: 2,
-//!     expected_intensities: expected,
-//!     chromatograms: chromatogram_collector,
-//! };
-//!
-//! // 3. Score (reusing the scorer's internal buffers)
-//! let score = scorer.find_apex(&context, rt_mapping_fn).unwrap();
-//! println!("Found apex at RT: {} ms with score {}", score.retention_time_ms, score.score);
-//! ```
-
-use std::fmt::Display;
+//! A [`TraceScorer`] is reused per worker thread across extractions.
+//! [`TraceScorer::find_apex_location`] serves calibrant search (the calibrant
+//! rank at the pick); [`TraceScorer::find_apex`] serves main scoring (every
+//! apex block at the pick).
 
 use crate::data_sources::reference_library::RowHandles;
 use timsquery::models::OwnedSourceId;
@@ -42,12 +22,12 @@ use crate::scoring::apex_dsp::SCRIBE_FLOOR;
 use crate::scoring::blocks::apex_evidence::{
     ApexEvidence,
     CoelutionScratch,
-    compute_apex_evidence_with_traces,
+    compute_apex_evidence,
 };
 use crate::scoring::blocks::apex_features::{
     ApexFeatureScratch,
     ApexFeatures,
-    compute_apex_features_with_traces,
+    compute_apex_features,
     compute_weighted_score,
 };
 use crate::scoring::blocks::counts::ApexCounts;
@@ -59,26 +39,12 @@ use crate::scoring::stage::{
     Stage,
 };
 use crate::utils::top_n_array::TopNArray;
-use serde::Serialize;
 use timsquery::models::aggregators::ChromatogramCollector;
 use timsquery::traits::KeyLike;
 use timsquery::{
     MzMobilityStatsCollector,
     SpectralCollector,
 };
-
-/// Expected intensities and extracted traces with a caller-defined label.
-/// The label is opaque to apex finding and independent of analyte chemistry.
-#[derive(Debug)]
-pub struct CandidateContext<T: KeyLike, L: Display> {
-    /// Caller-defined label, not a chemical representation.
-    pub label: L,
-    pub charge: u8,
-    /// The expected theoretical intensities of precursor and fragment ions.
-    pub expected_intensities: ExpectedIntensities<T>,
-    /// The observed chromatogram data collected from the instrument.
-    pub query_values: ChromatogramCollector<T, f32>,
-}
 
 /// Reference values and library handles carried through candidate scoring.
 /// Chemistry stays in the owning library, resolved through `handles.row`.
@@ -235,7 +201,7 @@ fn accumulate_pass1_chunks(
 }
 
 /// Stores time-resolved scores for every cycle in the chromatogram.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ElutionTraces {
     /// Per-cycle cosine similarity (sqrt-transformed expected).
     pub cosine_trace: Vec<f32>,
@@ -518,9 +484,8 @@ impl TraceScorer {
     /// `score_at` across cycles would otherwise redo four full-slice passes
     /// (2x argmax, 2x `area_uniqueness` total-sum) per cycle, making the sweep
     /// O(cycles^2). Needs `&mut self` only for `coel_scratch` reuse.
-    /// Thin wrapper over
-    /// [`crate::scoring::blocks::apex_evidence::compute_apex_evidence`],
-    /// binding the profiles and scratch this scorer already owns.
+    /// Thin wrapper over `compute_apex_evidence`, binding the profiles and
+    /// scratch this scorer already owns.
     pub fn apex_evidence<T: KeyLike>(&mut self, scoring_ctx: &Extraction<T>) -> ApexEvidence {
         let fragments = &scoring_ctx.chromatograms.fragments;
         let shape_rows = self
@@ -528,7 +493,7 @@ impl TraceScorer {
             .as_ref()
             .and_then(|shape| shape.view(fragments))
             .map_or(&fragments.arr, |shape| shape.fragments);
-        compute_apex_evidence_with_traces(
+        compute_apex_evidence(
             &self.cosine_profile,
             &self.scribe_profile,
             fragments,
@@ -587,7 +552,7 @@ impl TraceScorer {
             super::apex_dsp::estimate_fwhm(&self.cosine_profile, effective_apex);
         let fragments = &scoring_ctx.chromatograms.fragments;
         let shape = self.shape.as_ref().and_then(|shape| shape.view(fragments));
-        let features = compute_apex_features_with_traces(
+        let features = compute_apex_features(
             fragments,
             &scoring_ctx.chromatograms.precursors,
             &scoring_ctx.expected_intensities,
@@ -651,28 +616,19 @@ impl TraceScorer {
         })
     }
 
-    /// THE definition of what `stage` ranks by, evaluated at `at.apex_cycle`
-    /// of the extraction last prepared for that same stage.
-    ///
-    /// `at` is also the peak context (rise/fall) for scores that use one, so
-    /// a caller can rank at a forced cycle via [`Self::location_at`] without
-    /// any input from the apex finder.
+    /// THE definition of what the calibrant stage ranks by: the MS2 lazyscore
+    /// at `at.apex_cycle` of the extraction last prepared for
+    /// [`Stage::Calibrant`].
     ///
     /// # Panics
     ///
-    /// Panics if the traces were not prepared for `stage`, or if
+    /// Panics if the traces were not prepared for [`Stage::Calibrant`], or if
     /// `at.apex_cycle` is outside them.
-    pub fn rank_at<T: KeyLike>(
-        &mut self,
-        stage: Stage,
-        scoring_ctx: &Extraction<T>,
-        at: &ApexLocation,
-        rt_mapper: &dyn Fn(usize) -> u32,
-    ) -> Result<RankScore, DataProcessingError> {
+    pub fn rank_at(&self, at: &ApexLocation) -> Result<RankScore, DataProcessingError> {
         assert_eq!(
             self.prepared,
-            Some(stage),
-            "rank_at({stage:?}) on traces prepared for {:?}",
+            Some(Stage::Calibrant),
+            "rank_at on traces prepared for {:?}",
             self.prepared
         );
         let cycles = self.traces.ms2_lazyscore.len();
@@ -681,14 +637,7 @@ impl TraceScorer {
             "apex_cycle={} cycles={cycles}",
             at.apex_cycle
         );
-        match stage {
-            Stage::Calibrant => RankScore::new(self.traces.ms2_lazyscore[at.apex_cycle]),
-            Stage::Final => {
-                let evidence = self.apex_evidence(scoring_ctx);
-                let blocks = self.score_at(scoring_ctx, &evidence, at.apex_cycle, at, rt_mapper)?;
-                RankScore::new(blocks.rank())
-            }
-        }
+        RankScore::new(self.traces.ms2_lazyscore[at.apex_cycle])
     }
 
     /// Phase-1 entry: calibrant trace preparation + apex location + the
@@ -705,7 +654,7 @@ impl TraceScorer {
         self.prepare(Stage::Calibrant, scoring_ctx)?;
         let cycle_offset = scoring_ctx.chromatograms.cycle_offset();
         let location = self.suggest_apex(rt_mapper, cycle_offset)?;
-        let rank = self.rank_at(Stage::Calibrant, scoring_ctx, &location, rt_mapper)?;
+        let rank = self.rank_at(&location)?;
         Ok((location, rank))
     }
 
@@ -1101,7 +1050,7 @@ fn count_falling_steps(start: usize, step: i32, slc: &[f32]) -> u8 {
 }
 
 /// Applies a 1D Gaussian blur in-place.
-pub fn gaussblur_in_place(x: &mut [f32]) {
+fn gaussblur_in_place(x: &mut [f32]) {
     let len = x.len();
     if len < 3 {
         return;
@@ -1209,40 +1158,13 @@ mod tests {
     }
 
     #[test]
-    fn final_rank_matches_the_phase3_entry_point() {
-        let candidate = extraction(
-            &[0.0, 1.0, 4.0, 21.0, 7.0, 1.0, 0.0],
-            &[0.0, 1.0, 1.0, 8.0, 2.0, 0.0, 0.0],
-        );
-        let mut scorer = TraceScorer::with_denoising(7, 1, true);
-        let full = scorer.find_apex(&candidate, &rt_ms).unwrap();
-
-        scorer.prepare(Stage::Final, &candidate).unwrap();
-        let picked = scorer.suggest_apex(&rt_ms, 0).unwrap();
-        let rank = scorer
-            .rank_at(Stage::Final, &candidate, &picked, &rt_ms)
-            .unwrap();
-        assert_eq!(rank.get().to_bits(), full.primary.main_score.to_bits());
-
-        // A forced cycle is ranked with its own peak context.
-        let forced = scorer.location_at(5, &rt_ms, 0);
-        assert_eq!(forced.apex_cycle, 5);
-        assert_eq!(forced.retention_time_ms, rt_ms(5));
-        assert!(
-            scorer
-                .rank_at(Stage::Final, &candidate, &forced, &rt_ms)
-                .unwrap()
-                < rank
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "rank_at(Final) on traces prepared for Some(Calibrant)")]
+    #[should_panic(expected = "rank_at on traces prepared for Some(Final)")]
     fn rank_at_rejects_traces_of_another_stage() {
         let candidate = extraction(&[0.0, 2.0, 9.0, 3.0], &[0.0, 1.0, 4.0, 1.0]);
         let mut scorer = TraceScorer::new(4, 1);
         let (location, _) = scorer.find_apex_location(&candidate, &rt_ms).unwrap();
-        let _ = scorer.rank_at(Stage::Final, &candidate, &location, &rt_ms);
+        scorer.find_apex(&candidate, &rt_ms).unwrap();
+        let _ = scorer.rank_at(&location);
     }
 
     #[test]

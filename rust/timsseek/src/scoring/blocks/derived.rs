@@ -14,7 +14,7 @@ use crate::scoring::results::ScoringFields;
 
 /// Cross-field interaction features (ML-only). Field names ARE the feature
 /// names; order is the emission order.
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Derived {
     #[feat(log2)]
     pub main_over_delta_next: f64,

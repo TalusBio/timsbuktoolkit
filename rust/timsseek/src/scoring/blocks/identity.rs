@@ -15,18 +15,15 @@ use crate::scoring::blocks::{
     ScoreBlock,
 };
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct Identity {
     /// Stored arena row, used for row-based tie-breaking and output lookup.
-    /// Opaque and excluded from serialization.
-    #[serde(skip)]
+    /// Opaque.
     pub row: RowIdx,
     /// Opaque competition-group handle; combined with charge for competition.
-    #[serde(skip)]
     pub group: GroupCode,
     /// Owned source-row key used to canonicalize rescoring order across library
     /// reloads. Parquet resolves its ID columns from `row`, not this copy.
-    #[serde(skip)]
     pub source_id: OwnedSourceId,
     pub precursor_mz: f64,
     pub precursor_charge: u8,

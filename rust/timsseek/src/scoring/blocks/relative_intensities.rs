@@ -15,7 +15,7 @@ use crate::scoring::{
 };
 
 /// Stage: finalize (per-ion relative intensities from the apex collector).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct RelativeIntensities {
     #[feat(raw)]
     pub ms2_intensity_ratios: [f32; NUM_MS2_IONS],

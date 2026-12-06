@@ -1,4 +1,3 @@
-use serde::Serialize;
 // The derive and the trait share a name but live in different namespaces
 // (macro vs type), so both are in scope here unambiguously.
 use timsseek_macros::ScoreBlock;
@@ -74,7 +73,7 @@ pub struct FinalizeInputs<'a> {
 /// [`Self::neutralize_mobility`] (only the mobility-derived blocks
 /// participate) stay hand-written below: adding a block is a two-place edit
 /// (this list + `compute`), not five.
-#[derive(Debug, Clone, Serialize, ScoreBlock)]
+#[derive(Debug, Clone, ScoreBlock)]
 pub struct ScoringFields {
     #[block]
     pub identity: Identity,
@@ -145,15 +144,14 @@ impl ScoringFields {
 }
 
 /// Phase 3 output. All scoring fields guaranteed populated.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub scoring: ScoringFields,
-    #[serde(skip)]
     pub(super) shadow_context: Option<ShadowContext>,
 }
 
 /// After target-decoy competition.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct CompetedCandidate {
     pub scoring: ScoringFields,
     /// Scratch field for CrossValidatedScorer (written during rescore)
@@ -173,7 +171,7 @@ impl CompetedCandidate {
 }
 
 /// After rescoring. Written to Parquet.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct FinalResult {
     pub scoring: ScoringFields,
     pub discriminant_score: f32,
