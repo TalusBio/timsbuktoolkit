@@ -1,0 +1,51 @@
+{
+  "dropped_cycles": [],
+  "label_counts": {
+    "competed": [
+      121,
+      30
+    ],
+    "scored": [
+      138,
+      227
+    ],
+    "written": [
+      121,
+      30
+    ]
+  },
+  "phase1_detail": {
+    "n_passed_filter": 474,
+    "n_scored": 465,
+    "skips": {
+      "apex_empty_data": 3,
+      "apex_insufficient_data": 0,
+      "apex_non_finite_score": 0,
+      "finalize_error": 0,
+      "fragments_outside_scan_range": 0,
+      "invariant_violation": 0,
+      "no_expected_fragments": 0,
+      "no_observed_signal": 6,
+      "precursor_out_of_fragmented_range": 6,
+      "retention_time_out_of_bounds": 0
+    }
+  },
+  "phase3_skips": {
+    "apex_empty_data": 2,
+    "apex_insufficient_data": 0,
+    "apex_non_finite_score": 0,
+    "finalize_error": 0,
+    "fragments_outside_scan_range": 0,
+    "invariant_violation": 0,
+    "no_expected_fragments": 0,
+    "no_observed_signal": 89,
+    "precursor_out_of_fragmented_range": 6,
+    "retention_time_out_of_bounds": 18
+  },
+  "raw_scores": false,
+  "targets_at_10pct_qval": 111,
+  "targets_at_1pct_qval": 0,
+  "targets_at_5pct_qval": 0,
+  "total_after_competition": 151,
+  "total_scored": 365
+}

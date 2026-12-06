@@ -10,8 +10,10 @@
 //!
 //! - `e2e_*`: the production orchestration ([`super::execute_pipeline`]) with
 //!   shadows on, the Phase-1 dump and a precursor trace of every target row;
-//!   `e2e_raw_*` the same for a decoy-free library (the raw path). Their
-//!   outputs are the files a user gets.
+//!   `e2e_raw_*` the same for a decoy-free library (the raw path);
+//!   `e2e_smoothing_off_*` the supervised path with main-scoring smoothing
+//!   off and one slot rejected at the apex stage. Their outputs are the files
+//!   a user gets.
 //! - `schema_*`, `lanes_*`: Parquet schemas (supervised and raw) and ordered
 //!   lane names for the fixture library, an RT-absent isotope-disabled one,
 //!   and a decoy-free one.
@@ -162,6 +164,51 @@ fn stage_split_parity_calibrated_rt_nan_exactly_on_full_run() {
     }
     assert!(score(&run.library, &run.broad_bounds()).all(|rt| rt.calibrated_rt_seconds.is_nan()));
     assert!(score(&rt_absent, calibration.bounds()).all(|rt| rt.calibrated_rt_seconds.is_nan()));
+}
+
+/// The supervised path with main-scoring smoothing off, on a library whose
+/// row 0 has zero predicted fragment intensities: that strongly eluting
+/// target extracts and is then rejected at the apex stage.
+#[test]
+fn stage_split_parity_e2e_smoothing_off() {
+    let mut run = SyntheticRun::build();
+    run.scorer.denoise_traces = false;
+    let library = run.library_with(LibraryOptions {
+        zero_predictions: true,
+        ..LibraryOptions::DEFAULT
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let selection_path = dir.path().join("trace_request.tsv");
+    write_trace_request(&library, &selection_path);
+    let selection = precursor_trace::TraceSelection::read(&selection_path, &library).unwrap();
+    let out = dir.path().join("out");
+    let report = in_pool(|| run_e2e_on(&library, &run, &out, Some(&selection), true));
+
+    check_golden(
+        "e2e_smoothing_off_results.tsv",
+        &decode_results(&out.join(RESULTS_PARQUET)),
+        &[0, 1, 2],
+    );
+    let trace = read(&out.join(crate::artifacts::PRECURSOR_TRACE_TSV));
+    let dropped = column(&trace, "dropped_stage");
+    assert!(
+        trace
+            .lines()
+            .any(|line| line.split('\t').nth(dropped) == Some("phase3_apex")),
+        "the zero-prediction row must be rejected at the apex stage"
+    );
+    let trace_key = [column(&trace, "library_id"), column(&trace, "variant")];
+    check_golden("e2e_smoothing_off_precursor_trace.tsv", &trace, &trace_key);
+    check_golden(
+        "e2e_smoothing_off_phase1_candidates.tsv",
+        &sorted_body(&read(&out.join(PHASE1_CANDIDATES_TSV))),
+        &[0, 1, 2, 3],
+    );
+    check_golden(
+        "e2e_smoothing_off_report.json",
+        &report_without_timings(&report),
+        &[],
+    );
 }
 
 /// The decoy-free (raw) path over the same run: full-RT scoring, shadows on,

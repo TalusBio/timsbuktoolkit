@@ -141,6 +141,10 @@ pub struct LibraryOptions {
     /// `false` relabels one fragment as an unknown ion (`?1`), which turns
     /// fragment-isotope scores off library-wide.
     pub fragment_isotopes: bool,
+    /// `true` zeroes the predicted fragment intensities of row 0, a strongly
+    /// eluting target: it still extracts, but its apex profile is zero, so
+    /// main scoring rejects it at the apex stage.
+    pub zero_predictions: bool,
 }
 
 impl LibraryOptions {
@@ -149,6 +153,7 @@ impl LibraryOptions {
         decoys: DecoyPolicy::IfMissing,
         rt: true,
         fragment_isotopes: true,
+        zero_predictions: false,
     };
 }
 
@@ -393,7 +398,13 @@ fn seal_library(rows: &[LibraryRow], options: LibraryOptions) -> ReferenceLibrar
     let geom = builder.seal(options.decoys).expect("fixture rows seal");
     let frag_intens = rows
         .iter()
-        .flat_map(|row| row.intensities.iter().copied())
+        .enumerate()
+        .flat_map(|(index, row)| {
+            let zeroed = index == 0 && options.zero_predictions;
+            row.intensities
+                .iter()
+                .map(move |&intensity| if zeroed { 0.0 } else { intensity })
+        })
         .collect();
     ReferenceLibrary::from_sealed_arena(timsquery::serde::TargetTable::Mzpaf {
         geom,
