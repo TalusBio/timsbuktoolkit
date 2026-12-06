@@ -28,10 +28,10 @@ pub enum SkipReason {
     FragmentsOutsideScanRange,
     /// Extraction ran, quad windows matched, but zero peaks landed in any
     /// chromatogram cell. Common for true-negative peptides. Lets us skip
-    /// `filter_zero_intensity_ions` and `find_apex` work.
+    /// pruning and trace work.
     NoObservedSignal,
-    /// Extraction ran, but `find_apex` / `find_apex_location` saw no observed
-    /// intensity at all (all traces empty).
+    /// Extraction ran, but the finder found no positive `apex_profile` value
+    /// (empty, all-NaN, all −∞ or all-zero profile).
     ApexEmptyData,
     /// Too few cycles in the RT window to compute traces reliably.
     ApexInsufficientData,

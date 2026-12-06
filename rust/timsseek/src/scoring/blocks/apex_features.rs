@@ -21,7 +21,7 @@ use crate::scoring::apex_dsp::{
     fill_gaussian_reference,
     pearson_correlation,
 };
-use crate::scoring::denoise::ShapeTraces;
+use crate::scoring::denoise::SmoothedView;
 
 /// The 11 apex-local features.
 /// Stage: apex (computed while chromatogram buffers are live).
@@ -88,7 +88,7 @@ pub(in crate::scoring) fn compute_apex_features<T: KeyLike + Default>(
     raw_profiles: (&[f32], &[f32]),
     joint_apex: usize,
     peak_width_cycles: f32,
-    shape: Option<ShapeTraces<'_>>,
+    shape: Option<SmoothedView<'_>>,
     scratch: &mut ApexFeatureScratch,
 ) -> ApexFeatures {
     let apex = joint_apex;

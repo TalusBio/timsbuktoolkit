@@ -21,6 +21,12 @@ use alloc_track::{
     current,
 };
 use timsquery::models::FlatIdx;
+use timsseek::scoring::pipeline::TOP_N_FRAGMENTS;
+use timsseek::scoring::traces::{
+    Smoothing,
+    TraceBuffers,
+    TraceSpec,
+};
 use timsseek::scoring::{
     CalibrationConfig,
     PrescoreTimings,
@@ -114,6 +120,7 @@ fn measure_all() -> Vec<Row> {
             candidates: 0,
         });
     }
+    assert_smoothing_only_where_spec_smooths(&rows, num_cycles);
 
     // Phase 3, calibrated: warm the worker on every slot, then measure.
     let mut scorer = run.scorer.batch_scorer(
@@ -206,4 +213,31 @@ fn compare(baseline: &str, rows: &[Row]) {
         eprintln!("below the 0a baseline (re-bless to lock in): {lowered:#?}");
     }
     assert!(failures.is_empty(), "allocation regressions: {failures:#?}");
+}
+
+/// The two main workers differ by exactly the smoothing buffers, and the
+/// calibrant worker allocates exactly the raw trace buffers: neither the
+/// calibrant nor a smoothing-off worker owns smoothing buffers.
+fn assert_smoothing_only_where_spec_smooths(rows: &[Row], num_cycles: usize) {
+    let bytes = |name: &str| {
+        rows.iter()
+            .find(|row| row.name == name)
+            .expect("worker row measured")
+            .allocated
+            .bytes
+    };
+    let traces = |smoothing| {
+        let spec = TraceSpec::new(smoothing);
+        let (buffers, allocated) = measure(|| TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS));
+        drop(buffers);
+        allocated.bytes
+    };
+    let raw = traces(Smoothing::Off);
+    let smoothing_bytes = traces(Smoothing::SavGol7) - raw;
+    assert!(smoothing_bytes > 0, "smoothing buffers allocate");
+    assert_eq!(
+        bytes("worker_init.main_smoothed") - bytes("worker_init.main_raw"),
+        smoothing_bytes
+    );
+    assert_eq!(bytes("worker_init.calibrant"), raw);
 }

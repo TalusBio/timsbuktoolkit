@@ -32,16 +32,19 @@ Parallelism is compile-time gated through `utils/maybe_par.rs`, so
 
 ## Apex scoring
 
-Prescore and full scoring share `compute_traces()`
-(`scoring/apex_finding.rs`), which produces the per-cycle elution traces and a
-composite apex profile; the apex is that profile's argmax.
+Prescore and full scoring share one trace fill (`TraceBuffers::fill`,
+`scoring/traces.rs`), which produces the per-cycle elution traces and a
+composite apex profile; the finder (`profile_argmax`, `scoring/apex_finding.rs`)
+takes that profile's argmax, and `Located` binds the pick to the fill. Main
+scoring may also smooth the fill (`[analysis] denoise_traces`); calibrant
+search never does.
 
 * **Phase 1** stops there. The apex comes from the profile, but calibrants are
   ranked by a separate score: the MS2 lazyscore at that apex cycle
-  (`TraceScorer::rank_at`, `Stage::Calibrant`), *not* the profile peak and not
-  an evidence term.
-* **Phase 3** additionally computes `ApexEvidence` (extraction-global, so
-  computed once) and evaluates the apex-local features at the chosen cycle.
+  (`calibrant_rank`, `scoring/rank.rs`), *not* the profile peak and not an
+  evidence term.
+* **Phase 3** additionally runs `measure_apex`: `ApexEvidence`
+  (extraction-global) and the apex-local features at the pick.
   `main_score` combines them multiplicatively -- evidence scaled by a product
   over the apex features.
 

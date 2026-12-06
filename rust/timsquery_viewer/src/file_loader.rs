@@ -164,7 +164,7 @@ impl FileLoader {
 ///
 /// This is the SAME columnar `ReferenceLibrary` arena the timsseek CLI scores
 /// (loaded via `ReferenceLibrary::from_file`). Iteration is via `item_at(flat)`
-/// `RefQuery` flyweights: the geometry feeds extraction + `TraceScorer`
+/// `RefQuery` flyweights: the geometry feeds extraction + the trace fill
 /// and the reference intensities + isotope envelope come from the flyweight's
 /// `ExpectedIntensity` impl, which routes the envelope through
 /// library-wide C/S plan (composition or mass-estimated counts). There is no private

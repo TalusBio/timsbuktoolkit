@@ -1,87 +1,90 @@
-//! Thin wrapper over the real `timsseek` apex finder.
+//! Thin wrapper over the real `timsseek` trace fill, finder and apex
+//! measurement: the same fill, [`profile_argmax`] pick and [`measure_apex`]
+//! main scoring runs on an extraction, with smoothing off.
 //!
-//! Runs BOTH scoring stages that the production pipeline performs on an
-//! extraction:
-//!   * Pass 1 -- quick apex location (`suggest_apex`), the Phase-1 "prescore".
-//!   * Pass 2 -- full scoring (`score_at`), the Phase-3 calibrated/secondary
-//!     score. Its `joint_apex_cycle` may differ from Pass 1's peak pick.
-//!
-//! No reimplementation: `TraceScorer`, `ElutionTraces`, `ApexLocation` and
+//! No reimplementation: `TraceBuffers`, `ElutionTraces`, `Pick` and
 //! `ApexBlocks` are the exact types the CLI pipeline uses.
 
 use timsseek::scoring::apex_finding::{
     ApexBlocks,
-    ApexLocation,
-    ElutionTraces,
+    ApexScratch,
     Extraction,
-    TraceScorer,
+    Located,
+    Pick,
+    measure_apex,
+    profile_argmax,
 };
-use timsseek::scoring::blocks::apex_evidence::ApexEvidence;
+use timsseek::scoring::traces::{
+    ElutionTraces,
+    Smoothing,
+    TraceBuffers,
+    TraceSpec,
+};
 
-/// The staged pass results for one extraction.
-pub struct Passes {
-    /// Pass 1: quick apex location (prescore).
-    pub pass1: ApexLocation,
-    /// The window-global apex evidence Pass 2 was scored against. Returned
-    /// rather than kept internal so a caller sweeping cycles reuses this one
-    /// instead of recomputing it per cycle.
-    pub evidence: ApexEvidence,
-    /// Pass 2: full scored apex (may sit at a different cycle than pass1).
-    pub pass2: ApexBlocks,
+/// Caller-owned scratch, reused across extractions like a production worker.
+pub struct SimScorer {
+    traces: TraceBuffers,
+    apex: ApexScratch,
+}
+
+impl SimScorer {
+    /// Scratch for extractions of up to `n_cycles` cycles and `max_frags`
+    /// fragment rows.
+    #[must_use]
+    pub fn new(n_cycles: usize, max_frags: usize) -> Self {
+        Self {
+            traces: TraceBuffers::new(TraceSpec::new(Smoothing::Off), n_cycles, max_frags),
+            apex: ApexScratch::new(max_frags),
+        }
+    }
+}
+
+/// The pick and the blocks measured there.
+pub struct Measured {
+    pub pick: Pick,
+    pub apex: ApexBlocks,
 }
 
 /// Everything the UI needs after scoring one synthetic extraction.
 pub struct ScoreResult {
-    /// The per-cycle intermediate traces (cosine/scribe/lazyscore/...).
+    /// The per-cycle traces (cosine/scribe/lazyscore/...).
     pub traces: ElutionTraces,
-    /// Pass 1: quick apex location (prescore).
-    pub pass1: ApexLocation,
-    /// Pass 2: full scored apex (may sit at a different cycle than pass1).
-    pub pass2: ApexBlocks,
-    /// `main_score` from Pass 2 evaluated at EVERY cycle -- the score landscape
-    /// of this one extraction. Only the 11 apex features vary with cycle: the
-    /// apex evidence is window-global and identical at every entry.
-    pub landscape: Vec<f32>,
+    pub pick: Pick,
+    pub apex: ApexBlocks,
 }
 
-/// Run the two staged passes on a CALLER-OWNED scorer, returning the apex
-/// results without cloning the traces. This is the allocation-free hot path:
-/// reuse one `TraceScorer` across many extractions, exactly like production's
-/// `ScoringWorker`. Used by the sensitivity bench.
-pub fn run_with(
-    scorer: &mut TraceScorer,
+fn measure(
+    scorer: &mut SimScorer,
     extraction: &Extraction<String>,
     rt_mapper: &dyn Fn(usize) -> u32,
-) -> Result<Passes, String> {
-    // Stage A: per-cycle traces (resizes the scorer's buffers as needed).
-    scorer
-        .compute_traces(extraction)
-        .map_err(|e| format!("compute_traces failed: {e:?}"))?;
-
-    let cycle_offset = extraction.chromatograms.cycle_offset();
-
-    // Stage B (Pass 1): quick apex suggestion.
-    let pass1 = scorer
-        .suggest_apex(rt_mapper, cycle_offset)
-        .map_err(|e| format!("suggest_apex failed: {e:?}"))?;
-
-    // Stage B' : window-global apex evidence (cycle-invariant).
-    let evidence = scorer.apex_evidence(extraction);
-
-    // Stage C (Pass 2): full score at the suggested apex.
-    let pass2 = scorer
-        .score_at(extraction, &evidence, pass1.apex_cycle, &pass1, rt_mapper)
-        .map_err(|e| format!("score_at failed: {e:?}"))?;
-
-    Ok(Passes {
-        pass1,
-        evidence,
-        pass2,
-    })
+    keep_traces: bool,
+) -> Result<(Measured, Option<ElutionTraces>), String> {
+    let located = Located::new(scorer.traces.fill(extraction), profile_argmax, rt_mapper)
+        .map_err(|e| format!("no apex: {e:?}"))?;
+    let apex = measure_apex(&located, &mut scorer.apex)
+        .map_err(|e| format!("measure_apex failed: {e:?}"))?;
+    let traces = keep_traces.then(|| located.traces().clone());
+    Ok((
+        Measured {
+            pick: *located.pick(),
+            apex,
+        },
+        traces,
+    ))
 }
 
-/// Run the two staged passes over `extraction`, allocating a fresh scorer and
-/// cloning the traces for display. Convenience for the interactive app.
+/// Fill, pick and measure on a CALLER-OWNED scorer, without cloning the
+/// traces. The allocation-free hot path used by the sensitivity bench.
+pub fn run_with(
+    scorer: &mut SimScorer,
+    extraction: &Extraction<String>,
+    rt_mapper: &dyn Fn(usize) -> u32,
+) -> Result<Measured, String> {
+    measure(scorer, extraction, rt_mapper, false).map(|(measured, _)| measured)
+}
+
+/// Fill, pick and measure `extraction` on a fresh scorer, cloning the traces
+/// for display. Convenience for the interactive app.
 ///
 /// `rt_mapper` maps a global cycle index to retention time in ms, exactly as
 /// the pipeline supplies it.
@@ -91,28 +94,12 @@ pub fn run(
 ) -> Result<ScoreResult, String> {
     let n_cycles = extraction.chromatograms.num_cycles();
     let max_frags = extraction.chromatograms.fragments.num_ions().max(1);
-    let mut scorer = TraceScorer::new(n_cycles, max_frags);
-    let Passes {
-        pass1,
-        evidence,
-        pass2,
-    } = run_with(&mut scorer, extraction, rt_mapper)?;
-    // Traces and the window-global apex evidence are already computed, so each
-    // extra `score_at` is just the cycle-local feature block -- the sweep is
-    // O(cycles * window), not O(cycles^2). Cycles that fail to score give 0.
-    let landscape = (0..n_cycles)
-        .map(|c| {
-            scorer
-                .score_at(extraction, &evidence, c, &pass1, rt_mapper)
-                .map(|b| b.primary.main_score)
-                .unwrap_or(0.0)
-        })
-        .collect();
+    let mut scorer = SimScorer::new(n_cycles, max_frags);
+    let (Measured { pick, apex }, traces) = measure(&mut scorer, extraction, rt_mapper, true)?;
     Ok(ScoreResult {
-        traces: scorer.traces().clone(),
-        pass1,
-        pass2,
-        landscape,
+        traces: traces.expect("kept"),
+        pick,
+        apex,
     })
 }
 
@@ -139,54 +126,55 @@ mod tests {
     }
 
     #[test]
-    fn clean_peak_passes_agree() {
+    fn clean_peak_is_picked_at_the_configured_apex() {
         let p = params(0.0, 30.0);
         let data = build(&p);
         let map = p.rt_mapper();
         let res = run(&data.extraction, &map).unwrap();
-        // apex_profile peak (pass1) must be near the configured apex.
-        assert!((res.pass1.apex_cycle as i64 - 30).abs() <= 2);
-        // pass2 joint apex agrees with pass1 on a clean peak.
-        assert!((res.pass2.joint_apex_cycle as i64 - res.pass1.apex_cycle as i64).abs() <= 3);
+        assert!((res.pick.cycle() as i64 - 30).abs() <= 2);
+        assert_eq!(res.traces.len(), p.n_cycles);
+        assert_eq!(res.apex.retention_time_ms, res.pick.retention_time_ms());
     }
 
     #[test]
-    fn landscape_peaks_at_the_scored_apex() {
+    fn reused_scorer_measures_like_a_fresh_one() {
         let p = params(0.05, 30.0);
+        let other = build(&params(0.05, 60.0));
         let data = build(&p);
-        let res = run(&data.extraction, &p.rt_mapper()).unwrap();
-
-        assert_eq!(res.landscape.len(), p.n_cycles);
-        // On a clean peak the reported main score IS the landscape maximum --
-        // i.e. the scored apex is the best cycle in the window, not just a
-        // cycle the landscape happens to agree with.
-        let best = res
-            .landscape
-            .iter()
-            .cloned()
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert_eq!(best, res.pass2.primary.main_score);
+        let map = p.rt_mapper();
+        let fresh = run(&data.extraction, &map).unwrap();
+        let mut scorer = SimScorer::new(
+            p.n_cycles,
+            data.extraction.chromatograms.fragments.num_ions(),
+        );
+        run_with(&mut scorer, &other.extraction, &map).unwrap();
+        let reused = run_with(&mut scorer, &data.extraction, &map).unwrap();
+        assert_eq!(reused.pick.cycle(), fresh.pick.cycle());
+        assert_eq!(
+            reused.apex.primary.main_score.to_bits(),
+            fresh.apex.primary.main_score.to_bits()
+        );
     }
 
     #[test]
     fn empty_transition_lowers_score() {
         // With realistic noise (>0) an absent fragment's row is noise, so it
-        // survives filter_zero_intensity_ions and stays expected -> it should
-        // score lower than the fully-observed case (coverage/cosine penalty).
+        // survives pruning and stays expected -> it should score lower than
+        // the fully-observed case (coverage/cosine penalty).
         let base = params(0.1, 30.0);
 
         let clean = build(&base);
         let map = base.rt_mapper();
         let clean_score = run(&clean.extraction, &map)
             .unwrap()
-            .pass2
+            .apex
             .primary
             .main_score;
 
         let mut dropped = base.clone();
         dropped.real_fragments[0].obs_scale = 0.0; // top fragment goes missing
         let d = build(&dropped);
-        let dropped_score = run(&d.extraction, &map).unwrap().pass2.primary.main_score;
+        let dropped_score = run(&d.extraction, &map).unwrap().apex.primary.main_score;
 
         assert!(
             dropped_score < clean_score,

@@ -6,8 +6,8 @@
 //! * broad (production Phase-1 window ~1695 cyc; apex-recovery), and
 //! * narrow (production Phase-3 window ~150 cyc; apex-recovery + score AUC).
 //!
-//! "recovery" = fraction of runs whose pass-2 apex lands within `tol` cycles of
-//! the (jittered) truth. "AUC" = ROC-AUC separating the Pass-2 score of a real
+//! "recovery" = fraction of runs whose pick lands within `tol` cycles of the
+//! (jittered) truth. "AUC" = ROC-AUC separating the main score of a real
 //! peptide from a pure-noise twin (signal-vs-noise discrimination).
 //!
 //! Run:
@@ -41,15 +41,14 @@ fn run_and_print_recovery(
 
     println!("=== {title} (n={n_runs}, tol=±{tol} cycles) ===");
     println!(
-        "  {:<28} {:>7} {:>7} {:>8} {:>9}",
-        "scenario", "pass2%", "pass1%", "medErr", "us/run"
+        "  {:<28} {:>7} {:>8} {:>9}",
+        "scenario", "apex%", "medErr", "us/run"
     );
     for (name, r) in &rows {
         println!(
-            "  {:<28} {:>7.1} {:>7.1} {:>8} {:>9.2}",
+            "  {:<28} {:>7.1} {:>8} {:>9.2}",
             name,
-            r.pass2_pct(),
-            r.pass1_pct(),
+            r.hit_pct(),
             r.median_err(),
             r.score_us_per_run(),
         );

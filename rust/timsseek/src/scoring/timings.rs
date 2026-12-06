@@ -96,7 +96,7 @@ impl std::ops::AddAssign for ScoreTimings {
 pub struct PrescoreTimings {
     /// Time spent building extractions (chromatogram collection).
     pub extraction: Duration,
-    /// Time spent in apex scoring (find_apex_location).
+    /// Time spent in the raw fill, the pick and the calibrant rank.
     pub scoring: Duration,
     /// Number of items that passed the fragmented_range filter.
     pub n_passed_filter: usize,

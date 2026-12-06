@@ -64,8 +64,7 @@ fn line_from(name: &str, ys: &[f32]) -> Line<'static> {
 
 /// Bright green, reserved for the ground-truth apex.
 const TRUE_APEX_COLOR: Color32 = Color32::from_rgb(0, 230, 90);
-const PASS1_COLOR: Color32 = Color32::GRAY;
-const PASS2_COLOR: Color32 = Color32::from_rgb(255, 80, 80);
+const PICK_COLOR: Color32 = Color32::from_rgb(255, 80, 80);
 
 /// Draw a vertical marker as a two-point line spanning [0, y_max].
 ///
@@ -93,14 +92,12 @@ pub fn apex_caption(ui: &mut egui::Ui) {
         ui.label("apex markers:");
         ui.colored_label(TRUE_APEX_COLOR, "TRUE (realized, off-grid)");
         ui.label("·");
-        ui.colored_label(PASS1_COLOR, "pass1 (quick)");
-        ui.label("·");
-        ui.colored_label(PASS2_COLOR, "pass2 (full)");
+        ui.colored_label(PICK_COLOR, "pick");
     });
 }
 
 /// Top panel: overlaid chromatograms. Real solid, contaminants dashed,
-/// precursors thicker. Vertical markers: TRUE (green) + pass1/pass2 apexes.
+/// precursors thicker. Vertical markers: TRUE (green) + the pick.
 pub fn chromatograms(
     ui: &mut egui::Ui,
     data: &SimData,
@@ -147,17 +144,9 @@ pub fn chromatograms(
             if let Some(s) = score {
                 pui.line(vmarker(
                     "",
-                    s.pass1.apex_cycle as f64,
+                    s.pick.cycle() as f64,
                     y_max,
-                    PASS1_COLOR,
-                    LineStyle::dashed_dense(),
-                    2.0,
-                ));
-                pui.line(vmarker(
-                    "",
-                    s.pass2.joint_apex_cycle as f64,
-                    y_max,
-                    PASS2_COLOR,
+                    PICK_COLOR,
                     LineStyle::Solid,
                     2.0,
                 ));
@@ -213,7 +202,7 @@ pub fn build_heatmap(ctx: &egui::Context, data: &SimData) -> TextureHandle {
     ctx.load_texture("heatmap", image, TextureOptions::NEAREST)
 }
 
-/// Middle panel: heatmap image + apex column overlays (TRUE + pass1/pass2).
+/// Middle panel: heatmap image + apex column overlays (TRUE + pick).
 pub fn heatmap(
     ui: &mut egui::Ui,
     tex: &TextureHandle,
@@ -241,14 +230,9 @@ pub fn heatmap(
     );
     if let Some(s) = score {
         painter.vline(
-            x_of(s.pass1.apex_cycle as f32),
+            x_of(s.pick.cycle() as f32),
             rect.y_range(),
-            egui::Stroke::new(1.5_f32, PASS1_COLOR),
-        );
-        painter.vline(
-            x_of(s.pass2.joint_apex_cycle as f32),
-            rect.y_range(),
-            egui::Stroke::new(2.0_f32, PASS2_COLOR),
+            egui::Stroke::new(2.0_f32, PICK_COLOR),
         );
     }
 }
@@ -283,22 +267,22 @@ pub fn traces(ui: &mut egui::Ui, score: &ScoreResult, tog: &TraceToggles, true_a
     let t = &score.traces;
     let mut series: Vec<(&str, &[f32])> = Vec::new();
     if tog.cosine {
-        series.push(("cosine", &t.cosine_trace));
+        series.push(("cosine", t.cosine_trace()));
     }
     if tog.scribe {
-        series.push(("scribe", &t.ms2_scribe));
+        series.push(("scribe", t.ms2_scribe()));
     }
     if tog.lazyscore {
-        series.push(("lazyscore", &t.ms2_lazyscore));
+        series.push(("lazyscore", t.ms2_lazyscore()));
     }
     if tog.log_intensity {
-        series.push(("log_intensity", &t.ms2_log_intensity));
+        series.push(("log_intensity", t.ms2_log_intensity()));
     }
     if tog.ms1_precursor {
-        series.push(("ms1_precursor", &t.ms1_precursor_trace));
+        series.push(("ms1_precursor", t.ms1_precursor_trace()));
     }
     if tog.apex_profile {
-        series.push(("apex_profile", &t.apex_profile));
+        series.push(("apex_profile", t.apex_profile()));
     }
 
     Plot::new("traces")
@@ -320,17 +304,9 @@ pub fn traces(ui: &mut egui::Ui, score: &ScoreResult, tog: &TraceToggles, true_a
             ));
             pui.line(vmarker(
                 "",
-                score.pass1.apex_cycle as f64,
+                score.pick.cycle() as f64,
                 1.05,
-                PASS1_COLOR,
-                LineStyle::dashed_dense(),
-                2.0,
-            ));
-            pui.line(vmarker(
-                "",
-                score.pass2.joint_apex_cycle as f64,
-                1.05,
-                PASS2_COLOR,
+                PICK_COLOR,
                 LineStyle::Solid,
                 2.0,
             ));

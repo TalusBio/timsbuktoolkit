@@ -35,8 +35,11 @@ Run any with `--help` for the full flag list.
 `timsseek` modules: `data_sources` (the scoring view of a loaded library),
 `models` (expected intensities, decoy marking, load policy), `scoring`
 (`query_bounds`: where a query looks, `QueryBounds` with its RT window and
-peak tolerances, calibrated or broad; extraction, trace scoring and apex pick
-in `apex_finding`, score `blocks`, batch pipeline, shadows, Parquet),
+peak tolerances, calibrated or broad; `extraction`: query extraction and
+pruning; `traces`: the per-cycle trace fill into worker-owned buffers and its
+optional smoothed view; `apex_finding`: the finder, `Located` and
+`measure_apex`; `rank`: the calibrant rank; score `blocks`; `pipeline`: the
+calibrant and main workers and batch scorers; shadows; Parquet),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
 diagnostics, `calibration.json`), `ml` (rescoring models, cross-validation, q-values),
 `fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic

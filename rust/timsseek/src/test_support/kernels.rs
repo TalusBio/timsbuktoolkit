@@ -8,16 +8,20 @@
 //!
 //! | seam | today |
 //! |---|---|
-//! | `fill_calibrant` | `TraceScorer::prepare(Stage::Calibrant)` on the broad extraction |
-//! | `fill_main` | `TraceScorer::prepare(Stage::Final)` on the calibrated extraction, smoothing on |
-//! | `find_calibrant`, `find_main` | `TraceScorer::suggest_apex` |
-//! | `measure_apex` | `TraceScorer::apex_evidence` + `TraceScorer::score_at` |
+//! | `fill_calibrant` | `TraceBuffers::fill` of a calibrant worker (raw) on the broad extraction |
+//! | `fill_main` | `TraceBuffers::fill` of a main worker on the calibrated extraction, smoothing on |
+//! | `find_calibrant`, `find_main` | `Located::new` with `profile_argmax` on a held fill |
+//! | `measure_apex` | `measure_apex` on the held main `Located` |
 //! | `spectral_requery` | `QueryBounds::at_apex` + `Scorer::execute_secondary_query` (recenter, refine, isotope) |
 //! | `spectral_blocks` | offsets, relative intensities and secondary lazyscores off the refined collector |
 //! | `project_lanes` | `write_competed_all_row` (the MLP's all-lane row) |
+//!
+//! The finder and `measure_apex` seams time a held fill, as the 0a seams timed
+//! held traces. A fill view borrows its worker's buffers and extraction, so
+//! those two come from a second pair of workers leaked for the process: one
+//! fixture per bench or test process.
 
 use super::synthetic::SyntheticRun;
-use crate::ReferenceLibrary;
 use crate::ml::{
     N_RESCORE_FOLDS,
     RescoreSeedSalt,
@@ -29,18 +33,31 @@ use crate::rt_calibration::{
 use crate::scoring::QueryBounds;
 use crate::scoring::apex_finding::{
     ApexBlocks,
-    ApexLocation,
+    ApexScratch,
+    Extraction,
+    Located,
+    Pick,
     RelativeIntensityCollector,
+    measure_apex,
+    profile_argmax,
 };
 use crate::scoring::extraction::build_extraction_into;
 use crate::scoring::offsets::MzMobilityOffsets;
 use crate::scoring::pipeline::{
-    ScoringWorker,
+    CalibrantWorker,
+    MainWorker,
     SecondaryLazyScoresRaw,
     TOP_N_FRAGMENTS,
 };
 use crate::scoring::results::CompetedCandidate;
-use crate::scoring::stage::Stage;
+use crate::scoring::traces::{
+    Filled,
+    Smoothing,
+};
+use crate::{
+    IonAnnot,
+    ReferenceLibrary,
+};
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
@@ -55,23 +72,31 @@ use timsquery::{
 /// Which per-thread scoring worker to build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerKind {
-    /// Phase 1 (calibrant search): raw traces only.
+    /// Calibrant search: raw traces only, no dump.
     Calibrant,
-    /// Phase 3 with `denoise_traces = true` (the default).
+    /// Main scoring with `denoise_traces = true` (the default).
     MainSmoothed,
-    /// Phase 3 with `denoise_traces = false`.
+    /// Main scoring with `denoise_traces = false`.
     MainRaw,
+}
+
+/// A worker of either consumer.
+///
+/// Not boxed: a fixture builds a handful of workers once, and a box would add
+/// a heap allocation to the worker-init bytes `parity_alloc` counts.
+#[allow(clippy::large_enum_variant)]
+pub enum Worker {
+    Calibrant(CalibrantWorker),
+    Main(MainWorker),
 }
 
 /// A worker as the batch scorers build one, sized for `num_cycles`.
 #[must_use]
-pub fn new_worker(kind: WorkerKind, num_cycles: usize) -> ScoringWorker {
+pub fn new_worker(kind: WorkerKind, num_cycles: usize) -> Worker {
     match kind {
-        WorkerKind::Calibrant => ScoringWorker::new(num_cycles, TOP_N_FRAGMENTS),
-        WorkerKind::MainSmoothed => {
-            ScoringWorker::with_denoising(num_cycles, TOP_N_FRAGMENTS, true)
-        }
-        WorkerKind::MainRaw => ScoringWorker::with_denoising(num_cycles, TOP_N_FRAGMENTS, false),
+        WorkerKind::Calibrant => Worker::Calibrant(CalibrantWorker::new(num_cycles, false)),
+        WorkerKind::MainSmoothed => Worker::Main(MainWorker::new(num_cycles, Smoothing::SavGol7)),
+        WorkerKind::MainRaw => Worker::Main(MainWorker::new(num_cycles, Smoothing::Off)),
     }
 }
 
@@ -99,10 +124,17 @@ pub struct KernelFixture {
     run: SyntheticRun,
     calibration: CalibrationResult,
     flat: FlatIdx,
-    calibrant: ScoringWorker,
-    main: ScoringWorker,
-    location: Option<ApexLocation>,
-    apex: Option<ApexBlocks>,
+    /// Refilled by `fill_calibrant`.
+    calibrant: CalibrantWorker,
+    /// Refilled by `fill_main`; its collectors hold the spectral re-query.
+    main: MainWorker,
+    /// Held fills of the leaked workers, for the finder seams.
+    held_calibrant: Filled<'static, IonAnnot>,
+    held_main: Filled<'static, IonAnnot>,
+    /// The held main fill's pick, for `measure_apex`.
+    located_main: Located<'static, IonAnnot>,
+    apex_scratch: ApexScratch,
+    pick: Pick,
     competed: CompetedCandidate,
     lane_row: Vec<f64>,
 }
@@ -117,10 +149,29 @@ impl KernelFixture {
         let calibration = run.truth_calibration();
         let flat = fixed_flat(&run);
         let num_cycles = run.scorer.index.ms1_cycle_mapping().len();
-        let mut calibrant = new_worker(WorkerKind::Calibrant, num_cycles);
-        let mut main = new_worker(WorkerKind::MainSmoothed, num_cycles);
-        extract_broad(&run, flat, &mut calibrant);
-        extract_calibrated(&run, &calibration, flat, &mut main);
+        let mut calibrant = CalibrantWorker::new(num_cycles, false);
+        let mut main = MainWorker::new(num_cycles, Smoothing::SavGol7);
+        extract_broad(&run, flat, &mut calibrant.extraction);
+        extract_calibrated(&run, &calibration, flat, &mut main.extraction);
+
+        let held: &'static mut CalibrantWorker =
+            Box::leak(Box::new(CalibrantWorker::new(num_cycles, false)));
+        extract_broad(&run, flat, &mut held.extraction);
+        let held_calibrant = held
+            .traces
+            .fill(held.extraction.as_ref().expect("extracted"));
+        let held: &'static mut MainWorker =
+            Box::leak(Box::new(MainWorker::new(num_cycles, Smoothing::SavGol7)));
+        extract_calibrated(&run, &calibration, flat, &mut held.extraction);
+        let held_main = held
+            .traces
+            .fill(held.extraction.as_ref().expect("extracted"));
+        assert!(held_main.is_smoothed(), "the fixed main fill smooths");
+        let mapping = run.scorer.index.ms1_cycle_mapping();
+        let located_main = Located::new(held_main, profile_argmax, &|cycle| rt_ms(mapping, cycle))
+            .expect("fixed traces have an apex");
+        let pick = *located_main.pick();
+
         let (scored, _, _) = run
             .scorer
             .batch_scorer(
@@ -143,15 +194,16 @@ impl KernelFixture {
             flat,
             calibrant,
             main,
-            location: None,
-            apex: None,
+            held_calibrant,
+            held_main,
+            located_main,
+            apex_scratch: ApexScratch::new(TOP_N_FRAGMENTS),
+            pick,
             competed,
             lane_row,
         };
         fixture.fill_calibrant();
         fixture.fill_main();
-        fixture.location = Some(fixture.find_main());
-        fixture.apex = Some(fixture.measure_apex());
         fixture.spectral_requery();
         fixture
     }
@@ -159,94 +211,64 @@ impl KernelFixture {
     /// Cycles in the calibrated (main) extraction.
     #[must_use]
     pub fn main_cycles(&self) -> usize {
-        self.main_extraction().chromatograms.num_cycles()
+        self.held_main.traces().len()
     }
 
     /// Cycles in the broad (calibrant) extraction.
     #[must_use]
     pub fn calibrant_cycles(&self) -> usize {
-        self.calibrant_extraction().chromatograms.num_cycles()
+        self.held_calibrant.traces().len()
     }
 
-    /// # Panics
-    ///
-    /// Panics if the fixed extraction cannot be traced; a fixture bug.
     pub fn fill_calibrant(&mut self) {
         let extraction = self.calibrant.extraction.as_ref().expect("extracted");
-        self.calibrant
-            .scorer
-            .prepare(Stage::Calibrant, extraction)
-            .expect("fixed extraction traces");
+        let filled = self.calibrant.traces.fill(extraction);
+        assert!(!filled.is_smoothed());
     }
 
-    /// # Panics
-    ///
-    /// Panics if the fixed extraction cannot be traced; a fixture bug.
     pub fn fill_main(&mut self) {
         let extraction = self.main.extraction.as_ref().expect("extracted");
-        self.main
-            .scorer
-            .prepare(Stage::Final, extraction)
-            .expect("fixed extraction traces");
+        let filled = self.main.traces.fill(extraction);
+        assert!(filled.is_smoothed());
     }
 
     /// # Panics
     ///
     /// Panics if the fixed traces have no apex; a fixture bug.
     #[must_use]
-    pub fn find_calibrant(&self) -> ApexLocation {
-        let offset = self.calibrant_extraction().chromatograms.cycle_offset();
-        self.calibrant
-            .scorer
-            .suggest_apex(&|cycle| self.rt_ms(cycle), offset)
-            .expect("fixed traces have an apex")
+    pub fn find_calibrant(&self) -> Pick {
+        self.find(self.held_calibrant)
     }
 
     /// # Panics
     ///
     /// Panics if the fixed traces have no apex; a fixture bug.
     #[must_use]
-    pub fn find_main(&self) -> ApexLocation {
-        let offset = self.main_extraction().chromatograms.cycle_offset();
-        self.main
-            .scorer
-            .suggest_apex(&|cycle| self.rt_ms(cycle), offset)
-            .expect("fixed traces have an apex")
+    pub fn find_main(&self) -> Pick {
+        self.find(self.held_main)
+    }
+
+    fn find(&self, filled: Filled<'static, IonAnnot>) -> Pick {
+        let mapping = self.run.scorer.index.ms1_cycle_mapping();
+        let located = Located::new(filled, profile_argmax, &|cycle| rt_ms(mapping, cycle))
+            .expect("fixed traces have an apex");
+        *located.pick()
     }
 
     /// # Panics
     ///
     /// Panics if the fixed apex does not measure; a fixture bug.
     pub fn measure_apex(&mut self) -> ApexBlocks {
-        let location = self.location.expect("located in new");
-        let mapping = self.run.scorer.index.ms1_cycle_mapping();
-        let rt_ms = |cycle: usize| {
-            mapping
-                .rt_milis_for_index(&MS1CycleIndex::new(
-                    u32::try_from(cycle).expect("cycle fits u32"),
-                ))
-                .expect("cycle inside the run")
-        };
-        let extraction = self.main.extraction.as_ref().expect("extracted");
-        let evidence = self.main.scorer.apex_evidence(extraction);
-        self.main
-            .scorer
-            .score_at(
-                extraction,
-                &evidence,
-                location.apex_cycle,
-                &location,
-                &rt_ms,
-            )
-            .expect("fixed apex measures")
+        measure_apex(&self.located_main, &mut self.apex_scratch).expect("fixed apex measures")
     }
 
     /// Fills the worker's refined (and isotope) collectors.
     pub fn spectral_requery(&mut self) {
         let query = self.run.library.item_at(self.flat);
         let bounds = self.calibration.bounds();
-        let apex = self.apex.as_ref().expect("measured in new");
-        let rt = bounds.at_apex(ObservedRTSeconds(apex.retention_time_ms as f32 / 1000.0));
+        let rt = bounds.at_apex(ObservedRTSeconds(
+            self.pick.retention_time_ms() as f32 / 1000.0,
+        ));
         self.run
             .scorer
             .execute_secondary_query(&query, rt, bounds, &mut self.main);
@@ -283,31 +305,20 @@ impl KernelFixture {
         );
         self.lane_row.iter().sum()
     }
-
-    fn main_extraction(&self) -> &crate::scoring::apex_finding::Extraction<crate::IonAnnot> {
-        self.main.extraction.as_ref().expect("extracted")
-    }
-
-    fn calibrant_extraction(&self) -> &crate::scoring::apex_finding::Extraction<crate::IonAnnot> {
-        self.calibrant.extraction.as_ref().expect("extracted")
-    }
-
-    fn rt_ms(&self, cycle: usize) -> u32 {
-        self.run
-            .scorer
-            .index
-            .ms1_cycle_mapping()
-            .rt_milis_for_index(&MS1CycleIndex::new(
-                u32::try_from(cycle).expect("cycle fits u32"),
-            ))
-            .expect("cycle inside the run")
-    }
 }
 
 impl Default for KernelFixture {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn rt_ms(mapping: &timscentroid::rt_mapping::CycleToRTMapping<MS1CycleIndex>, cycle: usize) -> u32 {
+    mapping
+        .rt_milis_for_index(&MS1CycleIndex::new(
+            u32::try_from(cycle).expect("cycle fits u32"),
+        ))
+        .expect("cycle inside the run")
 }
 
 /// The strongest planted target elution: a clean, representative extraction.
@@ -321,18 +332,18 @@ fn fixed_flat(run: &SyntheticRun) -> FlatIdx {
         .flat
 }
 
-fn extract_broad(run: &SyntheticRun, flat: FlatIdx, worker: &mut ScoringWorker) {
-    extract_within(run, &run.broad_bounds(), flat, worker);
+fn extract_broad(run: &SyntheticRun, flat: FlatIdx, slot: &mut Option<Extraction<IonAnnot>>) {
+    extract_within(run, &run.broad_bounds(), flat, slot);
 }
 
-/// The calibrated extraction Phase 3 builds for `flat`.
+/// The calibrated extraction main scoring builds for `flat`.
 fn extract_calibrated(
     run: &SyntheticRun,
     calibration: &CalibrationResult,
     flat: FlatIdx,
-    worker: &mut ScoringWorker,
+    slot: &mut Option<Extraction<IonAnnot>>,
 ) {
-    let rt = extract_within(run, calibration.bounds(), flat, worker);
+    let rt = extract_within(run, calibration.bounds(), flat, slot);
     assert!(
         rt.center().is_some(),
         "a calibrated extraction restricts RT"
@@ -344,18 +355,17 @@ fn extract_within(
     run: &SyntheticRun,
     bounds: &QueryBounds,
     flat: FlatIdx,
-    worker: &mut ScoringWorker,
+    slot: &mut Option<Extraction<IonAnnot>>,
 ) -> ResolvedRt {
     let query = run.library.item_at(flat);
     let rt = bounds
         .primary(query.library_rt())
         .expect("fixed candidate's window resolves");
     build_extraction_into(
-        &mut worker.extraction,
+        slot,
         &ExtractionQuery::new(&query, rt),
         &run.scorer.index,
         bounds.peak(),
-        Some(TOP_N_FRAGMENTS),
     )
     .expect("fixed candidate extracts");
     rt

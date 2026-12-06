@@ -1229,9 +1229,9 @@ mod tests {
 
     #[test]
     fn phase1_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
-        use timsseek::scoring::pipeline::ScoringWorker;
         use timsseek::scoring::{
             CalibrantHeap,
+            CalibrantWorker,
             PrescoreTimings,
         };
 
@@ -1240,7 +1240,7 @@ mod tests {
         let broad = flats.next().unwrap();
         let narrow = flats.next().unwrap();
         let bounds = broad_bounds(&pipeline);
-        let mut worker = ScoringWorker::new(21, 1);
+        let mut worker = CalibrantWorker::new(21, false);
         let mut timings = PrescoreTimings::default();
         let (broad_location, _) = pipeline
             .prescore(&library.item_at(broad), &bounds, &mut worker, &mut timings)
@@ -1248,7 +1248,7 @@ mod tests {
         let (narrow_location, _) = pipeline
             .prescore(&library.item_at(narrow), &bounds, &mut worker, &mut timings)
             .unwrap();
-        assert!(broad_location.profile_value > narrow_location.profile_value);
+        assert!(broad_location.profile_value() > narrow_location.profile_value());
 
         let candidates = prescore_slots(&pipeline, &library, &bounds, vec![broad, narrow], None);
         let mut heap = CalibrantHeap::new(1);

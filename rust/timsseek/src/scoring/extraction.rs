@@ -15,6 +15,7 @@ use timsquery::{
     QueriableData,
 };
 
+use super::pipeline::TOP_N_FRAGMENTS;
 use super::skip::SkipReason;
 
 /// Fast-path classification of a freshly-populated collector before any
@@ -23,7 +24,7 @@ use super::skip::SkipReason;
 /// - `n_quad_windows_matched == 0` → fragments could not possibly match any
 ///   peak (scan-schedule / library mismatch), distinct from a mere absence.
 /// - `n_peaks_added == 0` with nonzero quad matches → peptide is absent or
-///   below LoD; no reason to run `find_apex` / `filter_zero_intensity_ions`.
+///   below LoD; no reason to prune or fill traces.
 fn classify_post_add_query<T: KeyLike>(
     agg: &ChromatogramCollector<T, f32>,
 ) -> Result<(), SkipReason> {
@@ -47,7 +48,6 @@ pub fn build_extraction_into<I, Q>(
     query: &ExtractionQuery<'_, Q>,
     index: &I,
     tolerance: &PeakTolerance,
-    top_n_fragments: Option<usize>,
 ) -> Result<(), SkipReason>
 where
     Q: timsquery::Target<Label = IonAnnot> + ExpectedIntensity,
@@ -79,19 +79,106 @@ where
 
     classify_post_add_query(&extr.chromatograms)?;
 
-    if let Some(n) = top_n_fragments {
-        super::pipeline::filter_zero_intensity_ions(
-            &mut extr.chromatograms,
-            &mut extr.expected_intensities,
-        );
-        super::pipeline::select_top_n_fragments(
-            &mut extr.chromatograms,
-            &mut extr.expected_intensities,
-            n,
-        );
-    }
+    prune(extr);
 
     Ok(())
+}
+
+/// Prunes an extraction in place before tracing: drops ions with no positive
+/// intensity, then keeps the [`TOP_N_FRAGMENTS`] fragments with the highest
+/// predicted intensity. Expected intensities stay aligned with the rows.
+pub fn prune<T: KeyLike + Default>(extraction: &mut Extraction<T>) {
+    filter_zero_intensity_ions(
+        &mut extraction.chromatograms,
+        &mut extraction.expected_intensities,
+    );
+    select_top_n_fragments(
+        &mut extraction.chromatograms,
+        &mut extraction.expected_intensities,
+        TOP_N_FRAGMENTS,
+    );
+    assert!(extraction.chromatograms.fragments.num_ions() <= TOP_N_FRAGMENTS);
+}
+
+/// Retain only the top `n` fragments by predicted intensity.
+///
+/// Removes lower-ranked fragments from the collector and expected intensities,
+/// keeping their fragment counts aligned.
+fn select_top_n_fragments<T: KeyLike + Default>(
+    agg: &mut ChromatogramCollector<T, f32>,
+    expected: &mut crate::ExpectedIntensities<T>,
+    n: usize,
+) {
+    let n_frags = agg.fragments.num_ions();
+    if n_frags <= n {
+        return;
+    }
+
+    // Build (positional_index, key, expected_intensity) for all fragments
+    let mut indexed: Vec<(usize, T, f32)> = agg
+        .fragments
+        .iter_mzs()
+        .enumerate()
+        .map(|(idx, ((key, _mz), _chrom))| {
+            let intensity = expected.get_fragment(key).unwrap_or(0.0);
+            (idx, key.clone(), intensity)
+        })
+        .collect();
+
+    // Sort descending by expected intensity
+    indexed.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Collect indices and keys to drop (everything beyond top N)
+    let mut to_drop: Vec<(usize, T)> = indexed
+        .into_iter()
+        .skip(n)
+        .map(|(idx, key, _)| (idx, key))
+        .collect();
+
+    // Sort drop-indices descending so highest index is removed first (avoids shift)
+    to_drop.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    for (idx, key) in to_drop {
+        agg.fragments
+            .drop_row_idx(idx)
+            .expect("index should be in bounds");
+        expected.remove_fragment(&key);
+    }
+
+    debug_assert_eq!(agg.fragments.num_ions(), expected.fragment_len());
+}
+
+/// Filter out zero-intensity ions and update expected intensities in one pass.
+///
+/// This maintains index alignment by removing ions from the chromatogram collector
+/// and expected intensities simultaneously in a single loop.
+#[cfg_attr(
+    feature = "instrumentation",
+    tracing::instrument(skip_all, level = "trace")
+)]
+fn filter_zero_intensity_ions<T: KeyLike + Default>(
+    agg: &mut ChromatogramCollector<T, f32>,
+    expected: &mut crate::ExpectedIntensities<T>,
+) {
+    // Early-exit predicate: stop at first non-zero value (much faster than summing)
+    let predicate = |chrom: &[f32]| chrom.iter().any(|&x| x > 0.0);
+
+    // Filter precursors
+    for (k, _mz) in agg.drain_nonmatching_precursors(predicate) {
+        expected.remove_precursor(k);
+    }
+
+    // Filter fragments
+    for (k, _mz) in agg.drain_nonmatching_fragments(predicate) {
+        expected.remove_fragment(&k);
+    }
+
+    // Assert collector rows and expected intensities agree.
+    assert_eq!(
+        agg.precursors.num_ions(),
+        expected.precursor_len(),
+        "Precursor expected intensities count mismatch after filtering"
+    );
 }
 
 /// Copy validated reference values only into the buffers filtering will mutate.
@@ -133,21 +220,18 @@ mod tests {
     };
 
     /// The reference the reusing path is checked against: a fresh collector
-    /// and owned expected intensities, filtered the same way.
+    /// and owned expected intensities, pruned the same way.
     fn materialized_extraction(
         query: &ExtractionQuery<'_, impl timsquery::Target<Label = IonAnnot>>,
         mut expected_intensities: ExpectedIntensities<IonAnnot>,
         index: &TestIndex,
         tolerance: &PeakTolerance,
-        top_n_fragments: Option<usize>,
     ) -> Extraction<IonAnnot> {
         let mut agg = ChromatogramCollector::new(query, index.ms1_cycle_mapping()).unwrap();
         index.add_query(&mut agg, tolerance);
         classify_post_add_query(&agg).unwrap();
-        if let Some(n) = top_n_fragments {
-            super::super::pipeline::filter_zero_intensity_ions(&mut agg, &mut expected_intensities);
-            super::super::pipeline::select_top_n_fragments(&mut agg, &mut expected_intensities, n);
-        }
+        filter_zero_intensity_ions(&mut agg, &mut expected_intensities);
+        select_top_n_fragments(&mut agg, &mut expected_intensities, TOP_N_FRAGMENTS);
         Extraction {
             expected_intensities,
             chromatograms: agg,
@@ -266,8 +350,8 @@ mod tests {
         let mut slot = None;
         let mut allocation = None;
         for query in lib.iter() {
-            // Compare both unfiltered extraction and zero-signal/top-N filtering.
-            for top_n in [None, Some(8)] {
+            // Twice per query: the second extraction reuses the first one's buffers.
+            for _ in 0..2 {
                 let mut materialized = timsquery::OwnedTarget::empty_like();
                 materialized.reset_from(&query);
                 let rt = timsquery::ResolvedRt::from_mapping(
@@ -296,14 +380,12 @@ mod tests {
                     expected,
                     &index,
                     &tolerance.peak_tolerance(),
-                    top_n,
                 );
                 build_extraction_into(
                     &mut slot,
                     &direct_query,
                     &index,
                     &tolerance.peak_tolerance(),
-                    top_n,
                 )
                 .unwrap();
                 let actual = slot.as_ref().unwrap();
@@ -338,7 +420,6 @@ mod tests {
                 ),
                 &index,
                 &tolerance.peak_tolerance(),
-                None,
             )
             .unwrap();
             assert_eq!(

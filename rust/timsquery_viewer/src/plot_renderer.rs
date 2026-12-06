@@ -13,10 +13,8 @@ use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
 };
-use timsseek::scoring::apex_finding::{
-    ApexBlocks,
-    ElutionTraces,
-};
+use timsseek::scoring::apex_finding::ApexBlocks;
+use timsseek::scoring::traces::ElutionTraces;
 
 use crate::chromatogram_processor::ChromatogramOutput;
 use tracing::{

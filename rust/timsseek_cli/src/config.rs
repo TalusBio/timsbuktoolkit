@@ -16,7 +16,7 @@ use timsseek::ml::{
     RescoreSeedSalt,
 };
 use timsseek::scoring::CalibrationConfig;
-use timsseek::scoring::apex_finding::DEFAULT_DENOISE_TRACES;
+use timsseek::scoring::traces::DEFAULT_DENOISE_TRACES;
 use timsseek::{
     DecoyPolicy,
     UnannotatedPeaks,

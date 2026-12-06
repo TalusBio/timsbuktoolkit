@@ -178,19 +178,13 @@ impl eframe::App for SimApp {
 
                 section(
                     ui,
-                    "Main-score across cycles (log10, fraction per bin)",
-                    |ui| landscape_histogram(ui, score),
-                );
-
-                section(
-                    ui,
                     "Main-score across seeds (log10, fraction per bin)",
                     |ui| {
                         seeds_histogram(
                             ui,
                             self.populations.as_ref().map(|p| &p.pops),
                             self.dist_controls.show_absent,
-                            score.map(|s| s.pass2.primary.main_score),
+                            score.map(|s| s.apex.primary.main_score),
                         )
                     },
                 );
@@ -387,26 +381,6 @@ fn controls(ui: &mut egui::Ui, p: &mut SimParams, dist: &mut DistControls) -> bo
     changed
 }
 
-/// The score landscape of the CURRENT run: `main_score` at every cycle of this
-/// one extraction, marked with the cycle Pass 2 actually reported.
-fn landscape_histogram(ui: &mut egui::Ui, score: Option<&ScoreResult>) {
-    ui.label(
-        "this run only: main_score at every cycle. Only the 11 features vary with cycle -- \
-         the apex evidence is window-global.",
-    );
-    let Some(s) = score else { return };
-    plots::score_histogram(
-        ui,
-        "hist_landscape",
-        &[plots::HistSeries {
-            name: "all cycles",
-            values: &s.landscape,
-            color: plots::PRESENT_COLOR,
-        }],
-        Some(s.pass2.primary.main_score),
-    );
-}
-
 /// Present-vs-absent `main_score` populations across seeds, with the ROC-AUC
 /// between them. `pops` is `None` until sampling is enabled in the controls.
 fn seeds_histogram(
@@ -444,7 +418,7 @@ fn seeds_histogram(
     plots::score_histogram(ui, "hist_seeds", &series, marker_score);
 }
 
-/// Show the full `ApexBlocks` from pass 2 plus the pass-1 location.
+/// Show the pick and the full `ApexBlocks` measured there.
 fn score_readout(ui: &mut egui::Ui, score: Option<&ScoreResult>, err: Option<&str>) {
     ui.heading("Score");
     let Some(s) = score else {
@@ -456,7 +430,7 @@ fn score_readout(ui: &mut egui::Ui, score: Option<&ScoreResult>, err: Option<&st
         return;
     };
 
-    let p2 = &s.pass2;
+    let p2 = &s.apex;
     egui::Grid::new("score_grid").num_columns(2).show(ui, |ui| {
         let row = |ui: &mut egui::Ui, k: &str, v: String| {
             ui.label(k);
@@ -464,14 +438,13 @@ fn score_readout(ui: &mut egui::Ui, score: Option<&ScoreResult>, err: Option<&st
             ui.end_row();
         };
         let ev = &p2.evidence;
-        row(ui, "pass1 apex cycle", s.pass1.apex_cycle.to_string());
+        row(ui, "apex cycle", s.pick.cycle().to_string());
         row(
             ui,
-            "pass1 profile value",
-            format!("{:.3e}", s.pass1.profile_value),
+            "profile value",
+            format!("{:.3e}", s.pick.profile_value()),
         );
-        row(ui, "pass2 joint apex", p2.joint_apex_cycle.to_string());
-        row(ui, "pass2 score", format!("{:.3e}", p2.primary.main_score));
+        row(ui, "main score", format!("{:.3e}", p2.primary.main_score));
         row(ui, "rt (ms)", p2.retention_time_ms.to_string());
         // Score = apex_evidence * feature_product. Decompose so magnitude
         // blowups (evidence ~ intensity^2 via the two area-uniqueness terms)
