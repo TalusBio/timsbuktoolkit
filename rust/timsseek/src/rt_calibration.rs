@@ -1179,7 +1179,7 @@ mod tests {
                 .unwrap();
 
         assert!(saved.residuals.is_none());
-        assert_eq!(saved.n_calibrants(), 4);
+        assert_eq!(saved.calibration().points.len(), 4);
         assert!(CalibratedGrid::from_snapshot(saved.calibration()).is_ok());
     }
 

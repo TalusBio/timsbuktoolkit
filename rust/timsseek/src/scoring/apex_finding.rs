@@ -432,7 +432,7 @@ impl TraceScorer {
 
     /// Stage B: Suggest best apex from precomputed traces.
     /// Pure peak-pick on apex_profile -- O(cycles). Truly cheap.
-    /// The location is [`Self::location_at`] the profile's argmax.
+    /// The location is `location_at` the profile's argmax.
     pub fn suggest_apex(
         &self,
         rt_mapper: &dyn Fn(usize) -> u32,
@@ -461,7 +461,7 @@ impl TraceScorer {
     /// # Panics
     ///
     /// Panics if `cycle` is outside the prepared traces.
-    pub fn location_at(
+    fn location_at(
         &self,
         cycle: usize,
         rt_mapper: &dyn Fn(usize) -> u32,

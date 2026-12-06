@@ -135,17 +135,11 @@ pub struct SavedCalibration {
     /// What a search measured beyond the curve. `None` for a writer that measures
     /// no residuals -- zeros there would read as "measured, and tight".
     pub residuals: Option<ResidualBlock>,
-    pub n_scored: usize,
 }
 
 impl SavedCalibration {
     pub fn calibration(&self) -> &CalibrationSnapshot {
         &self.calibration
-    }
-
-    /// Number of calibrant points the curve was fit on.
-    pub fn n_calibrants(&self) -> usize {
-        self.calibration.points.len()
     }
 
     /// Parse a calibration file and check its provenance. The `Option<String>`
@@ -280,7 +274,7 @@ impl<Fit> FileV6<Fit> {
             calibration,
             rt_tolerance_minutes,
             residuals,
-            n_scored,
+            n_scored: _,
             fit: _,
         } = self;
         SavedCalibration {
@@ -289,7 +283,6 @@ impl<Fit> FileV6<Fit> {
             calibration,
             rt_tolerance_minutes,
             residuals,
-            n_scored,
         }
     }
 }
