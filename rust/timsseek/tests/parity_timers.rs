@@ -88,6 +88,21 @@ fn stage_split_timer_bucket_mapping() {
         writeln!(text, "{counter}\t{key}\t{region}").unwrap();
     }
     golden::check(GOLDEN_DIR, "timer_buckets.tsv", &text, &[0]);
+
+    // Phase 1 keys are written by `PrescoreTimings`' serializer: distinct
+    // counter values pin which counter lands in which key. The phase 3 keys
+    // are assigned inline in timsseek_cli and are not reachable from here.
+    let report = serde_json::to_value(PipelineReport {
+        phase1_detail: PrescoreTimings {
+            extraction: Duration::from_millis(3),
+            scoring: Duration::from_millis(5),
+            ..PrescoreTimings::default()
+        },
+        ..PipelineReport::default()
+    })
+    .unwrap();
+    assert_eq!(report["phase1_detail"]["extraction_thread_ms"], 3);
+    assert_eq!(report["phase1_detail"]["scoring_thread_ms"], 5);
 }
 
 #[test]

@@ -79,7 +79,7 @@ pub fn fold_assignment(data: &mut [CompetedCandidate], salt: RescoreSeedSalt) ->
     crate::ml::qvalues::canonicalize_and_shuffle(data, salt);
     let folds = usize::from(N_RESCORE_FOLDS);
     (0..data.len())
-        .map(|row| u8::try_from(row % folds).expect("fold fits u8"))
+        .map(|row| u8::try_from(crate::ml::cv::fold_index(row, folds)).expect("fold fits u8"))
         .collect()
 }
 

@@ -281,7 +281,7 @@ fn assert_valid_cv_fold_count(n_folds: u8) {
     );
 }
 
-fn fold_index(row: usize, n_folds: usize) -> usize {
+pub(crate) fn fold_index(row: usize, n_folds: usize) -> usize {
     row % n_folds
 }
 
