@@ -97,7 +97,7 @@ impl MzReservoir {
 /// Bounded, reproducible sampling at two scales. The first reservoir keeps
 /// dense calibrants from dominating and the second covers the whole run even
 /// when candidates arrive in score or RT order.
-pub struct MzErrorSamples {
+pub(crate) struct MzErrorSamples {
     calibrant: [MzReservoir; 2],
     run: [MzReservoir; 2],
     rng: StdRng,
@@ -114,7 +114,7 @@ impl Default for MzErrorSamples {
 }
 
 impl MzErrorSamples {
-    pub fn observe_peak(&mut self, level: MsLevel, reference_mz: f64, observed_mz: f32) {
+    pub(crate) fn observe_peak(&mut self, level: MsLevel, reference_mz: f64, observed_mz: f32) {
         let ppm = ((f64::from(observed_mz) - reference_mz) / reference_mz * 1e6) as f32;
         if ppm.is_finite() {
             let index = match level {
@@ -125,7 +125,7 @@ impl MzErrorSamples {
         }
     }
 
-    pub fn finish_calibrant(&mut self) {
+    pub(crate) fn finish_calibrant(&mut self) {
         for (calibrant, run) in self.calibrant.iter_mut().zip(&mut self.run) {
             for ppm in calibrant.values.drain(..) {
                 run.add(ppm, &mut self.rng);
@@ -134,7 +134,7 @@ impl MzErrorSamples {
         }
     }
 
-    pub fn samples(&self) -> [&[f32]; 2] {
+    pub(crate) fn samples(&self) -> [&[f32]; 2] {
         [&self.run[0].values, &self.run[1].values]
     }
 }
@@ -397,22 +397,26 @@ impl Default for DerivationParams {
 ///
 /// The measured [`QueryBounds`] plus the diagnostics `calibration.json`
 /// records. With a curve the bounds own the grid (the source of truth for the
-/// curve, the ridge widths and the points they came from); without one the
-/// reset grid is kept here only to be written. Taken by `&` on every scoring
-/// thread; nothing here refits.
+/// curve, the ridge widths and the points they came from) and the uniform RT
+/// width; without one both are kept here only to be written. Taken by `&` on
+/// every scoring thread; nothing here refits.
 pub struct CalibrationResult {
     bounds: QueryBounds,
-    /// The grid an RT fit left without a curve, reset. `Some` exactly when the
-    /// bounds hold no curve.
-    unfit_grid: Option<CalibratedGrid>,
-    /// Uniform RT tolerance, used where the grid measured no ridge.
-    rt_tolerance_minutes: f32,
+    /// `Some` exactly when the bounds hold no curve.
+    unfit: Option<UnfitRt>,
     errors: DimensionErrors,
     mz_error_histograms: Option<MzErrorHistograms>,
     mz_fits: Option<MzFits>,
     derivation: Option<DerivationParams>,
     library_rt_axis: timsquery::RtAxis,
     poisson_gain: Option<f64>,
+}
+
+/// The RT record of a calibration whose grid holds no curve, kept only to be
+/// written: the reset grid and the uniform RT width the residuals gave.
+struct UnfitRt {
+    grid: CalibratedGrid,
+    uniform_minutes: f32,
 }
 
 /// The bounds over `grid`: its curve when it holds one, else the full run and
@@ -424,11 +428,15 @@ fn bounds_over(
     peak: PeakTolerance,
     mobility_measured: bool,
     cycles: &CycleToRTMapping<MS1CycleIndex>,
-) -> (QueryBounds, Option<CalibratedGrid>) {
+) -> (QueryBounds, Option<UnfitRt>) {
     if grid.curve().is_none() {
         grid.reset();
         let bounds = QueryBounds::measured(None, peak, mobility_measured, cycles);
-        return (bounds, Some(grid));
+        let unfit = UnfitRt {
+            grid,
+            uniform_minutes: rt_tolerance_minutes,
+        };
+        return (bounds, Some(unfit));
     }
     let curve = RtCurve {
         grid,
@@ -459,7 +467,7 @@ impl CalibrationResult {
             quad: QuadTolerance::Absolute((0.1, 0.1)),
         };
         let mobility_measured = errors.mobility_pct.n > 0;
-        let (bounds, unfit_grid) = bounds_over(
+        let (bounds, unfit) = bounds_over(
             state,
             rt_tolerance_minutes,
             DEFAULT_RT_FLOOR_MINUTES,
@@ -467,11 +475,10 @@ impl CalibrationResult {
             mobility_measured,
             cycles,
         );
-        assert!(unfit_grid.is_none());
+        assert!(unfit.is_none());
         Ok(Self {
             bounds,
-            unfit_grid,
-            rt_tolerance_minutes,
+            unfit,
             errors,
             mz_error_histograms: None,
             mz_fits: None,
@@ -497,7 +504,7 @@ impl CalibrationResult {
     }
 
     pub fn has_rt_calibration(&self) -> bool {
-        self.bounds.grid().is_some()
+        self.bounds.rt_curve().is_some()
     }
 
     /// Each axis with no measurements retains its configured extraction window.
@@ -531,7 +538,7 @@ impl CalibrationResult {
         if mobility_measured {
             peak.mobility = MobilityTolerance::Pct(windows.mobility_pct);
         }
-        let (bounds, unfit_grid) = bounds_over(
+        let (bounds, unfit) = bounds_over(
             state,
             windows.rt_minutes,
             derivation.floors.rt_minutes,
@@ -541,8 +548,7 @@ impl CalibrationResult {
         );
         Self {
             bounds,
-            unfit_grid,
-            rt_tolerance_minutes: windows.rt_minutes,
+            unfit,
             errors,
             mz_error_histograms: Some(MzErrorHistograms {
                 ms1: MzErrorHistogram::from_samples(ms1_samples, configured.ms1),
@@ -566,9 +572,16 @@ impl CalibrationResult {
     /// The grid this was fit on -- the source for the curve, the ridge widths and
     /// the calibrant points.
     pub fn state(&self) -> &CalibratedGrid {
-        match (self.bounds.grid(), &self.unfit_grid) {
-            (Some(grid), None) | (None, Some(grid)) => grid,
-            _ => unreachable!("exactly one of the bounds and the result holds the grid"),
+        self.rt_record().0
+    }
+
+    /// The grid and the uniform RT width, from whichever of the bounds and
+    /// the result holds them.
+    fn rt_record(&self) -> (&CalibratedGrid, f32) {
+        match (self.bounds.rt_curve(), &self.unfit) {
+            (Some(curve), None) => (&curve.grid, curve.uniform_minutes),
+            (None, Some(unfit)) => (&unfit.grid, unfit.uniform_minutes),
+            _ => unreachable!("exactly one of the bounds and the result holds the RT record"),
         }
     }
 
@@ -580,9 +593,10 @@ impl CalibrationResult {
         self.mz_fits
     }
 
-    /// Derived RT tolerance in minutes.
+    /// Derived uniform RT tolerance in minutes: the window half-width where
+    /// the grid measured no ridge.
     pub fn rt_tolerance_minutes(&self) -> f32 {
-        self.rt_tolerance_minutes
+        self.rt_record().1
     }
 
     pub fn ms1_mz_tolerance(&self) -> &MzTolerance {
@@ -632,7 +646,7 @@ impl CalibrationResult {
             state: self.state(),
             rt_range_seconds,
             library_rt_axis: &self.library_rt_axis,
-            rt_tolerance_minutes: self.rt_tolerance_minutes,
+            rt_tolerance_minutes: self.rt_tolerance_minutes(),
             residuals: Some(&residuals),
             n_scored,
         }

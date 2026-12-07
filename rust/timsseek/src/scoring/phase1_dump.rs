@@ -97,14 +97,14 @@ impl Phase1Dump {
 }
 
 /// Rows of one batch, appended to the dump in one piece.
-pub(super) struct Rows<'a> {
+pub(crate) struct Rows<'a> {
     dump: &'a Phase1Dump,
     library: &'a ReferenceLibrary,
     text: String,
 }
 
 impl<'a> Rows<'a> {
-    pub(super) fn new(dump: &'a Phase1Dump, library: &'a ReferenceLibrary) -> Self {
+    pub(crate) fn new(dump: &'a Phase1Dump, library: &'a ReferenceLibrary) -> Self {
         Self {
             dump,
             library,
@@ -142,7 +142,7 @@ impl<'a> Rows<'a> {
         out.push('\n');
     }
 
-    pub(super) fn write(self) {
+    pub(crate) fn write(self) {
         self.dump.append(&self.text);
     }
 }

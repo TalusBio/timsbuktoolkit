@@ -10,9 +10,9 @@ hits, then re-extract everything with the calibrated windows.
 
 | Phase | Entry point | Does |
 |---|---|---|
-| 1. Prescore | `phase1_prescore` -- `timsseek_cli/src/processing.rs` | Broad, uncalibrated extraction of the whole library; keeps the best-scoring peptides as calibrants. |
-| 2. Calibrate | `calibrate_from_phase1` | Fits the iRT→RT curve from the calibrants, measures m/z and mobility error, derives the narrow tolerances. |
-| 3. Score | `phase3_score` | Re-extracts every peptide at its calibrated RT with the derived tolerances and computes the full feature set. |
+| 1. Prescore | `CalibrantSearch::run` -- `timsseek/src/calibration/selection.rs` (driven by `search_calibrants`, `timsseek_cli/src/processing/calibration.rs`) | Broad, uncalibrated extraction of the whole library; keeps the best-scoring peptides as calibrants. |
+| 2. Calibrate | `calibration::calibrate` -- `timsseek/src/calibration/measure.rs` | Fits the iRT→RT curve from the calibrants, measures m/z and mobility error, derives the narrow tolerances. |
+| 3. Score | `phase3_score` -- `timsseek_cli/src/processing.rs` | Re-extracts every peptide at its calibrated RT with the derived tolerances and computes the full feature set. |
 | 4. Compete | `target_decoy_compete` | Dedups by sequence and keeps the highest-scoring member of each decoy group. |
 | 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP holds each fitting fold's transformed rows (folds fit concurrently) and, during scoring, one fold's at a time; GBM retains its input frame. |
 | 6. Write | `execute_pipeline` -- `timsseek_cli/src/processing.rs` | Writes filtered results and optional feature-statistics sidecars. |

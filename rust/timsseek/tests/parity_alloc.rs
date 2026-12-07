@@ -21,18 +21,17 @@ use alloc_track::{
     current,
 };
 use timsquery::models::FlatIdx;
+use timsseek::calibration::CalibrationConfig;
+use timsseek::scoring::PrescoreTimings;
 use timsseek::scoring::pipeline::TOP_N_FRAGMENTS;
 use timsseek::scoring::traces::{
     Smoothing,
     TraceBuffers,
     TraceSpec,
 };
-use timsseek::scoring::{
-    CalibrationConfig,
-    PrescoreTimings,
-};
 use timsseek::test_support::golden;
 use timsseek::test_support::kernels::{
+    CalibrantBatch,
     WorkerKind,
     new_worker,
 };
@@ -154,25 +153,23 @@ fn measure_all() -> Vec<Row> {
     });
     drop((warm, scored, scorer));
 
-    // Phase 1 prescore over the gated slots.
-    let config = CalibrationConfig::default();
-    let capacity = config
-        .n_calibrants
-        .div_ceil(timsseek::scoring::CALIBRANT_RT_BANDS);
+    // Calibrant search over the gated slots, as one batch.
     let mut timings = PrescoreTimings::default();
-    let gated = run.scorer.phase1_gate(&run.library, flats, &mut timings);
-    let mut prescore =
-        run.scorer
-            .prescore_batches(&run.library, &broad, capacity, run.library.rt_range(), None);
-    let batch = gated.batches(gated.len()).next().expect("gated slots");
-    let warm = prescore.score(batch, &mut timings);
-    let (heaps, allocated) = measure(|| prescore.score(batch, &mut timings));
+    let mut prescore = CalibrantBatch::new(
+        &run.scorer,
+        &run.library,
+        &broad,
+        &CalibrationConfig::default(),
+        &mut timings,
+    );
+    let warm = prescore.score(&mut timings);
+    let (kept, allocated) = measure(|| prescore.score(&mut timings));
+    assert_eq!(warm, kept);
     rows.push(Row {
         name: "per_candidate.prescore",
         allocated,
-        candidates: gated.len(),
+        candidates: prescore.len(),
     });
-    drop((warm, heaps));
     rows
 }
 

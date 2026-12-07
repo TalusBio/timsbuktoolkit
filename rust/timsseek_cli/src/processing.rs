@@ -17,6 +17,13 @@ use timsquery::{
     IndexedTimstofPeaks,
     Tolerance,
 };
+use timsseek::calibration::{
+    CalibrantInputs,
+    Calibrants,
+    CalibrationConfig,
+    RtLink,
+    calibrate,
+};
 use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::errors::TimsSeekError;
 use timsseek::ml::qvalues::{
@@ -43,7 +50,6 @@ use timsseek::scoring::timings::{
     make_progress_bar,
 };
 use timsseek::scoring::{
-    CalibrationConfig,
     CompetedCandidate,
     PipelineReport,
     QueryBounds,
@@ -74,11 +80,9 @@ use precursor_trace::{
 };
 
 use calibration::{
-    build_precursor_fragment_lookup,
     calib_dash_hook,
-    calibrate_from_phase1,
     check_rt_scale_compatibility,
-    phase1_prescore,
+    search_calibrants,
 };
 
 fn write_tsv(
@@ -286,8 +290,7 @@ where
     } else {
         info!("Phase 1: Broad prescore (unrestricted RT)...");
     }
-    let main_lookup = calib_lib.map(|_| build_precursor_fragment_lookup(speclib));
-    let mapped_rt_range = calib_lib.and_then(|_| speclib.rt_range());
+    let link = calib_lib.map_or_else(RtLink::identity, |_| RtLink::to_main(speclib));
     // Reset the `for_each_peak` filter-funnel counters so the per-phase
     // dump reflects just this phase's work. Both calls no-op when the
     // `query-instr` feature is disabled.
@@ -300,17 +303,21 @@ where
             source,
             path: Some(dump_path.clone()),
         })?;
+    let inputs = CalibrantInputs {
+        library: phase1_lib,
+        link: &link,
+        config: calib_config,
+        bounds: &broad,
+        batch_size: chunk_size,
+    };
     let step = TimedStep::begin("Phase 1: Prescore");
-    let (calibrants, phase1_timings, mut calib_dash_state) = phase1_prescore(
-        phase1_lib,
-        pipeline,
-        &broad,
-        chunk_size,
-        calib_config,
-        main_lookup.as_ref(),
-        mapped_rt_range,
-        dump.as_ref(),
-    );
+    let (
+        Calibrants {
+            picks: calibrants,
+            timings: phase1_timings,
+        },
+        mut calib_dash_state,
+    ) = search_calibrants(pipeline, &inputs, dump.as_ref());
     if let Some(dump) = dump {
         dump.finish().map_err(|source| TimsSeekError::Io {
             source,
@@ -339,26 +346,8 @@ where
     // === PHASE 2: Calibration (fit RT + measure errors + derive tolerances) ===
     info!("Phase 2: Calibration...");
     let step = TimedStep::begin_deferred("Phase 2: Calibrate");
-    let calibration = {
-        match calibrate_from_phase1(
-            calibrants,
-            phase1_lib,
-            main_lookup.as_ref(),
-            pipeline,
-            tolerance,
-            calib_config,
-        ) {
-            Ok(calib) => {
-                info!("Calibration succeeded");
-                calib
-            }
-            Err(e) => {
-                tracing::error!("Calibration failed: {:?}. Using fallback.", e);
-                CalibrationResult::fallback(tolerance, pipeline.index.ms1_cycle_mapping())
-            }
-        }
-    };
-    let calibration = calibration.with_rt_axis(speclib.geometry().rt_axis());
+    let calibration = calibrate(pipeline, &inputs, &calibrants, tolerance)
+        .with_rt_axis(speclib.geometry().rt_axis());
     let phase2_ms = step
         .finish_with(format_args!(
             "{} fit points → {} path nodes",

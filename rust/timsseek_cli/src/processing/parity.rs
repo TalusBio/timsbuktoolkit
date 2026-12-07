@@ -418,19 +418,17 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
     let scorer = &run.scorer;
     let config = CalibrationConfig::default();
     let broad = run.broad_bounds();
-    let (calibrants, _, _) = calibration::phase1_prescore(
-        library, scorer, &broad, CHUNK_SIZE, &config, None, None, None,
-    );
-    let calibration = calibration::calibrate_from_phase1(
-        calibrants,
+    let link = RtLink::identity();
+    let inputs = CalibrantInputs {
         library,
-        None,
-        scorer,
-        &broad_tolerance(),
-        &config,
-    )
-    .expect("the synthetic run calibrates")
-    .with_rt_axis(library.geometry().rt_axis());
+        link: &link,
+        config: &config,
+        bounds: &broad,
+        batch_size: CHUNK_SIZE,
+    };
+    let (calibrants, _) = calibration::search_calibrants(scorer, &inputs, None);
+    let calibration = calibrate(scorer, &inputs, &calibrants.picks, &broad_tolerance())
+        .with_rt_axis(library.geometry().rt_axis());
     assert!(
         calibration.has_rt_calibration(),
         "the synthetic run fits an RT curve"
@@ -1035,34 +1033,32 @@ fn calibrant_selection(
 ) -> String {
     let tolerance = broad_tolerance();
     let phase1_lib = calib_lib.unwrap_or(main);
-    let main_lookup = calib_lib.map(|_| calibration::build_precursor_fragment_lookup(main));
-    let mapped_rt_range = calib_lib.and_then(|_| main.rt_range());
+    let link = calib_lib.map_or_else(RtLink::identity, |_| RtLink::to_main(main));
     let broad = run.broad_bounds();
-    calibration::frame_capture::take();
-    let (calibrants, timings, _) = calibration::phase1_prescore(
-        phase1_lib,
-        &run.scorer,
-        &broad,
-        CHUNK_SIZE,
+    let inputs = CalibrantInputs {
+        library: phase1_lib,
+        link: &link,
         config,
-        main_lookup.as_ref(),
-        mapped_rt_range,
-        None,
-    );
+        bounds: &broad,
+        batch_size: CHUNK_SIZE,
+    };
+    calibration::frame_capture::take();
+    let (calibrants, _) = calibration::search_calibrants(&run.scorer, &inputs, None);
     let frames = calibration::frame_capture::take();
+    let timings = &calibrants.timings;
 
     let mut text = format!(
         "# n_passed_filter={} n_scored={} skips={:?}\n",
         timings.n_passed_filter, timings.n_scored, timings.skips
     );
     text.push_str("# calibrants: order library_id variant apex_rt_seconds rank library_rt\n");
-    for (order, candidate) in calibrants.iter().enumerate() {
+    for (order, candidate) in calibrants.picks.iter().enumerate() {
         writeln!(
             text,
             "{order}\t{}\t{:?}\t{:?}\t{:?}",
-            slot_name(phase1_lib, candidate.speclib_index),
+            slot_name(phase1_lib, candidate.flat),
             candidate.apex_rt.0,
-            candidate.score.get(),
+            candidate.rank.get(),
             candidate.library_rt.0
         )
         .unwrap();
@@ -1080,18 +1076,8 @@ fn calibrant_selection(
         }
     }
 
-    let calibration = calibration::calibrate_from_phase1(
-        calibrants,
-        phase1_lib,
-        main_lookup.as_ref(),
-        &run.scorer,
-        &tolerance,
-        config,
-    )
-    .unwrap_or_else(|_| {
-        CalibrationResult::fallback(&tolerance, run.scorer.index.ms1_cycle_mapping())
-    })
-    .with_rt_axis(main.geometry().rt_axis());
+    let calibration = calibrate(&run.scorer, &inputs, &calibrants.picks, &tolerance)
+        .with_rt_axis(main.geometry().rt_axis());
     let (rt_lo_ms, rt_hi_ms) = run.scorer.index.ms1_cycle_mapping().range_milis();
     calibration
         .save_json(

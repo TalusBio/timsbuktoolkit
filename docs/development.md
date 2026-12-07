@@ -44,6 +44,11 @@ and isotope re-queries and their blocks; `rank`: the calibrant rank; score
 its row assembly, and batch scorers; `params`: `ScoringParams`, the
 `[scoring]` section (main smoothing and apex-profile knobs, validated as they
 are deserialized); shadows; Parquet),
+`calibration` (calibrant selection: `CalibrantSearch` walks the library in
+batches into stratified heaps, links each pick to the main library's RT axis
+through `RtLink`, stops on convergence and reports each batch to an
+observer; `calibrate` turns the picks into a `CalibrationResult`, falling
+back to broad bounds),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
 diagnostics, `calibration.json`), `ml` (rescoring models, cross-validation, q-values),
 `fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic

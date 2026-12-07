@@ -13,12 +13,14 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use timsquery::models::FlatIdx;
+use timsseek::calibration::CalibrationConfig;
 use timsseek::scoring::{
     PipelineReport,
     PrescoreTimings,
     ScoreTimings,
 };
 use timsseek::test_support::golden;
+use timsseek::test_support::kernels::CalibrantBatch;
 use timsseek::test_support::synthetic::SyntheticRun;
 
 const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/parity");
@@ -139,11 +141,14 @@ fn every_bucket_records_time_on_the_synthetic_run() {
     }
 
     let mut prescore = PrescoreTimings::default();
-    let gated = run.scorer.phase1_gate(&run.library, flats, &mut prescore);
-    let batch = gated.batches(gated.len()).next().expect("gated slots");
-    run.scorer
-        .prescore_batches(&run.library, &broad, 100, run.library.rt_range(), None)
-        .score(batch, &mut prescore);
+    let mut batch = CalibrantBatch::new(
+        &run.scorer,
+        &run.library,
+        &broad,
+        &CalibrationConfig::default(),
+        &mut prescore,
+    );
+    batch.score(&mut prescore);
     assert!(prescore.extraction > Duration::ZERO);
     assert!(prescore.scoring > Duration::ZERO);
     assert!(prescore.n_scored > 0);

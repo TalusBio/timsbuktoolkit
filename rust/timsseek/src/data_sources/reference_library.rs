@@ -109,7 +109,7 @@ impl ReferenceLibrary {
         flats.sort_by_cached_key(|&flat| {
             let query = self.geom.item_at(flat);
             let id = self.geom.output_id(query.row());
-            let mut hasher = crate::scoring::pipeline::CalibrantSplitHasher::default();
+            let mut hasher = crate::calibration::CalibrantSplitHasher::default();
             (seed, id, query.variant()).hash(&mut hasher);
             (hasher.finish(), id, query.variant())
         });

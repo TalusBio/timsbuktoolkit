@@ -365,3 +365,39 @@ fn extract_within(
     .expect("fixed candidate extracts");
     rt
 }
+
+/// Calibrant search's batch scoring over every gated slot of a library as
+/// one batch, reusable so a test can warm its workers and then measure one
+/// pass. Gating counts into the timings passed to [`Self::new`].
+pub struct CalibrantBatch<'a, I: crate::ScorerQueriable>(crate::calibration::GatedBatch<'a, I>);
+
+impl<'a, I: crate::ScorerQueriable> CalibrantBatch<'a, I> {
+    #[must_use]
+    pub fn new(
+        scorer: &'a crate::Scorer<I>,
+        library: &'a ReferenceLibrary,
+        bounds: &'a QueryBounds,
+        config: &crate::calibration::CalibrationConfig,
+        timings: &mut crate::scoring::PrescoreTimings,
+    ) -> Self {
+        Self(crate::calibration::GatedBatch::new(
+            scorer, library, bounds, config, timings,
+        ))
+    }
+
+    /// Slots that passed the range gate.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.len() == 0
+    }
+
+    /// Scores every gated slot; returns how many calibrants the batch kept.
+    pub fn score(&mut self, timings: &mut crate::scoring::PrescoreTimings) -> usize {
+        self.0.score(timings)
+    }
+}

@@ -27,10 +27,7 @@ use crate::data_sources::reference_library::{
     RefQuery,
     ReferenceLibrary,
 };
-use crate::rt_calibration::{
-    LibraryRT,
-    ObservedRTSeconds,
-};
+use crate::rt_calibration::ObservedRTSeconds;
 use crate::scoring::query_bounds::QueryBounds;
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
@@ -39,10 +36,6 @@ use crate::{
     timed,
 };
 use std::collections::HashMap;
-use std::hash::{
-    Hash,
-    Hasher,
-};
 use std::sync::Mutex;
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
@@ -172,17 +165,6 @@ struct BatchScoring<'a, 'index> {
     shadow: Option<&'a ShadowRun<'index>>,
 }
 
-/// Scratch and run inputs shared by successive Phase 1 batches.
-pub struct PrescoreBatch<'a, I: ScorerQueriable> {
-    scorer: &'a Scorer<I>,
-    library: &'a ReferenceLibrary,
-    bounds: &'a QueryBounds,
-    capacity_per_band: usize,
-    library_rt_range: Option<(f32, f32)>,
-    workers: BlockWorkers<CalibrantWorker>,
-    dump: Option<&'a super::phase1_dump::Phase1Dump>,
-}
-
 type TraceSlots = HashMap<FlatIdx, Mutex<Phase3Trace>>;
 
 /// Scratch and run inputs shared by successive Phase 3 batches.
@@ -257,271 +239,6 @@ impl MainWorker {
             traces: TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS),
             apex: ApexScratch::new(TOP_N_FRAGMENTS),
             spectrum: SpectrumScratch::default(),
-        }
-    }
-}
-
-/// Lightweight calibrant candidate -- just enough to re-query in Phase 2.
-/// Ordered by score, then library index.
-#[derive(Debug, Clone)]
-pub struct CalibrantCandidate {
-    /// The calibrant rank at the pick ([`calibrant_rank`]).
-    pub score: RankScore,
-    pub apex_rt: ObservedRTSeconds<f32>,
-    pub speclib_index: FlatIdx,
-    pub library_rt: LibraryRT<f32>,
-}
-
-impl PartialEq for CalibrantCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for CalibrantCandidate {}
-
-impl PartialOrd for CalibrantCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for CalibrantCandidate {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| self.speclib_index.cmp(&other.speclib_index))
-    }
-}
-
-pub const CALIBRANT_HEAP_GROUPS: usize = 2;
-pub const CALIBRANT_RT_BANDS: usize = 3;
-
-/// FNV-1a hash for assigning opaque library handles to calibration folds and
-/// for ordering Phase-1 slots
-/// ([`ReferenceLibrary::flats_in_stable_order`](crate::data_sources::reference_library::ReferenceLibrary::flats_in_stable_order)).
-///
-/// Repeatable within a build: the hash of a value depends only on the bytes its
-/// `Hash` impl feeds in. Those bytes are fixed across platforms only where this
-/// hasher fixes them (`write_u32`, used by `FlatIdx`, is little-endian); a
-/// derived `Hash` over other types may feed different bytes in another Rust
-/// version. `FlatIdx` remains responsible for exposing only its `Hash`
-/// behavior; this code neither constructs nor decodes one.
-pub(crate) struct CalibrantSplitHasher(u64);
-
-impl Default for CalibrantSplitHasher {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-impl Hasher for CalibrantSplitHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        // FNV-1a followed by an avalanche in `finish`. The split needs stable,
-        // well-mixed bits, not adversarial collision resistance.
-        let mut hash = self.0;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.0 = hash;
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.write(&value.to_le_bytes());
-    }
-
-    fn finish(&self) -> u64 {
-        let mut value = self.0;
-        value ^= value >> 33;
-        value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        value ^= value >> 33;
-        value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        value ^ (value >> 33)
-    }
-}
-
-fn calibrant_heap_group(index: FlatIdx) -> usize {
-    let mut hasher = CalibrantSplitHasher::default();
-    index.hash(&mut hasher);
-    (hasher.finish() as usize) % CALIBRANT_HEAP_GROUPS
-}
-
-/// Two independent calibration folds, each split into equal-width library-RT
-/// bands (observed RT when library RT is absent). This is a bounded, mergeable
-/// accumulator for the parallel prescore.
-pub struct StratifiedCalibrantHeaps {
-    heaps: [[CalibrantHeap; CALIBRANT_RT_BANDS]; CALIBRANT_HEAP_GROUPS],
-    rt_min: f32,
-    band_scale: f32,
-    observed_rt_bands: bool,
-}
-
-impl StratifiedCalibrantHeaps {
-    pub fn new(capacity_per_band: usize, rt_range: (f32, f32)) -> Self {
-        let (rt_min, rt_max) = rt_range;
-        let band_scale = if rt_max > rt_min {
-            CALIBRANT_RT_BANDS as f32 / (rt_max - rt_min)
-        } else {
-            0.0
-        };
-        Self {
-            heaps: std::array::from_fn(|_| {
-                std::array::from_fn(|_| CalibrantHeap::new(capacity_per_band))
-            }),
-            rt_min,
-            band_scale,
-            observed_rt_bands: false,
-        }
-    }
-
-    pub fn for_library(
-        capacity: usize,
-        library_range: Option<(f32, f32)>,
-        observed_range: (f64, f64),
-    ) -> Self {
-        let mut heaps = Self::new(
-            capacity,
-            library_range.unwrap_or((observed_range.0 as f32, observed_range.1 as f32)),
-        );
-        heaps.observed_rt_bands = library_range.is_none();
-        heaps
-    }
-
-    fn band_of(&self, library_rt: f32) -> usize {
-        if self.band_scale == 0.0 {
-            return 0;
-        }
-        (((library_rt - self.rt_min) * self.band_scale) as usize).min(CALIBRANT_RT_BANDS - 1)
-    }
-
-    pub fn push(&mut self, candidate: CalibrantCandidate) {
-        let group = calibrant_heap_group(candidate.speclib_index);
-        let band = self.band_of(if self.observed_rt_bands {
-            candidate.apex_rt.0
-        } else {
-            candidate.library_rt.0
-        });
-        self.heaps[group][band].push(candidate)
-    }
-
-    pub fn merge_in_place(&mut self, other: Self) {
-        for (left_group, right_group) in self.heaps.iter_mut().zip(other.heaps) {
-            for (left, right) in left_group.iter_mut().zip(right_group) {
-                left.merge_in_place(right);
-            }
-        }
-    }
-
-    pub fn group_iter(&self, group: usize) -> impl Iterator<Item = &CalibrantCandidate> + Clone {
-        self.heaps[group].iter().flat_map(CalibrantHeap::iter)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &CalibrantCandidate> + Clone {
-        self.heaps
-            .iter()
-            .flat_map(|group| group.iter().flat_map(CalibrantHeap::iter))
-    }
-
-    pub fn into_vec(self) -> Vec<CalibrantCandidate> {
-        self.heaps
-            .into_iter()
-            .flatten()
-            .flat_map(CalibrantHeap::into_vec)
-            .collect()
-    }
-}
-
-/// Bounded top-N set: keeps only the best `capacity` candidates. The
-/// candidate order is total (score, then library index), so the set is always
-/// sorted and its contents and order do not depend on insertion or merge order.
-pub struct CalibrantHeap {
-    best: std::collections::BTreeSet<CalibrantCandidate>,
-    capacity: usize,
-}
-
-impl CalibrantHeap {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            best: std::collections::BTreeSet::new(),
-            capacity,
-        }
-    }
-
-    /// Non-positive scores are discarded: `score <= 0.0` means "no usable
-    /// signal". Rank scores are finite by construction.
-    pub fn push(&mut self, candidate: CalibrantCandidate) {
-        if candidate.score.get() <= 0.0 {
-            return;
-        }
-        if self.best.len() < self.capacity {
-            self.best.insert(candidate);
-        } else if let Some(min) = self.best.first()
-            && candidate > *min
-        {
-            self.best.pop_first();
-            self.best.insert(candidate);
-        }
-        assert!(
-            self.best.len() <= self.capacity,
-            "len={} capacity={}",
-            self.best.len(),
-            self.capacity
-        );
-    }
-
-    pub fn merge_in_place(&mut self, other: Self) {
-        for item in other.best {
-            self.push(item);
-        }
-    }
-
-    /// Best first.
-    pub fn into_vec(self) -> Vec<CalibrantCandidate> {
-        self.best.into_iter().rev().collect()
-    }
-
-    /// Best first, like [`Self::into_vec`].
-    pub fn iter(&self) -> impl Iterator<Item = &CalibrantCandidate> + Clone {
-        self.best.iter().rev()
-    }
-}
-
-/// Calibration configuration -- all tunable parameters with defaults.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CalibrationConfig {
-    pub n_calibrants: usize,
-    pub grid_size: usize,
-    /// Accepted for older configs. The m/z mixture uses a fixed 3 sigma.
-    pub mz_sigma: f32,
-    pub mobility_sigma: f32,
-    pub rt_sigma_factor: f32,
-    pub min_rt_tolerance_minutes: f32,
-    pub calibration_query_rt_window_minutes: f32,
-    pub dp_lookback: usize,
-}
-
-/// Phase-2 per-calibrant RT aggregation window. Narrow enough to isolate the
-/// apex scan's neighborhood (roughly a handful of cycles) while still averaging
-/// across peak width; wider admits neighbor-RT contamination into the stats.
-const DEFAULT_CALIBRATION_RT_WINDOW_SECONDS: f32 = 5.0;
-
-impl Default for CalibrationConfig {
-    fn default() -> Self {
-        Self {
-            n_calibrants: 2000,
-            grid_size: 100,
-            // Keep in sync with `timsseek_cli/assets/default_config.toml`
-            // ([calibration]) -- that file carries the rationale for these
-            // sigmas, and `config::tests::default_template_parses`
-            // fails if the two drift apart.
-            mz_sigma: 3.0,
-            mobility_sigma: 3.0,
-            rt_sigma_factor: 3.0,
-            min_rt_tolerance_minutes: 0.5,
-            calibration_query_rt_window_minutes: DEFAULT_CALIBRATION_RT_WINDOW_SECONDS / 60.0,
-            dp_lookback: 30,
         }
     }
 }
@@ -866,28 +583,14 @@ impl<I: ScorerQueriable> Scorer<I> {
         (results.res, results.timings, results.skips)
     }
 
-    /// Calibrant search for one query: the pick and the calibrant rank at it.
-    pub fn prescore(
-        &self,
-        query: &RefQuery<'_>,
-        bounds: &QueryBounds,
-        worker: &mut CalibrantWorker,
-        timings: &mut PrescoreTimings,
-    ) -> Result<(Pick, RankScore), SkipReason> {
-        let CalibrantWorker {
-            extraction, traces, ..
-        } = worker;
-        self.locate_calibrant(query, bounds, extraction, traces, timings)
-            .map(|(located, rank)| (*located.pick(), rank))
-    }
-
-    /// [`Self::prescore`], appending the candidate to `rows` when dumping:
-    /// its apex measurement when it has a pick, else why it has none.
+    /// Calibrant search for one query: the pick and the calibrant rank at
+    /// it. With `rows` (dumping), the candidate is appended there: its apex
+    /// measurement when it has a pick, else why it has none.
     #[cfg_attr(
         feature = "instrumentation",
         tracing::instrument(name = "prescore", skip_all, level = "trace")
     )]
-    fn prescore_within(
+    pub(crate) fn prescore_within(
         &self,
         query: &RefQuery<'_>,
         bounds: &QueryBounds,
@@ -962,56 +665,6 @@ impl<I: ScorerQueriable> Scorer<I> {
         result
     }
 
-    /// The Phase-1 slots that pass [`Self::admits`], in
-    /// their given order; the rest are counted as skips.
-    ///
-    /// Phase 1 gates before it forms batches and counts visits, so both cover
-    /// only scorable slots, and a reload that adds rows outside the range does
-    /// not move its convergence checkpoints.
-    pub fn phase1_gate(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: Vec<FlatIdx>,
-        timings: &mut PrescoreTimings,
-    ) -> GatedSlots {
-        let gated: Vec<FlatIdx> = flats
-            .into_iter()
-            .filter(|&flat| {
-                let passes = self.admits(&lib.item_at(flat));
-                if !passes {
-                    timings
-                        .skips
-                        .bump(SkipReason::PrecursorOutOfFragmentedRange);
-                }
-                passes
-            })
-            .collect();
-        timings.n_passed_filter += gated.len();
-        GatedSlots(gated)
-    }
-
-    /// Create a scorer that keeps its scratch across Phase 1 batches, looking
-    /// within `bounds` (calibrant search uses [`QueryBounds::broad`]); with
-    /// `dump`, every candidate it scores is also written there.
-    pub fn prescore_batches<'a>(
-        &'a self,
-        library: &'a ReferenceLibrary,
-        bounds: &'a QueryBounds,
-        capacity_per_band: usize,
-        library_rt_range: Option<(f32, f32)>,
-        dump: Option<&'a super::phase1_dump::Phase1Dump>,
-    ) -> PrescoreBatch<'a, I> {
-        PrescoreBatch {
-            scorer: self,
-            library,
-            bounds,
-            capacity_per_band,
-            library_rt_range,
-            workers: BlockWorkers::new(),
-            dump,
-        }
-    }
-
     fn map_rt_index_to_milis(&self, rt_index: usize) -> u32 {
         self.index
             .ms1_cycle_mapping()
@@ -1019,120 +672,8 @@ impl<I: ScorerQueriable> Scorer<I> {
             .expect("extraction cycles are clamped to the run's cycle mapping")
     }
 
-    fn num_cycles(&self) -> usize {
+    pub(crate) fn num_cycles(&self) -> usize {
         self.index.ms1_cycle_mapping().len()
-    }
-}
-
-/// Phase-1 slots that passed [`Scorer::phase1_gate`], in order. Only the gate
-/// makes one, so [`PrescoreBatch::score`] is never handed an ungated slot.
-pub struct GatedSlots(Vec<FlatIdx>);
-
-impl GatedSlots {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Consecutive batches of at most `n` slots, in order.
-    pub fn batches(&self, n: usize) -> impl Iterator<Item = GatedBatch<'_>> {
-        self.0.chunks(n).map(GatedBatch)
-    }
-}
-
-/// A batch of [`GatedSlots`].
-#[derive(Clone, Copy)]
-pub struct GatedBatch<'a>(&'a [FlatIdx]);
-
-impl GatedBatch<'_> {
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl<I: ScorerQueriable> PrescoreBatch<'_, I> {
-    /// Score a batch into bounded A/B, library-RT-stratified heaps.
-    #[cfg_attr(
-        feature = "instrumentation",
-        tracing::instrument(skip_all, level = "trace")
-    )]
-    pub fn score(
-        &mut self,
-        batch: GatedBatch<'_>,
-        timings: &mut PrescoreTimings,
-    ) -> StratifiedCalibrantHeaps {
-        let flats = batch.0;
-        let scorer = self.scorer;
-        let library = self.library;
-        let get_item = |f| library.item_at(f);
-        // The flat index IS the global speclib index (see `Speclib::item_at`),
-        // so it doubles as `CalibrantCandidate::speclib_index` -- no separate
-        // chunk offset needed. `flats` passed `Scorer::phase1_gate`: a
-        // `GatedBatch` comes from nowhere else.
-
-        let num_cycles = scorer.num_cycles();
-        let bounds = self.bounds;
-        let capacity_per_band = self.capacity_per_band;
-        let library_rt_range = self.library_rt_range;
-        let dump = self.dump;
-        let (heap, par_timings) = self.workers.fold_reduce(
-            flats,
-            || {
-                tracing::debug!(
-                    target: "alloc_track",
-                    phase = "phase1_prescore",
-                    num_cycles,
-                    "worker init: CalibrantWorker"
-                );
-                // Phase 1 extractions keep at most `TOP_N_FRAGMENTS` rows, so
-                // one worker fits every batch it is reused for.
-                CalibrantWorker::new(num_cycles, dump.is_some())
-            },
-            |worker, chunk| {
-                let mut heap = StratifiedCalibrantHeaps::for_library(
-                    capacity_per_band,
-                    library_rt_range,
-                    scorer.acquisition_rt_range_seconds(),
-                );
-                let mut t = PrescoreTimings::default();
-                let mut rows = dump.map(|dump| super::phase1_dump::Rows::new(dump, library));
-                for &flat in chunk {
-                    let q = get_item(flat);
-                    let result = scorer.prescore_within(&q, bounds, worker, &mut t, rows.as_mut());
-                    match result {
-                        Ok((pick, rank)) => {
-                            let cand = CalibrantCandidate {
-                                score: rank,
-                                apex_rt: ObservedRTSeconds(
-                                    pick.retention_time_ms() as f32 / 1000.0,
-                                ),
-                                speclib_index: flat,
-                                library_rt: q.library_rt().unwrap_or(LibraryRT(f32::NAN)),
-                            };
-                            heap.push(cand);
-                        }
-                        Err(reason) => t.skips.bump(reason),
-                    }
-                }
-                if let Some(rows) = rows {
-                    rows.write();
-                }
-                (heap, t)
-            },
-            |(heap, timings), (partial_heap, partial_timings)| {
-                heap.merge_in_place(partial_heap);
-                *timings += partial_timings;
-            },
-        );
-        *timings += par_timings;
-        heap
     }
 }
 
@@ -1280,129 +821,6 @@ mod tests {
                 .total_cmp(&finite.primary.rank())
                 .is_gt()
         );
-    }
-
-    #[test]
-    fn calibrant_heap_ties_are_reduction_order_independent() {
-        let lib = tiny_lazy_lib();
-        let mut flats = lib.geometry().flats();
-        let first = flats.next().unwrap();
-        let second = flats.next().unwrap();
-        let candidate = |speclib_index| CalibrantCandidate {
-            score: RankScore::for_tests(10.0),
-            apex_rt: ObservedRTSeconds(20.0),
-            speclib_index,
-            library_rt: LibraryRT(10.0),
-        };
-
-        let mut forward = CalibrantHeap::new(1);
-        forward.push(candidate(first));
-        forward.push(candidate(second));
-        let mut reverse = CalibrantHeap::new(1);
-        reverse.push(candidate(second));
-        reverse.push(candidate(first));
-
-        assert_eq!(
-            forward.iter().next().unwrap().speclib_index,
-            reverse.iter().next().unwrap().speclib_index
-        );
-    }
-
-    #[test]
-    fn calibrant_heap_order_is_independent_of_insertion_order() {
-        let lib = tiny_lazy_lib();
-        let flats: Vec<_> = lib.geometry().flats().collect();
-        let candidate = |rank: usize| CalibrantCandidate {
-            score: RankScore::for_tests(1.0 + rank as f32),
-            apex_rt: ObservedRTSeconds(20.0),
-            speclib_index: flats[rank % flats.len()],
-            library_rt: LibraryRT(10.0),
-        };
-        let filled = |order: &[usize]| {
-            let mut heap = CalibrantHeap::new(4);
-            for &rank in order {
-                heap.push(candidate(rank));
-            }
-            heap
-        };
-        let forward = filled(&[0, 1, 2, 3, 4, 5]);
-        let shuffled = filled(&[3, 5, 0, 4, 1, 2]);
-        let expected: Vec<_> = [5, 4, 3, 2].map(candidate).to_vec();
-
-        assert!(forward.iter().eq(&expected));
-        assert!(shuffled.iter().eq(&expected));
-        assert_eq!(forward.into_vec(), expected);
-        assert_eq!(shuffled.into_vec(), expected);
-    }
-
-    #[test]
-    fn rt_free_candidates_are_bounded_by_observed_rt_bands() {
-        let lib = tiny_lazy_lib();
-        let flat = lib.geometry().flats().next().unwrap();
-        let make = || StratifiedCalibrantHeaps::for_library(1, None, (0.0, 300.0));
-        let mut direct = make();
-        let mut left = make();
-        let mut right = make();
-        for i in 0..30 {
-            let candidate = CalibrantCandidate {
-                score: RankScore::for_tests(i as f32 + 1.0),
-                apex_rt: ObservedRTSeconds(i as f32 * 10.0),
-                library_rt: LibraryRT(f32::NAN),
-                speclib_index: flat,
-            };
-            direct.push(candidate.clone());
-            if i % 2 == 0 {
-                left.push(candidate);
-            } else {
-                right.push(candidate);
-            }
-        }
-        left.merge_in_place(right);
-        let scores = |heap: StratifiedCalibrantHeaps| {
-            let mut scores: Vec<_> = heap.into_vec().into_iter().map(|c| c.score.get()).collect();
-            scores.sort_by(f32::total_cmp);
-            scores
-        };
-        let retained = scores(direct);
-        assert_eq!(retained.len(), CALIBRANT_RT_BANDS);
-        assert_eq!(retained, scores(left));
-    }
-
-    #[test]
-    fn stratified_calibrant_merge_matches_direct_fold() {
-        let lib = tiny_lazy_lib();
-        let flats: Vec<_> = lib.geometry().flats().collect();
-        let candidates: Vec<_> = (0..12)
-            .map(|index| CalibrantCandidate {
-                score: RankScore::for_tests(index as f32 + 1.0),
-                apex_rt: ObservedRTSeconds(index as f32),
-                speclib_index: flats[index % flats.len()],
-                library_rt: LibraryRT((index % CALIBRANT_RT_BANDS) as f32 * 10.0 + 1.0),
-            })
-            .collect();
-        let mut direct = StratifiedCalibrantHeaps::new(2, (0.0, 30.0));
-        for candidate in candidates.iter().cloned() {
-            direct.push(candidate);
-        }
-        let mut left = StratifiedCalibrantHeaps::new(2, (0.0, 30.0));
-        let mut right = StratifiedCalibrantHeaps::new(2, (0.0, 30.0));
-        for candidate in candidates[..6].iter().cloned() {
-            left.push(candidate);
-        }
-        for candidate in candidates[6..].iter().cloned() {
-            right.push(candidate);
-        }
-        left.merge_in_place(right);
-
-        let scores = |heaps: &StratifiedCalibrantHeaps| {
-            let mut scores: Vec<_> = heaps
-                .iter()
-                .map(|candidate| candidate.score.get())
-                .collect();
-            scores.sort_unstable_by(f32::total_cmp);
-            scores
-        };
-        assert_eq!(scores(&direct), scores(&left));
     }
 
     /// One MS2 window over 440-560 m/z with a single peak, so Phase 3 can run

@@ -163,9 +163,9 @@ impl QueryBounds {
         &self.refined
     }
 
-    /// The fitted grid, when the RT map is a curve.
-    pub(crate) fn grid(&self) -> Option<&CalibrationState> {
-        self.curve.as_ref().map(|curve| &curve.grid)
+    /// The fitted curve and its window rule, when the RT map is a curve.
+    pub(crate) fn rt_curve(&self) -> Option<&RtCurve> {
+        self.curve.as_ref()
     }
 }
 

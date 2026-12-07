@@ -11,11 +11,11 @@ use timsquery::{
     IndexingCentroidingConfig,
     Tolerance,
 };
+use timsseek::calibration::CalibrationConfig;
 use timsseek::ml::{
     RescoreModel,
     RescoreSeedSalt,
 };
-use timsseek::scoring::CalibrationConfig;
 use timsseek::scoring::params::ScoringParams;
 use timsseek::scoring::traces::{
     MAIN_SMOOTHING,

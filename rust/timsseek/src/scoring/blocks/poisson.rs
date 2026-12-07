@@ -293,18 +293,18 @@ fn evaluate_signal<const NEWTON: bool>(
 /// Cycles read on each side of the apex by [`CalibrantGainScratch::measure`].
 /// Callers size their extraction window from this, so a slow cycle time cannot
 /// silently leave the stencil without data.
-pub const GAIN_STENCIL_HALF_CYCLES: usize = 2;
+pub(crate) const GAIN_STENCIL_HALF_CYCLES: usize = 2;
 const GAIN_STENCIL_CYCLES: usize = 2 * GAIN_STENCIL_HALF_CYCLES + 1;
 // The fourth difference in `measure` is written out for exactly five points.
 const _: () = assert!(GAIN_STENCIL_CYCLES == 5);
 
 /// Reusable five-cycle window for gain measurements, in fragment-major order.
-pub struct CalibrantGainScratch {
+pub(crate) struct CalibrantGainScratch {
     cells: [[f32; GAIN_STENCIL_CYCLES]; MAX_FRAGMENTS],
 }
 
 impl CalibrantGainScratch {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             cells: [[0.0; GAIN_STENCIL_CYCLES]; MAX_FRAGMENTS],
         }
@@ -315,7 +315,7 @@ impl CalibrantGainScratch {
     ///
     /// # Panics
     /// Panics if the collector exceeds the validated library fragment limit.
-    pub fn measure(
+    pub(crate) fn measure(
         &mut self,
         fragments: &MzMajorIntensityArray<IonAnnot, f32>,
         apex: usize,

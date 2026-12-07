@@ -25,17 +25,9 @@ mod window_map;
 pub use scores::hyperscore;
 
 pub use pipeline::{
-    CALIBRANT_HEAP_GROUPS,
-    CALIBRANT_RT_BANDS,
-    CalibrantCandidate,
-    CalibrantHeap,
     CalibrantWorker,
-    CalibrationConfig,
-    GatedBatch,
-    GatedSlots,
     MainWorker,
     Scorer,
-    StratifiedCalibrantHeaps,
 };
 pub use query_bounds::QueryBounds;
 pub use rank::RankScore;
