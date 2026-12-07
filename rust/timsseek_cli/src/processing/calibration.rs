@@ -558,6 +558,34 @@ pub(super) mod calib_dash_hook {
     }
 }
 
+/// Test-only record of the frames [`calib_dash_hook::on_batch`] receives: per
+/// batch, the merged calibrants with a finite library RT, best first per
+/// heap, as `(slot, library RT, observed RT)`.
+#[cfg(test)]
+pub(super) mod frame_capture {
+    use super::CalibrantCandidate;
+    use std::cell::RefCell;
+    use timsquery::models::FlatIdx;
+
+    pub type Frame = (usize, Vec<(FlatIdx, f64, f64)>);
+
+    thread_local! {
+        static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn record<'a>(chunk: usize, calibrants: impl Iterator<Item = &'a CalibrantCandidate>) {
+        let points = calibrants
+            .filter(|c| c.library_rt.0.is_finite())
+            .map(|c| (c.speclib_index, c.library_rt.0 as f64, c.apex_rt.0 as f64))
+            .collect();
+        FRAMES.with(|frames| frames.borrow_mut().push((chunk, points)));
+    }
+
+    pub fn take() -> Vec<Frame> {
+        FRAMES.with(|frames| std::mem::take(&mut *frames.borrow_mut()))
+    }
+}
+
 /// Check that two speclibs are on a compatible RT scale.
 /// Warns loudly if the RT ranges don't overlap, which would produce a useless calibration.
 pub(super) fn check_rt_scale_compatibility(
@@ -688,6 +716,8 @@ pub(super) fn phase1_prescore<I: ScorerQueriable>(
         heaps.merge_in_place(batch_heaps);
 
         calib_dash_hook::on_batch(&mut dash, batch_idx, heaps.iter());
+        #[cfg(test)]
+        frame_capture::record(batch_idx, heaps.iter());
         if visited < total
             && convergence
                 .as_mut()

@@ -937,3 +937,168 @@ fn schema(path: &Path) -> String {
     }
     text
 }
+
+/// Calibrant selection and calibration over the synthetic run: the RT-bearing
+/// fixture (no convergence stop: its off-curve rows widen the sampled library
+/// RT range, so the run is exhaustive and the last batch's survivors count);
+/// the same with 60 calibrants (bounded bands evict); an RT-absent library
+/// with 60 calibrants (observed-RT bands); and an RT-absent `--calib-lib`
+/// beside a decoy-free, on-curve RT-bearing main library, whose decoy
+/// calibrants match nothing in the main library and whose mapped convergence
+/// stops before the last batch. Each capture holds the selection counts, the
+/// selected calibrants in order, and the frames the calibration dashboard
+/// receives per batch; `calibration.json` holds the fit points in order.
+#[test]
+fn stage_split_parity_calibrant_selection() {
+    let run = SyntheticRun::build();
+    let rt_absent = run.library_with(LibraryOptions {
+        rt: false,
+        ..LibraryOptions::DEFAULT
+    });
+    let main_without_decoys = run.library_with(LibraryOptions {
+        decoys: timsseek::DecoyPolicy::Never,
+        off_curve: false,
+        ..LibraryOptions::DEFAULT
+    });
+    let default = CalibrationConfig::default();
+    let bounded = CalibrationConfig {
+        n_calibrants: 60,
+        ..CalibrationConfig::default()
+    };
+    type Case<'a> = (
+        &'a str,
+        &'a ReferenceLibrary,
+        Option<&'a ReferenceLibrary>,
+        &'a CalibrationConfig,
+    );
+    let cases: [Case<'_>; 4] = [
+        ("rt_bearing", &run.library, None, &default),
+        ("rt_bearing_bounded", &run.library, None, &bounded),
+        ("rt_absent_bounded", &rt_absent, None, &bounded),
+        (
+            "calib_lib",
+            &main_without_decoys,
+            Some(&rt_absent),
+            &default,
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, main, calib_lib, config) in cases {
+        let json = dir.path().join(format!("{name}.json"));
+        let selection = in_pool(|| calibrant_selection(&run, main, calib_lib, config, &json));
+        check_golden(&format!("calibrant_selection_{name}.txt"), &selection, &[]);
+        check_golden(&format!("calibration_{name}.json"), &read(&json), &[]);
+    }
+}
+
+/// `grid_size = 0` cannot build a grid: the run falls back to the configured
+/// tolerances and completes.
+#[test]
+fn stage_split_parity_grid_size_zero_completes() {
+    let run = SyntheticRun::build();
+    let dir = tempfile::tempdir().unwrap();
+    let output = OutputConfig {
+        uri: dir.path().to_str().unwrap().to_owned(),
+    };
+    let calibration = CalibrationConfig {
+        grid_size: 0,
+        ..CalibrationConfig::default()
+    };
+    let options = PipelineOptions {
+        chunk_size: CHUNK_SIZE,
+        output: &output,
+        max_qvalue: 1.0,
+        tolerance: &broad_tolerance(),
+        calibration: &calibration,
+        no_feature_stats: true,
+        rescore_model: RescoreModel::default(),
+        rescore_seed_salt: RescoreSeedSalt::default(),
+        trace_selection: None,
+        phase1_candidates: false,
+    };
+    in_pool(|| execute_pipeline(&run.library, None, &run.scorer, &options)).unwrap();
+    check_golden(
+        "calibration_grid_size_0.json",
+        &read(&dir.path().join("calibration.json")),
+        &[],
+    );
+}
+
+/// Calibrant search and calibration as `execute_pipeline` runs them, writing
+/// `calibration.json` to `json`. Returns the selection capture.
+fn calibrant_selection(
+    run: &SyntheticRun,
+    main: &ReferenceLibrary,
+    calib_lib: Option<&ReferenceLibrary>,
+    config: &CalibrationConfig,
+    json: &Path,
+) -> String {
+    let tolerance = broad_tolerance();
+    let phase1_lib = calib_lib.unwrap_or(main);
+    let main_lookup = calib_lib.map(|_| calibration::build_precursor_fragment_lookup(main));
+    let mapped_rt_range = calib_lib.and_then(|_| main.rt_range());
+    let broad = run.broad_bounds();
+    calibration::frame_capture::take();
+    let (calibrants, timings, _) = calibration::phase1_prescore(
+        phase1_lib,
+        &run.scorer,
+        &broad,
+        CHUNK_SIZE,
+        config,
+        main_lookup.as_ref(),
+        mapped_rt_range,
+        None,
+    );
+    let frames = calibration::frame_capture::take();
+
+    let mut text = format!(
+        "# n_passed_filter={} n_scored={} skips={:?}\n",
+        timings.n_passed_filter, timings.n_scored, timings.skips
+    );
+    text.push_str("# calibrants: order library_id variant apex_rt_seconds rank library_rt\n");
+    for (order, candidate) in calibrants.iter().enumerate() {
+        writeln!(
+            text,
+            "{order}\t{}\t{:?}\t{:?}\t{:?}",
+            slot_name(phase1_lib, candidate.speclib_index),
+            candidate.apex_rt.0,
+            candidate.score.get(),
+            candidate.library_rt.0
+        )
+        .unwrap();
+    }
+    text.push_str("# frames: batch position library_id variant library_rt observed_rt\n");
+    for (batch, points) in frames {
+        writeln!(text, "{batch}\tn={}", points.len()).unwrap();
+        for (position, (flat, library_rt, observed_rt)) in points.into_iter().enumerate() {
+            writeln!(
+                text,
+                "{batch}\t{position}\t{}\t{library_rt:?}\t{observed_rt:?}",
+                slot_name(phase1_lib, flat)
+            )
+            .unwrap();
+        }
+    }
+
+    let calibration = calibration::calibrate_from_phase1(
+        calibrants,
+        phase1_lib,
+        main_lookup.as_ref(),
+        &run.scorer,
+        &tolerance,
+        config,
+    )
+    .unwrap_or_else(|_| {
+        CalibrationResult::fallback(&tolerance, run.scorer.index.ms1_cycle_mapping())
+    })
+    .with_rt_axis(main.geometry().rt_axis());
+    let (rt_lo_ms, rt_hi_ms) = run.scorer.index.ms1_cycle_mapping().range_milis();
+    calibration
+        .save_json(
+            [rt_lo_ms as f64 / 1000.0, rt_hi_ms as f64 / 1000.0],
+            phase1_lib.len(),
+            json,
+        )
+        .unwrap();
+    text
+}

@@ -138,6 +138,9 @@ pub struct LibraryOptions {
     pub decoys: DecoyPolicy,
     /// `false` drops every library RT: an RT-absent library.
     pub rt: bool,
+    /// `false` puts the off-curve rows' library RT on the RT curve, so the
+    /// library RT range spans only the curve.
+    pub off_curve: bool,
     /// `false` relabels one fragment as an unknown ion (`?1`), which turns
     /// fragment-isotope scores off library-wide.
     pub fragment_isotopes: bool,
@@ -152,6 +155,7 @@ impl LibraryOptions {
     pub const DEFAULT: Self = Self {
         decoys: DecoyPolicy::IfMissing,
         rt: true,
+        off_curve: true,
         fragment_isotopes: true,
         zero_predictions: false,
     };
@@ -386,9 +390,9 @@ fn seal_library(rows: &[LibraryRow], options: LibraryOptions) -> ReferenceLibrar
         builder.push_row(Row {
             precursor_mz: row.precursor_mz,
             charge: row.charge,
-            rt: options
-                .rt
-                .then(|| timsquery::models::RtCoordinate::seconds(row.library_rt_seconds)),
+            rt: options.rt.then(|| {
+                timsquery::models::RtCoordinate::seconds(library_rt_seconds(row, options))
+            }),
             mobility: row.mobility,
             frags: &fragments,
             analyte: analyte.as_input(),
@@ -706,4 +710,13 @@ impl SplitMix64 {
         let u2 = self.uniform();
         (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
     }
+}
+
+/// A row's library RT under `options`: off-curve rows move onto the curve
+/// when `options.off_curve` is `false`.
+fn library_rt_seconds(row: &LibraryRow, options: LibraryOptions) -> f32 {
+    if options.off_curve || row.kind != SignalKind::OffCurve {
+        return row.library_rt_seconds;
+    }
+    ((cycle_rt_seconds(row.apex_cycle) - RT_INTERCEPT_SECONDS) / RT_SLOPE) as f32
 }
