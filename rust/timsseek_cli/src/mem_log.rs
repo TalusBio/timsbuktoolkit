@@ -7,17 +7,14 @@
 use alloc_track::HeapSize;
 use std::fmt;
 use timsseek::data_sources::reference_library::ReferenceLibrary;
-use timsseek::scoring::{
-    CompetedCandidate,
-    ScoredCandidate,
-};
+use timsseek::scoring::ScoredCandidate;
 
 /// The candidate buffer alive at a phase boundary. At most one is: Phase 4
-/// converts the results into the competed set in place, then shrinks the buffer.
+/// compacts the winners to the front of the results, then shrinks the buffer.
 pub(crate) enum Candidates<'a> {
     None,
     Scored(&'a Vec<ScoredCandidate>),
-    Competed(&'a Vec<CompetedCandidate>),
+    Competed(&'a Vec<ScoredCandidate>),
 }
 
 /// Log one `mem phase=...` line when `timsseek::mem` is enabled at debug.

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use timsseek::ml::RescoreFeatureStats;
 use timsseek::ml::qvalues::ThresholdCounts;
-use timsseek::scoring::results::FinalResult;
+use timsseek::scoring::results::ScoredCandidate;
 use timsseek::scoring::timings::TimedStep;
 use tracing::info;
 
@@ -58,7 +58,7 @@ fn mean_gain_per_feature(stats: &RescoreFeatureStats, feature_names: &[Arc<str>]
 /// `rescore_dash::run`'s call, so that it is the one place that warns.
 pub fn build(
     library: &timsseek::data_sources::reference_library::ReferenceLibrary,
-    data: &[FinalResult],
+    data: &[ScoredCandidate],
     feature_stats: &RescoreFeatureStats,
     qval_report: &[ThresholdCounts],
 ) -> Option<rescore_dash::Dashboard> {
@@ -68,8 +68,11 @@ pub fn build(
     let step = TimedStep::begin("Rescore dashboard precompute");
     let (feature_names, matrix) = timsseek::ml::qvalues::feature_frame(library, data);
     let is_target: Vec<bool> = data.iter().map(|r| r.scoring.identity.is_target).collect();
-    let score: Vec<f32> = data.iter().map(|r| r.discriminant_score).collect();
-    let qvalue: Vec<f32> = data.iter().map(|r| r.qvalue).collect();
+    let score: Vec<f32> = data
+        .iter()
+        .map(|r| r.rescored().discriminant_score)
+        .collect();
+    let qvalue: Vec<f32> = data.iter().map(|r| r.rescored().qvalue).collect();
     let gain = mean_gain_per_feature(feature_stats, &feature_names);
     // The same counts already in the run log, so the panel and the log cannot
     // disagree and the dashboard does not re-scan for them.

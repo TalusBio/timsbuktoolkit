@@ -627,7 +627,7 @@ fn slot_outcomes(
 }
 
 /// Every Phase-3 row before competition: its slot, main score and rank, then
-/// its all-lane feature row (result-meta lanes NaN, as before rescore).
+/// its all-lane feature row.
 fn scored_rows(
     library: &ReferenceLibrary,
     slots: &SlotIndex,
@@ -650,7 +650,7 @@ fn scored_rows(
             row.scoring.primary.rank(),
         )
         .unwrap();
-        let lanes = all_lane_row(library, &row.clone().into_competed());
+        let lanes = all_lane_row(library, row);
         assert_eq!(lanes.len(), names.len());
         for value in lanes {
             write!(text, "\t{value:?}").unwrap();
@@ -662,11 +662,7 @@ fn scored_rows(
 
 /// Competition winners, named by slot. The fixture must produce at least one
 /// mass-shift (variant > 0) winner: the identity competition must not lose.
-fn winners(
-    library: &ReferenceLibrary,
-    slots: &SlotIndex,
-    competed: &[CompetedCandidate],
-) -> String {
+fn winners(library: &ReferenceLibrary, slots: &SlotIndex, competed: &[ScoredCandidate]) -> String {
     let mut text = String::from("library_id\tvariant\tis_target\tmain_score\n");
     let mut mass_shift_winners = 0usize;
     let mut lines = Vec::with_capacity(competed.len());
@@ -716,7 +712,7 @@ fn lane_names(library: &ReferenceLibrary) -> String {
 fn fold_rows(
     library: &ReferenceLibrary,
     slots: &SlotIndex,
-    ordered: &[CompetedCandidate],
+    ordered: &[ScoredCandidate],
     folds: &[u8],
 ) -> String {
     let mut text = String::from("position\tlibrary_id\tvariant\tfold\n");
@@ -731,7 +727,7 @@ fn fold_rows(
 fn projected_rows(
     library: &ReferenceLibrary,
     slots: &SlotIndex,
-    ordered: &[CompetedCandidate],
+    ordered: &[ScoredCandidate],
 ) -> String {
     let names = timsseek::ml::qvalues::all_feature_name_set(library);
     let mut text = String::from("library_id\tvariant\tlane_position\tname\tvalue\n");
@@ -749,7 +745,7 @@ fn projected_rows(
 fn dashboard_frame(
     library: &ReferenceLibrary,
     slots: &SlotIndex,
-    finals: &[timsseek::FinalResult],
+    finals: &[ScoredCandidate],
 ) -> String {
     let rows = &finals[..REPRESENTATIVE_ROWS.min(finals.len())];
     let (names, matrix) = timsseek::ml::qvalues::feature_frame(library, rows);
@@ -767,7 +763,7 @@ fn dashboard_frame(
 fn qvalue_rows(
     library: &ReferenceLibrary,
     slots: &SlotIndex,
-    finals: &[timsseek::FinalResult],
+    finals: &[ScoredCandidate],
 ) -> String {
     let mut text = String::from("library_id\tvariant\tis_target\tdiscriminant_score\tqvalue\n");
     let mut lines: Vec<String> = finals
@@ -777,8 +773,8 @@ fn qvalue_rows(
                 "{}\t{}\t{:?}\t{:?}",
                 slot_name(library, slots.flat_of(&row.scoring)),
                 row.scoring.identity.is_target,
-                row.discriminant_score,
-                row.qvalue
+                row.rescored().discriminant_score,
+                row.rescored().qvalue
             )
         })
         .collect();

@@ -25,8 +25,6 @@ pub use models::{
     UnannotatedPeaks,
 };
 pub use scoring::{
-    CompetedCandidate,
-    FinalResult,
     ScoredCandidate,
     Scorer,
     ScoringFields,

@@ -46,7 +46,7 @@ use crate::scoring::pipeline::{
     MainWorker,
     TOP_N_FRAGMENTS,
 };
-use crate::scoring::results::CompetedCandidate;
+use crate::scoring::results::ScoredCandidate;
 use crate::scoring::spectrum::SpectralBlocks;
 use crate::scoring::traces::{
     Filled,
@@ -106,7 +106,7 @@ pub fn new_worker(kind: WorkerKind, num_cycles: usize) -> Worker {
 
 /// The rescore fold of each row of `data`, after the canonical sort and the
 /// seeded shuffle every rescorer applies first. `data` is left in that order.
-pub fn fold_assignment(data: &mut [CompetedCandidate], salt: RescoreSeedSalt) -> Vec<u8> {
+pub fn fold_assignment(data: &mut [ScoredCandidate], salt: RescoreSeedSalt) -> Vec<u8> {
     crate::ml::qvalues::canonicalize_and_shuffle(data, salt);
     let folds = usize::from(N_RESCORE_FOLDS);
     (0..data.len())
@@ -116,7 +116,7 @@ pub fn fold_assignment(data: &mut [CompetedCandidate], salt: RescoreSeedSalt) ->
 
 /// One candidate's all-lane row (linear then nonlinear), as the MLP projects it.
 #[must_use]
-pub fn all_lane_row(library: &ReferenceLibrary, candidate: &CompetedCandidate) -> Vec<f64> {
+pub fn all_lane_row(library: &ReferenceLibrary, candidate: &ScoredCandidate) -> Vec<f64> {
     let mut row = vec![0.0; crate::ml::qvalues::all_ncols(library)];
     crate::ml::qvalues::write_competed_all_row(library, candidate, &mut row);
     row
@@ -139,7 +139,7 @@ pub struct KernelFixture {
     located_main: Located<'static, IonAnnot>,
     apex_scratch: ApexScratch,
     pick: Pick,
-    competed: CompetedCandidate,
+    competed: ScoredCandidate,
     lane_row: Vec<f64>,
 }
 
@@ -191,8 +191,7 @@ impl KernelFixture {
         let competed = scored
             .into_iter()
             .next()
-            .expect("the fixed candidate scores")
-            .into_competed();
+            .expect("the fixed candidate scores");
         let lane_row = all_lane_row(&run.library, &competed);
         let mut fixture = Self {
             run,

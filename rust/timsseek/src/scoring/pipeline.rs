@@ -486,6 +486,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         Ok(ScoredCandidate {
             scoring,
             shadow_context,
+            meta: None,
         })
     }
 

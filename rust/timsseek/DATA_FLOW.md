@@ -101,8 +101,9 @@ positional. Each row concatenates the contributing blocks' fixed-size lane
 arrays, so the width is a compile-time constant; names come from the same walk
 order.
 
-Walk order per lane: scoring blocks (composition order) → `ResultMeta` →
-`Derived` → (nonlinear only) `sequence_counts`. `sequence_counts` is
+Walk order per lane: scoring blocks (composition order) → `Derived` →
+(nonlinear only) `sequence_counts`. `ResultMeta` is the model's output and has
+no lane. `sequence_counts` is
 unconditional -- an unparsed peptide contributes NaN rather than a shorter row,
 so every row is the same width. Those AA counts have no linear lane, so LDA
 never sees them.
@@ -116,7 +117,9 @@ which fold, and both sides read that from `RowMajorDataset::get_fold`.
 
 ## The candidate chain
 
-`ScoredCandidate` (Phase 3) → `CompetedCandidate` (competition winners) →
-`FinalResult` (`+ discriminant_score`, `qvalue`) → parquet. All three live in
-`scoring/results.rs`; `ScoringFields` is composed there from an ordered block
-list, and that order is what parquet columns and the ML lanes both follow.
+One row type, `ScoredCandidate`, from Phase 3 to the write: competition keeps
+the winners in place, rescoring fills its `meta: Option<ResultMeta>`
+(discriminant score and q-value; `None` on raw rows, which so emit no meta
+columns). It lives in `scoring/results.rs`; `ScoringFields` is composed there
+from an ordered block list, and that order is what parquet columns and the ML
+lanes both follow.

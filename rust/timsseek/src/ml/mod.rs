@@ -13,7 +13,7 @@ pub use qvalues::{
     rescore_mlp,
 };
 
-use crate::scoring::results::CompetedCandidate;
+use crate::scoring::results::ScoredCandidate;
 use serde::{
     Deserialize,
     Serialize,
@@ -80,7 +80,7 @@ impl RescoreSeedSalt {
 pub fn rescore_with(
     model: RescoreModel,
     salt: RescoreSeedSalt,
-    data: Vec<CompetedCandidate>,
+    data: Vec<ScoredCandidate>,
     library: &crate::data_sources::reference_library::ReferenceLibrary,
 ) -> RescoreResult {
     match model {

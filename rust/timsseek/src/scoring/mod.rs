@@ -32,8 +32,6 @@ pub use pipeline::{
 pub use query_bounds::QueryBounds;
 pub use rank::RankScore;
 pub use results::{
-    CompetedCandidate,
-    FinalResult,
     ScoredCandidate,
     ScoringFields,
 };

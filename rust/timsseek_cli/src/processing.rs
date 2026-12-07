@@ -50,7 +50,6 @@ use timsseek::scoring::timings::{
     make_progress_bar,
 };
 use timsseek::scoring::{
-    CompetedCandidate,
     PipelineReport,
     QueryBounds,
     ScoreTimings,
@@ -186,13 +185,13 @@ fn score_raw<I: ScorerQueriable>(
         shadow.score(&mut rows, library)?;
         step.finish();
         for row in rows {
-            writer.add_raw(row).map_err(io_error)?;
+            writer.add(row).map_err(io_error)?;
         }
         scores
     } else {
         run.score(|batch| {
             for row in batch {
-                writer.add_raw(row).map_err(io_error)?;
+                writer.add(row).map_err(io_error)?;
             }
             Ok(())
         })?
@@ -578,12 +577,13 @@ where
             })?;
     if let Some(trace) = &mut trace {
         for res in &data {
-            trace.final_q(&res.scoring, res.qvalue, res.qvalue <= max_qvalue);
+            let qvalue = res.rescored().qvalue;
+            trace.final_q(&res.scoring, qvalue, qvalue <= max_qvalue);
         }
     }
     let mut written = TargetDecoyCounts::default();
     for res in data {
-        if res.qvalue <= max_qvalue {
+        if res.rescored().qvalue <= max_qvalue {
             written.add(res.scoring.identity.is_target);
             pq_writer.add(res).map_err(|e| TimsSeekError::Io {
                 path: out_path_pq.clone().into(),
@@ -841,7 +841,7 @@ fn target_decoy_compete(
     mut results: Vec<ScoredCandidate>,
     library: &ReferenceLibrary,
     mut trace: Option<&mut PrecursorTrace<'_>>,
-) -> Vec<CompetedCandidate> {
+) -> Vec<ScoredCandidate> {
     // TODO: re-implement so we dont drop results but instead just flag them as rejected (maybe
     // a slice where we push rejected results to the end and keep the trailing slice as the "active")
 
@@ -920,10 +920,9 @@ fn target_decoy_compete(
     }
 
     keep_competition_winners(&mut results, score_cmp);
-    let mut competed = into_competed_in_place(results);
-    // The reused buffer still spans every Phase 3 row; return the losers' share.
-    competed.shrink_to_fit();
-    competed
+    // The buffer still spans every Phase 3 row; return the losers' share.
+    results.shrink_to_fit();
+    results
 }
 
 /// Keep only each competition run's highest-scoring member, in run order, in
@@ -962,23 +961,6 @@ fn keep_competition_winners(
     }
     assert_eq!(start, len);
     sorted.truncate(winners);
-}
-
-/// Convert competition winners without a second allocation: std collects a
-/// mapped `vec::IntoIter` into its own buffer when the target type is no
-/// larger and no more aligned. The const asserts keep that true.
-fn into_competed_in_place(winners: Vec<ScoredCandidate>) -> Vec<CompetedCandidate> {
-    const {
-        assert!(size_of::<CompetedCandidate>() <= size_of::<ScoredCandidate>());
-        assert!(align_of::<CompetedCandidate>() == align_of::<ScoredCandidate>());
-    }
-    let len = winners.len();
-    let competed: Vec<CompetedCandidate> = winners
-        .into_iter()
-        .map(ScoredCandidate::into_competed)
-        .collect();
-    assert_eq!(competed.len(), len);
-    competed
 }
 
 /// Search one run and write its `summary.json` next to the results.
@@ -1032,7 +1014,7 @@ mod tests {
         })
         .unwrap()
     }
-    fn compete(mut results: Vec<ScoredCandidate>) -> Vec<CompetedCandidate> {
+    fn compete(mut results: Vec<ScoredCandidate>) -> Vec<ScoredCandidate> {
         let library = fixture_library(&mut results);
         target_decoy_compete(results, &library, None)
     }
@@ -1221,7 +1203,7 @@ mod tests {
 
     /// The pre-in-place competition: collect one winner per run into a new
     /// vec. Kept as the reference the in-place path must match bit for bit.
-    fn reference_winners(sorted: Vec<ScoredCandidate>) -> Vec<CompetedCandidate> {
+    fn reference_winners(sorted: Vec<ScoredCandidate>) -> Vec<ScoredCandidate> {
         let score_cmp = |a: &ScoredCandidate, b: &ScoredCandidate| {
             a.scoring
                 .primary
@@ -1236,14 +1218,7 @@ mod tests {
         let mut members = sorted.into_iter();
         group_lens
             .into_iter()
-            .map(|len| {
-                members
-                    .by_ref()
-                    .take(len)
-                    .max_by(score_cmp)
-                    .unwrap()
-                    .into_competed()
-            })
+            .map(|len| members.by_ref().take(len).max_by(score_cmp).unwrap())
             .collect()
     }
 
@@ -1279,26 +1254,7 @@ mod tests {
                 .partial_cmp(&b.scoring.primary.rank())
                 .unwrap()
         });
-        let actual = into_competed_in_place(rows);
-        assert_eq!(actual.len(), 100);
-        assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-    }
-
-    /// A fresh collect would size the output to its length; reusing the
-    /// source buffer keeps its bytes, which is what keeps Phase 4 from holding
-    /// two full buffers.
-    #[test]
-    fn competed_conversion_reuses_the_results_buffer() {
-        let mut winners = Vec::with_capacity(64);
-        winners.push(candidate("A", 500.0, true, 0));
-        winners.push(candidate("B", 501.0, false, 1));
-        let source_bytes = winners.capacity() * size_of::<ScoredCandidate>();
-
-        let competed = into_competed_in_place(winners);
-        assert_eq!(competed.len(), 2);
-        assert_eq!(
-            competed.capacity(),
-            source_bytes / size_of::<CompetedCandidate>()
-        );
+        assert_eq!(rows.len(), 100);
+        assert_eq!(format!("{rows:?}"), format!("{expected:?}"));
     }
 }

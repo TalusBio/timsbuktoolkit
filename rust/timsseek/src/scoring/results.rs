@@ -22,10 +22,6 @@ use super::blocks::relative_intensities::RelativeIntensities;
 use super::blocks::result_meta::ResultMeta;
 use super::blocks::rt::Rt;
 use super::blocks::shadow::ShadowScores;
-use super::blocks::{
-    SchemaSink,
-    ScoreBlock,
-};
 use super::shadow::ShadowContext;
 
 /// Shared scoring fields produced by Phase 3, as a composition of typed
@@ -97,70 +93,42 @@ impl ScoringFields {
     }
 }
 
-/// Phase 3 output. All scoring fields guaranteed populated.
+/// One scored candidate, from main scoring to the write. Competition keeps or
+/// drops rows of this type; rescoring fills `meta`.
 #[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub scoring: ScoringFields,
+    /// Run-local apex context, read by shadow scoring and kept to the write.
     pub(super) shadow_context: Option<ShadowContext>,
+    /// `None` until rescoring assigns the discriminant score and q-value, so a
+    /// raw row has no meta columns to emit.
+    pub(crate) meta: Option<ResultMeta>,
 }
 
-/// After target-decoy competition.
-#[derive(Debug, Clone)]
-pub struct CompetedCandidate {
-    pub scoring: ScoringFields,
-    /// Scratch field for CrossValidatedScorer (written during rescore)
-    pub(crate) discriminant_score: f32,
-    /// Scratch field for q-value assignment
-    pub(crate) qvalue: f32,
-}
-
-impl CompetedCandidate {
-    /// The post-model metadata block.
-    pub(crate) fn result_meta(&self) -> ResultMeta {
-        ResultMeta {
-            discriminant_score: self.discriminant_score,
-            qvalue: self.qvalue,
-        }
-    }
-}
-
-/// After rescoring. Written to Parquet.
-#[derive(Debug, Clone)]
-pub struct FinalResult {
-    pub scoring: ScoringFields,
-    pub discriminant_score: f32,
-    pub qvalue: f32,
-}
-
-impl FinalResult {
-    /// Schema/test fixture with zeroed meta fields.
-    #[cfg(test)]
-    pub fn sample() -> Self {
+impl ScoredCandidate {
+    /// Construct a candidate from scoring fields without run-local apex context.
+    pub fn new(scoring: ScoringFields) -> Self {
         Self {
-            scoring: ScoringFields::sample_default(),
-            discriminant_score: 0.0,
-            qvalue: 0.0,
+            scoring,
+            shadow_context: None,
+            meta: None,
         }
     }
 
-    /// The post-model meta block (used for the Parquet meta columns).
-    pub(crate) fn result_meta(&self) -> ResultMeta {
-        ResultMeta {
-            discriminant_score: self.discriminant_score,
-            qvalue: self.qvalue,
-        }
+    /// The discriminant score and q-value, once rescoring has assigned them.
+    pub fn meta(&self) -> Option<ResultMeta> {
+        self.meta
     }
 
-    /// Value-free Parquet schema: identifiers, analyte metadata, scoring blocks,
-    /// then result metadata, matching `emit_row` order.
+    /// The rescored meta block.
     ///
-    /// The ID columns have their own block because the writer resolves them
-    /// from the arena, independently of scoring metadata. See `parquet_writer::Ids`.
-    pub fn column_schema(o: &mut SchemaSink) {
-        <crate::scoring::parquet_writer::Ids<'_> as ScoreBlock>::column_schema(o);
-        <crate::scoring::parquet_writer::AnalyteColumns<'_> as ScoreBlock>::column_schema(o);
-        <ScoringFields as ScoreBlock>::column_schema(o);
-        <ResultMeta as ScoreBlock>::column_schema(o);
+    /// # Panics
+    ///
+    /// Panics before rescoring: reading a score that was never assigned is a
+    /// programmer error.
+    pub fn rescored(&self) -> ResultMeta {
+        self.meta
+            .expect("read before rescoring assigned the result meta")
     }
 }
 
@@ -191,56 +159,12 @@ impl alloc_track::HeapSize for ScoringFields {
 
 impl alloc_track::HeapSize for ScoredCandidate {
     fn heap_bytes(&self) -> usize {
-        // `ShadowContext` is plain values.
+        // `ShadowContext` and `ResultMeta` are plain values.
         let Self {
             scoring,
             shadow_context: _,
+            meta: _,
         } = self;
         scoring.heap_bytes()
-    }
-}
-
-impl alloc_track::HeapSize for CompetedCandidate {
-    fn heap_bytes(&self) -> usize {
-        let Self {
-            scoring,
-            discriminant_score: _,
-            qvalue: _,
-        } = self;
-        scoring.heap_bytes()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Stage conversions
-// ---------------------------------------------------------------------------
-
-impl ScoredCandidate {
-    /// Construct a candidate from scoring fields without run-local apex context.
-    pub fn new(scoring: ScoringFields) -> Self {
-        Self {
-            scoring,
-            shadow_context: None,
-        }
-    }
-
-    /// Convert a competition winner into a `CompetedCandidate`.
-    pub fn into_competed(self) -> CompetedCandidate {
-        CompetedCandidate {
-            scoring: self.scoring,
-            discriminant_score: f32::NAN,
-            qvalue: f32::NAN,
-        }
-    }
-}
-
-impl CompetedCandidate {
-    /// Promote to a `FinalResult` (all fields frozen).
-    pub fn into_final(self) -> FinalResult {
-        FinalResult {
-            scoring: self.scoring,
-            discriminant_score: self.discriminant_score,
-            qvalue: self.qvalue,
-        }
     }
 }
