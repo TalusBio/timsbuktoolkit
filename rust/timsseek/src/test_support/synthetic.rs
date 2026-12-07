@@ -188,7 +188,7 @@ impl SyntheticRun {
             index,
             fragmented_range: TupleRange::try_new(WINDOWS[0].0, WINDOWS[3].1)
                 .expect("windows span a valid range"),
-            denoise_traces: crate::scoring::traces::DEFAULT_DENOISE_TRACES,
+            scoring: crate::scoring::params::ScoringParams::default(),
         };
         Self {
             scorer,

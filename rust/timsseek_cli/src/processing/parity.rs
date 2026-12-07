@@ -172,7 +172,7 @@ fn stage_split_parity_calibrated_rt_nan_exactly_on_full_run() {
 #[test]
 fn stage_split_parity_e2e_smoothing_off() {
     let mut run = SyntheticRun::build();
-    run.scorer.denoise_traces = false;
+    run.scorer.scoring.main.smoothing = timsseek::scoring::traces::Smoothing::Off;
     let library = run.library_with(LibraryOptions {
         zero_predictions: true,
         ..LibraryOptions::DEFAULT
@@ -208,6 +208,58 @@ fn stage_split_parity_e2e_smoothing_off() {
         "e2e_smoothing_off_report.json",
         &report_without_timings(&report),
         &[],
+    );
+}
+
+/// Calibrant search reads none of `[scoring.main]`: with every main knob
+/// changed, a run selects the same calibrants and fits the same calibration,
+/// while its main-scoring results move.
+#[test]
+fn stage_split_parity_calibrants_ignore_scoring_main() {
+    use timsseek::scoring::params::{
+        BlurPasses,
+        NonNegative,
+        ProfileParams,
+    };
+    use timsseek::scoring::traces::{
+        Smoothing,
+        TraceSpec,
+    };
+
+    let default = SyntheticRun::build();
+    let mut changed = SyntheticRun::build();
+    let knob = |value| NonNegative::new(value).unwrap();
+    changed.scorer.scoring.main = TraceSpec {
+        smoothing: Smoothing::Off,
+        profile: ProfileParams {
+            cos_pow: knob(1.0),
+            i_exp: knob(0.5),
+            s_ratio: knob(0.0),
+            blur_passes: BlurPasses::new(0).unwrap(),
+        },
+    };
+    assert_ne!(changed.scorer.scoring, default.scorer.scoring);
+
+    let dir = tempfile::tempdir().unwrap();
+    let outputs = [(&default, "default"), (&changed, "changed")].map(|(run, name)| {
+        let out = dir.path().join(name);
+        in_pool(|| run_e2e(run, &out, None, true));
+        out
+    });
+    let [default_out, changed_out] = &outputs;
+    let read_both = |file: &str| [read(&default_out.join(file)), read(&changed_out.join(file))];
+
+    let [default_candidates, changed_candidates] = read_both(PHASE1_CANDIDATES_TSV);
+    assert_eq!(
+        sorted_body(&default_candidates),
+        sorted_body(&changed_candidates)
+    );
+    let [default_calibration, changed_calibration] = read_both("calibration.json");
+    assert_eq!(default_calibration, changed_calibration);
+    assert_ne!(
+        decode_results(&default_out.join(RESULTS_PARQUET)),
+        decode_results(&changed_out.join(RESULTS_PARQUET)),
+        "the changed knobs must reach main scoring"
     );
 }
 

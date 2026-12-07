@@ -209,6 +209,11 @@ fn write_config_used(
     config: &Config,
     path: &std::path::Path,
 ) -> std::result::Result<(), errors::CliError> {
+    assert_eq!(
+        config.analysis.denoise_traces,
+        Some(config.scoring.main.smoothing == timsseek::scoring::traces::Smoothing::SavGol7),
+        "both smoothing spellings are written from the one resolved value (Config::parse)"
+    );
     let json = serde_json::to_string_pretty(config).map_err(|e| errors::CliError::ParseError {
         msg: format!("Failed to serialize config: {}", e),
     })?;
@@ -320,7 +325,7 @@ impl SearchRun<'_> {
         let pipeline = Scorer {
             index,
             fragmented_range,
-            denoise_traces: self.config.analysis.denoise_traces,
+            scoring: self.config.scoring,
         };
 
         let file_stem = sample_name_from_uri(raw_uri).ok_or_else(|| errors::CliError::Io {

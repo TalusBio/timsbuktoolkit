@@ -51,6 +51,7 @@ use crate::scoring::spectrum::SpectralBlocks;
 use crate::scoring::traces::{
     Filled,
     Smoothing,
+    TraceSpec,
 };
 use crate::{
     IonAnnot,
@@ -72,9 +73,9 @@ use timsquery::{
 pub enum WorkerKind {
     /// Calibrant search: raw traces only, no dump.
     Calibrant,
-    /// Main scoring with `denoise_traces = true` (the default).
+    /// Main scoring with smoothing on (the default `[scoring.main]`).
     MainSmoothed,
-    /// Main scoring with `denoise_traces = false`.
+    /// Main scoring with `[scoring.main] smoothing = "off"`.
     MainRaw,
 }
 
@@ -93,8 +94,13 @@ pub enum Worker {
 pub fn new_worker(kind: WorkerKind, num_cycles: usize) -> Worker {
     match kind {
         WorkerKind::Calibrant => Worker::Calibrant(CalibrantWorker::new(num_cycles, false)),
-        WorkerKind::MainSmoothed => Worker::Main(MainWorker::new(num_cycles, Smoothing::SavGol7)),
-        WorkerKind::MainRaw => Worker::Main(MainWorker::new(num_cycles, Smoothing::Off)),
+        WorkerKind::MainSmoothed => Worker::Main(MainWorker::new(
+            num_cycles,
+            TraceSpec::new(Smoothing::SavGol7),
+        )),
+        WorkerKind::MainRaw => {
+            Worker::Main(MainWorker::new(num_cycles, TraceSpec::new(Smoothing::Off)))
+        }
     }
 }
 
@@ -148,7 +154,7 @@ impl KernelFixture {
         let flat = fixed_flat(&run);
         let num_cycles = run.scorer.index.ms1_cycle_mapping().len();
         let mut calibrant = CalibrantWorker::new(num_cycles, false);
-        let mut main = MainWorker::new(num_cycles, Smoothing::SavGol7);
+        let mut main = MainWorker::new(num_cycles, TraceSpec::new(Smoothing::SavGol7));
         extract_broad(&run, flat, &mut calibrant.extraction);
         extract_calibrated(&run, &calibration, flat, &mut main.extraction);
 
@@ -158,8 +164,10 @@ impl KernelFixture {
         let held_calibrant = held
             .traces
             .fill(held.extraction.as_ref().expect("extracted"));
-        let held: &'static mut MainWorker =
-            Box::leak(Box::new(MainWorker::new(num_cycles, Smoothing::SavGol7)));
+        let held: &'static mut MainWorker = Box::leak(Box::new(MainWorker::new(
+            num_cycles,
+            TraceSpec::new(Smoothing::SavGol7),
+        )));
         extract_calibrated(&run, &calibration, flat, &mut held.extraction);
         let held_main = held
             .traces

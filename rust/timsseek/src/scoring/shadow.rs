@@ -1464,7 +1464,7 @@ mod tests {
         let scorer = Scorer {
             index: index(vec![(window, group)], MobilityKind::Absent),
             fragmented_range: (490.0, 510.0).try_into().unwrap(),
-            denoise_traces: false,
+            scoring: crate::scoring::params::ScoringParams::default(),
         };
         let tolerance = timsquery::Tolerance {
             ms2: ABS,
@@ -1599,7 +1599,7 @@ mod tests {
                 MobilityKind::Ook0,
             ),
             fragmented_range: (490.0, 510.0).try_into().unwrap(),
-            denoise_traces: false,
+            scoring: crate::scoring::params::ScoringParams::default(),
         };
         let tolerance = timsquery::Tolerance {
             ms2: ABS,

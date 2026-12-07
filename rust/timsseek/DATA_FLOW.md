@@ -36,8 +36,10 @@ Prescore and full scoring share one trace fill (`TraceBuffers::fill`,
 `scoring/traces.rs`), which produces the per-cycle elution traces and a
 composite apex profile; the finder (`profile_argmax`, `scoring/apex_finding.rs`)
 takes that profile's argmax, and `Located` binds the pick to the fill. Main
-scoring may also smooth the fill (`[analysis] denoise_traces`); calibrant
-search never does.
+scoring reads its fill spec from `[scoring.main]` (`ScoringParams`,
+`scoring/params.rs`: smoothing and the apex-profile knobs; the legacy
+`[analysis] denoise_traces` is resolved into it at load); calibrant search
+never smooths and always uses the default profile.
 
 * **Phase 1** stops there. The apex comes from the profile, but calibrants are
   ranked by a separate score: the MS2 lazyscore at that apex cycle

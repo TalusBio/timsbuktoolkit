@@ -9,33 +9,49 @@
 //! precursor trace and cosine profile into buffers that only such workers
 //! own, and the returned [`Filled`] view carries all three or none.
 
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use timsquery::traits::KeyLike;
 
-use super::apex::ApexConfig;
 use super::apex_finding::Extraction;
 use super::denoise::{
     SmoothedView,
     SmoothingBuffers,
 };
+use super::params::ProfileParams;
 use crate::scoring::apex_dsp::SCRIBE_FLOOR;
 
-/// Main scoring smooths its traces unless configured otherwise.
-pub const DEFAULT_DENOISE_TRACES: bool = true;
+/// Main scoring's smoothing when `[scoring.main] smoothing` (or its legacy
+/// spelling `[analysis] denoise_traces`) is not given.
+pub const MAIN_SMOOTHING: Smoothing = Smoothing::SavGol7;
 
-/// Whether a consumer's fill also produces the smoothed view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Whether a consumer's fill also produces the smoothed view. Serialized as
+/// `"off"` and `"savgol7"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Smoothing {
+    #[serde(rename = "off")]
     Off,
     /// Seven-cycle quadratic Savitzky-Golay over fragment rows and the
     /// precursor trace, and the cosine profile rebuilt from the smoothed rows.
+    #[serde(rename = "savgol7")]
     SavGol7,
 }
 
-/// The only consumer-dependent part of a fill.
-#[derive(Debug, Clone)]
+/// The only consumer-dependent part of a fill. Deserialized as
+/// `[scoring.main]`, so an omitted `smoothing` is [`MAIN_SMOOTHING`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TraceSpec {
+    #[serde(default = "main_smoothing")]
     pub smoothing: Smoothing,
-    pub profile: ApexConfig,
+    #[serde(default)]
+    pub profile: ProfileParams,
+}
+
+fn main_smoothing() -> Smoothing {
+    MAIN_SMOOTHING
 }
 
 impl TraceSpec {
@@ -44,7 +60,7 @@ impl TraceSpec {
     pub fn new(smoothing: Smoothing) -> Self {
         Self {
             smoothing,
-            profile: ApexConfig::default(),
+            profile: ProfileParams::default(),
         }
     }
 }
@@ -233,7 +249,7 @@ pub struct TraceBuffers {
     scratch: FillScratch,
     /// `Some` exactly when the spec smooths.
     smoothing: Option<SmoothingBuffers>,
-    profile: ApexConfig,
+    profile: ProfileParams,
 }
 
 impl TraceBuffers {
@@ -547,14 +563,14 @@ fn finalize_scribe<K: KeyLike>(
 /// The derived profiles and the apex profile.
 ///
 /// apex_profile(t) = C(t) * (s_ratio + S_norm(t)), then optional gaussian blur.
-/// where C(t) = cosine(t)^cos_pow * I(t)^i_exp   (see ApexConfig)
+/// where C(t) = cosine(t)^cos_pow * I(t)^i_exp   (see ProfileParams)
 ///       S(t) = scribe(t) * I(t)                 (the Scribe profile)
 ///       S_norm = (S - min(S)) / (max(S) - min(S))
 #[cfg_attr(
     feature = "instrumentation",
     tracing::instrument(skip_all, level = "trace")
 )]
-fn fill_profiles(traces: &mut ElutionTraces, profile: &ApexConfig) {
+fn fill_profiles(traces: &mut ElutionTraces, profile: &ProfileParams) {
     let len = traces.len();
     let mut s_min = f32::INFINITY;
     let mut s_max = f32::NEG_INFINITY;
@@ -572,17 +588,17 @@ fn fill_profiles(traces: &mut ElutionTraces, profile: &ApexConfig) {
     for i in 0..len {
         let cos = traces.cosine_trace[i];
         let intensity = traces.ms2_log_intensity[i];
-        let c = cos.powf(profile.cos_pow) * intensity.powf(profile.i_exp);
+        let c = cos.powf(profile.cos_pow.get()) * intensity.powf(profile.i_exp.get());
         let s = traces.scribe_profile[i];
         let s_norm = if s_range > 0.0 {
             (s - s_min) / s_range
         } else {
             0.5 // Degrade to cosine-only when scribe is constant
         };
-        traces.apex_profile[i] = c * (profile.s_ratio + s_norm);
+        traces.apex_profile[i] = c * (profile.s_ratio.get() + s_norm);
     }
 
-    for _ in 0..profile.blur_passes {
+    for _ in 0..profile.blur_passes.get() {
         gaussblur_in_place(&mut traces.apex_profile);
     }
 }

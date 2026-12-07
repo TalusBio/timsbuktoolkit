@@ -44,7 +44,7 @@ use timsquery::{
 /// let scorer = Scorer {
 ///     index: peaks,
 ///     fragmented_range,
-///     denoise_traces: true,
+///     scoring: timsseek::scoring::params::ScoringParams::default(),
 /// };
 ///
 /// // Scorer can now use ChromatogramCollector, SpectralCollector variants

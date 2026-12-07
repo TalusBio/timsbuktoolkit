@@ -77,6 +77,7 @@ use super::blocks::poisson::{
 };
 use super::blocks::rt::Rt;
 use super::blocks::shadow::ShadowScores;
+use super::params::ScoringParams;
 use super::phase1_record::Phase1Record;
 use super::rank::{
     RankScore,
@@ -237,7 +238,7 @@ impl CalibrantWorker {
 }
 
 /// One main-scoring thread's scratch: the extraction, trace buffers
-/// (smoothing buffers only when `smoothing` is on), apex measurement scratch
+/// (smoothing buffers only when `spec` smooths), apex measurement scratch
 /// and the at-apex spectrum collectors.
 pub struct MainWorker {
     pub(crate) extraction: Option<Extraction<IonAnnot>>,
@@ -247,12 +248,13 @@ pub struct MainWorker {
 }
 
 impl MainWorker {
-    /// Scratch for extractions of up to `num_cycles` cycles.
+    /// Scratch for extractions of up to `num_cycles` cycles, filled with
+    /// `spec` (`[scoring.main]`).
     #[must_use]
-    pub fn new(num_cycles: usize, smoothing: Smoothing) -> Self {
+    pub fn new(num_cycles: usize, spec: TraceSpec) -> Self {
         Self {
             extraction: None,
-            traces: TraceBuffers::new(TraceSpec::new(smoothing), num_cycles, TOP_N_FRAGMENTS),
+            traces: TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS),
             apex: ApexScratch::new(TOP_N_FRAGMENTS),
             spectrum: SpectrumScratch::default(),
         }
@@ -607,8 +609,8 @@ pub struct Scorer<I: ScorerQueriable> {
     /// Queries with precursors outside this range are filtered out.
     pub fragmented_range: TupleRange<f64>,
 
-    /// Smooth chromatograms for Phase 3 shape and coelution features.
-    pub denoise_traces: bool,
+    /// Main-scoring parameters (`[scoring]`). Calibrant search ignores them.
+    pub scoring: ScoringParams,
 }
 
 impl<I: ScorerQueriable> Scorer<I> {
@@ -825,12 +827,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                     max_frags,
                     "worker init: MainWorker"
                 );
-                let smoothing = if self.denoise_traces {
-                    Smoothing::SavGol7
-                } else {
-                    Smoothing::Off
-                };
-                MainWorker::new(num_cycles, smoothing)
+                MainWorker::new(num_cycles, self.scoring.main)
             },
             |worker, chunk| {
                 let mut acc = IonSearchAccumulator::default();
@@ -1438,7 +1435,11 @@ mod tests {
         Scorer {
             index: timscentroid::IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)]),
             fragmented_range: (440.0, 560.0).try_into().unwrap(),
-            denoise_traces: false,
+            scoring: crate::scoring::params::ScoringParams {
+                main: crate::scoring::traces::TraceSpec::new(
+                    crate::scoring::traces::Smoothing::Off,
+                ),
+            },
         }
     }
 

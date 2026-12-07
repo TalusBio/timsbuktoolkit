@@ -41,7 +41,9 @@ optional smoothed view; `apex_finding`: the finder, `Located` and
 `measure_apex`; `spectrum`: `measure_spectrum`, the at-apex recenter, refine
 and isotope re-queries and their blocks; `rank`: the calibrant rank; score
 `blocks`; `pipeline`: the calibrant and main workers, the main kernel with
-its row assembly, and batch scorers; shadows; Parquet),
+its row assembly, and batch scorers; `params`: `ScoringParams`, the
+`[scoring]` section (main smoothing and apex-profile knobs, validated as they
+are deserialized); shadows; Parquet),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
 diagnostics, `calibration.json`), `ml` (rescoring models, cross-validation, q-values),
 `fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic

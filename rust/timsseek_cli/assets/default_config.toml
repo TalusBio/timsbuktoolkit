@@ -20,8 +20,9 @@
 ## Number of peptides scored per chunk. Bigger = more parallelism, more RAM.
 chunk_size = 20000
 
-## Smooth extracted traces for chromatographic shape and coelution features.
-denoise_traces = true
+## Legacy spelling of `[scoring.main] smoothing` below: true = "savgol7",
+## false = "off". Giving both with different values is an error.
+# denoise_traces = true
 
 ## Decoy generation strategy.
 ## "if_missing"  -- generate ±CH2 mass-shift decoys when the library has none
@@ -75,6 +76,23 @@ ms       = { Ppm = [15.0, 15.0] }
 mobility = "Unrestricted"
 quad     = { Absolute = [0.1, 0.1] }
 rt       = "Unrestricted"
+
+
+## Main-scoring parameters (calibrant search is not configurable).
+[scoring.main]
+## Trace smoothing for the shape and coelution features: "savgol7" (seven-cycle
+## Savitzky-Golay, the default) or "off". Commented out so the default applies
+## unless this or the legacy `[analysis] denoise_traces` is set.
+# smoothing = "savgol7"
+
+## Apex profile the apex is picked on:
+##   cos^cos_pow * I^i_exp * (s_ratio + s_norm), then blur_passes Gaussian blurs.
+## cos_pow, i_exp and s_ratio are finite and >= 0; blur_passes is 0 to 16.
+[scoring.main.profile]
+cos_pow     = 0.25
+i_exp       = 1.0
+s_ratio     = 0.25
+blur_passes = 2
 
 
 [calibration]

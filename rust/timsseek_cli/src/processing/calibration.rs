@@ -1198,7 +1198,7 @@ mod tests {
                 }),
             },
             fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
-            denoise_traces: false,
+            scoring: timsseek::scoring::params::ScoringParams::default(),
         };
         (library, pipeline)
     }
@@ -1355,7 +1355,7 @@ mod tests {
                     fragment_trace: None,
                 },
                 fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
-                denoise_traces: true,
+                scoring: timsseek::scoring::params::ScoringParams::default(),
             };
             let candidate = || CalibrantCandidate {
                 score: timsseek::scoring::RankScore::for_tests(20.0),

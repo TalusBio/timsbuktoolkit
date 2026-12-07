@@ -693,7 +693,7 @@ mod tests {
         let scorer = Scorer {
             index: EmptyIndex(CycleToRTMapping::new(vec![0, 1_000])),
             fragmented_range: (400.0, 600.0).try_into().unwrap(),
-            denoise_traces: true,
+            scoring: timsseek::scoring::params::ScoringParams::default(),
         };
         let batch: Vec<_> = library.geometry().flats().collect();
         let broad = timsseek::scoring::QueryBounds::broad(
