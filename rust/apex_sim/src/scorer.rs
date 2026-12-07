@@ -133,7 +133,6 @@ mod tests {
         let res = run(&data.extraction, &map).unwrap();
         assert!((res.pick.cycle() as i64 - 30).abs() <= 2);
         assert_eq!(res.traces.len(), p.n_cycles);
-        assert_eq!(res.apex.retention_time_ms, res.pick.retention_time_ms());
     }
 
     #[test]

@@ -273,7 +273,6 @@ fn assemble_row<K: KeyLike>(
 ) -> ScoringFields {
     let ApexBlocks {
         peak_width_cycles: _,
-        retention_time_ms: _,
         evidence,
         features,
         primary,

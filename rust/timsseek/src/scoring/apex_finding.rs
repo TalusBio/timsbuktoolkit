@@ -169,17 +169,15 @@ impl<'a, K: KeyLike> Located<'a, K> {
     }
 }
 
-/// The apex-stage score blocks at one [`Located`], plus the FWHM shadows and
-/// the calibrant dump read and the pick's RT the viewers read. Main scoring,
-/// the calibrant dump and the viewers share this one result.
+/// The apex-stage score blocks at one [`Located`], plus the FWHM the shadows
+/// and the calibrant dump read. Main scoring, the calibrant dump and the
+/// viewers share this one result; the apex RT is the pick's
+/// ([`Pick::retention_time_ms`]).
 #[derive(Debug, Clone, Copy)]
 pub struct ApexBlocks {
     /// Full width at half maximum of the raw cosine profile at the apex, in
     /// cycles.
     pub(super) peak_width_cycles: f32,
-    /// Retention time at the apex (ms), the pick's.
-    pub retention_time_ms: u32,
-
     pub evidence: ApexEvidence,
     pub features: ApexFeatures,
     pub primary: PrimaryScores,
@@ -289,7 +287,6 @@ pub fn measure_apex<K: KeyLike + Default>(
 
     Ok(ApexBlocks {
         peak_width_cycles,
-        retention_time_ms: pick.retention_time_ms,
         evidence,
         features,
         primary,
@@ -513,7 +510,6 @@ pub(crate) mod tests {
     }
 
     fn assert_raw_apex_fields_equal(smoothed: &ApexBlocks, raw: &ApexBlocks) {
-        assert_eq!(smoothed.retention_time_ms, raw.retention_time_ms);
         assert_eq!(smoothed.peak_width_cycles, raw.peak_width_cycles);
         assert_eq!(smoothed.evidence.cosine_au, raw.evidence.cosine_au);
         assert_eq!(smoothed.evidence.scribe_au, raw.evidence.scribe_au);

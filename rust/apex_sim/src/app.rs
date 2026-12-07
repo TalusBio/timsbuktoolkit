@@ -445,7 +445,7 @@ fn score_readout(ui: &mut egui::Ui, score: Option<&ScoreResult>, err: Option<&st
             format!("{:.3e}", s.pick.profile_value()),
         );
         row(ui, "main score", format!("{:.3e}", p2.primary.main_score));
-        row(ui, "rt (ms)", p2.retention_time_ms.to_string());
+        row(ui, "rt (ms)", s.pick.retention_time_ms().to_string());
         // Score = apex_evidence * feature_product. Decompose so magnitude
         // blowups (evidence ~ intensity^2 via the two area-uniqueness terms)
         // are visible.
