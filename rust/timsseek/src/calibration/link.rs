@@ -5,7 +5,7 @@ use timsquery::traits::Target;
 
 use tracing::info;
 
-use super::heaps::CalibrantPick;
+use super::top_n::CalibrantPick;
 use crate::data_sources::reference_library::ReferenceLibrary;
 
 /// A calibrant shares at least this many fragment m/z values with the main

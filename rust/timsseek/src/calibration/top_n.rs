@@ -1,4 +1,4 @@
-//! The calibrant heap entry and the bounded, banded sets that hold the best.
+//! The calibrant entry and the bounded, banded top-N sets that hold the best.
 
 use std::collections::BTreeSet;
 use std::hash::{
@@ -15,7 +15,7 @@ use crate::rt_calibration::{
 use crate::scoring::RankScore;
 
 /// Independent calibration folds.
-pub(crate) const CALIBRANT_HEAP_GROUPS: usize = 2;
+pub(crate) const CALIBRANT_FOLDS: usize = 2;
 /// Equal-width RT bands per fold.
 pub(crate) const CALIBRANT_RT_BANDS: usize = 3;
 
@@ -125,23 +125,23 @@ impl Hasher for CalibrantSplitHasher {
     }
 }
 
-fn calibrant_heap_group(index: FlatIdx) -> usize {
+fn calibrant_fold(index: FlatIdx) -> usize {
     let mut hasher = CalibrantSplitHasher::default();
     index.hash(&mut hasher);
-    (hasher.finish() as usize) % CALIBRANT_HEAP_GROUPS
+    (hasher.finish() as usize) % CALIBRANT_FOLDS
 }
 
 /// Two independent calibration folds, each split into equal-width library-RT
 /// bands (observed RT when library RT is absent). Bounded and mergeable: the
 /// per-batch sets are reduced in parallel, then linked into the run-level set.
-pub(crate) struct StratifiedCalibrantHeaps<Link> {
-    heaps: [[CalibrantHeap<Link>; CALIBRANT_RT_BANDS]; CALIBRANT_HEAP_GROUPS],
+pub(crate) struct StratifiedTopN<Link> {
+    heaps: [[CalibrantTopN<Link>; CALIBRANT_RT_BANDS]; CALIBRANT_FOLDS],
     rt_min: f32,
     band_scale: f32,
     observed_rt_bands: bool,
 }
 
-impl<Link> StratifiedCalibrantHeaps<Link> {
+impl<Link> StratifiedTopN<Link> {
     fn new(capacity_per_band: usize, rt_range: (f32, f32)) -> Self {
         let (rt_min, rt_max) = rt_range;
         let band_scale = if rt_max > rt_min {
@@ -151,7 +151,7 @@ impl<Link> StratifiedCalibrantHeaps<Link> {
         };
         Self {
             heaps: std::array::from_fn(|_| {
-                std::array::from_fn(|_| CalibrantHeap::new(capacity_per_band))
+                std::array::from_fn(|_| CalibrantTopN::new(capacity_per_band))
             }),
             rt_min,
             band_scale,
@@ -181,17 +181,17 @@ impl<Link> StratifiedCalibrantHeaps<Link> {
         (((rt - self.rt_min) * self.band_scale) as usize).min(CALIBRANT_RT_BANDS - 1)
     }
 
-    fn heap_of(&self, pick: &CalibrantPick<impl Sized>) -> (usize, usize) {
+    fn slot_of(&self, pick: &CalibrantPick<impl Sized>) -> (usize, usize) {
         let band = self.band_of(if self.observed_rt_bands {
             pick.apex_rt.0
         } else {
             pick.library_rt.0
         });
-        (calibrant_heap_group(pick.flat), band)
+        (calibrant_fold(pick.flat), band)
     }
 
     pub(crate) fn push(&mut self, pick: CalibrantPick<Link>) {
-        let (group, band) = self.heap_of(&pick);
+        let (group, band) = self.slot_of(&pick);
         self.heaps[group][band].push(pick);
     }
 
@@ -210,14 +210,14 @@ impl<Link> StratifiedCalibrantHeaps<Link> {
         &self,
         group: usize,
     ) -> impl Iterator<Item = &CalibrantPick<Link>> + Clone {
-        self.heaps[group].iter().flat_map(CalibrantHeap::iter)
+        self.heaps[group].iter().flat_map(CalibrantTopN::iter)
     }
 
     /// Fold by fold, band by band, each band best first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CalibrantPick<Link>> + Clone {
         self.heaps
             .iter()
-            .flat_map(|group| group.iter().flat_map(CalibrantHeap::iter))
+            .flat_map(|group| group.iter().flat_map(CalibrantTopN::iter))
     }
 
     /// In [`Self::iter`] order.
@@ -225,18 +225,18 @@ impl<Link> StratifiedCalibrantHeaps<Link> {
         self.heaps
             .into_iter()
             .flatten()
-            .flat_map(CalibrantHeap::into_vec)
+            .flat_map(CalibrantTopN::into_vec)
             .collect()
     }
 }
 
-impl StratifiedCalibrantHeaps<Option<f64>> {
+impl StratifiedTopN<Option<f64>> {
     /// Merges a batch's sets into this run-level set, linking each entry with
     /// `link` just before it is inserted: an entry this set would reject is
     /// never linked, and a set entry is never touched again.
     pub(crate) fn merge_linked(
         &mut self,
-        batch: StratifiedCalibrantHeaps<()>,
+        batch: StratifiedTopN<()>,
         mut link: impl FnMut(&CalibrantPick<()>) -> Option<f64>,
     ) {
         assert_eq!(self.observed_rt_bands, batch.observed_rt_bands);
@@ -256,12 +256,12 @@ impl StratifiedCalibrantHeaps<Option<f64>> {
 /// Bounded top-N set: keeps only the best `capacity` entries. The entry order
 /// is total (rank, then library index), so the set is always sorted and its
 /// contents and order do not depend on insertion or merge order.
-pub(crate) struct CalibrantHeap<Link> {
+pub(crate) struct CalibrantTopN<Link> {
     best: BTreeSet<CalibrantPick<Link>>,
     capacity: usize,
 }
 
-impl<Link> CalibrantHeap<Link> {
+impl<Link> CalibrantTopN<Link> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             best: BTreeSet::new(),
@@ -357,10 +357,10 @@ mod tests {
     #[test]
     fn heap_ties_are_reduction_order_independent() {
         let flats = flats(2);
-        let mut forward = CalibrantHeap::new(1);
+        let mut forward = CalibrantTopN::new(1);
         forward.push(pick(flats[0], 10.0, 10.0, 20.0));
         forward.push(pick(flats[1], 10.0, 10.0, 20.0));
-        let mut reverse = CalibrantHeap::new(1);
+        let mut reverse = CalibrantTopN::new(1);
         reverse.push(pick(flats[1], 10.0, 10.0, 20.0));
         reverse.push(pick(flats[0], 10.0, 10.0, 20.0));
 
@@ -375,7 +375,7 @@ mod tests {
         let flats = flats(6);
         let candidate = |rank: usize| pick(flats[rank], 1.0 + rank as f32, 10.0, 20.0);
         let filled = |order: &[usize]| {
-            let mut heap = CalibrantHeap::new(4);
+            let mut heap = CalibrantTopN::new(4);
             for &rank in order {
                 heap.push(candidate(rank));
             }
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn non_positive_ranks_are_never_kept() {
         let flats = flats(2);
-        let mut heap = CalibrantHeap::new(4);
+        let mut heap = CalibrantTopN::new(4);
         heap.push(pick(flats[0], 0.0, 10.0, 20.0));
         heap.push(pick(flats[1], -1.0, 10.0, 20.0));
         assert_eq!(heap.iter().count(), 0);
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn rt_free_candidates_are_bounded_by_observed_rt_bands() {
         let flats = flats(30);
-        let make = || StratifiedCalibrantHeaps::<()>::for_library(1, None, (0.0, 300.0));
+        let make = || StratifiedTopN::<()>::for_library(1, None, (0.0, 300.0));
         let mut direct = make();
         let mut left = make();
         let mut right = make();
@@ -417,13 +417,13 @@ mod tests {
             }
         }
         left.merge_in_place(right);
-        let ranks = |heap: StratifiedCalibrantHeaps<()>| {
+        let ranks = |heap: StratifiedTopN<()>| {
             let mut ranks: Vec<_> = heap.into_vec().into_iter().map(|c| c.rank.get()).collect();
             ranks.sort_by(f32::total_cmp);
             ranks
         };
         let retained = ranks(direct);
-        assert!(retained.len() <= CALIBRANT_RT_BANDS * CALIBRANT_HEAP_GROUPS);
+        assert!(retained.len() <= CALIBRANT_RT_BANDS * CALIBRANT_FOLDS);
         assert!(retained.len() >= CALIBRANT_RT_BANDS);
         assert_eq!(retained, ranks(left));
     }
@@ -443,11 +443,11 @@ mod tests {
                 )
             })
             .collect();
-        let mut unlinked = StratifiedCalibrantHeaps::<()>::new(1, (0.0, 30.0));
-        let mut run = StratifiedCalibrantHeaps::<Option<f64>>::new(1, (0.0, 30.0));
+        let mut unlinked = StratifiedTopN::<()>::new(1, (0.0, 30.0));
+        let mut run = StratifiedTopN::<Option<f64>>::new(1, (0.0, 30.0));
         let mut linked = Vec::with_capacity(candidates.len());
         for half in candidates.chunks(6) {
-            let mut batch = StratifiedCalibrantHeaps::<()>::new(1, (0.0, 30.0));
+            let mut batch = StratifiedTopN::<()>::new(1, (0.0, 30.0));
             for candidate in half {
                 batch.push(candidate.clone());
                 unlinked.push(candidate.clone());

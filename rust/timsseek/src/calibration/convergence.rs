@@ -4,10 +4,10 @@
 use tracing::info;
 
 use super::CalibrationConfig;
-use super::heaps::{
-    CALIBRANT_HEAP_GROUPS,
+use super::top_n::{
+    CALIBRANT_FOLDS,
     CalibrantPick,
-    StratifiedCalibrantHeaps,
+    StratifiedTopN,
 };
 use crate::rt_calibration::{
     CalibRtError,
@@ -77,7 +77,7 @@ impl CurveDistance {
 /// Fold and union curves refit after each batch, and the union's history.
 /// Curves are fit on each calibrant's linked (main-library) RT.
 pub(super) struct Convergence {
-    states: [CalibratedGrid; CALIBRANT_HEAP_GROUPS + 1],
+    states: [CalibratedGrid; CALIBRANT_FOLDS + 1],
     history: Vec<CurveSummary>,
     consecutive_passes: u8,
     library_rt_range: (f32, f32),
@@ -142,11 +142,7 @@ impl Convergence {
 
     /// Records the checkpoint after `visited` slots; `true` once the curves
     /// have passed [`REQUIRED_CONVERGENCE_PASSES`] checkpoints in a row.
-    pub(super) fn observe(
-        &mut self,
-        heaps: &StratifiedCalibrantHeaps<Option<f64>>,
-        visited: usize,
-    ) -> bool {
+    pub(super) fn observe(&mut self, heaps: &StratifiedTopN<Option<f64>>, visited: usize) -> bool {
         let range = self.library_rt_range;
         let duration = self.acquisition_duration;
         let grid_size = self.grid_size;

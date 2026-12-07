@@ -25,9 +25,9 @@ use tracing::{
     warn,
 };
 
-use super::heaps::CalibrantPick;
 use super::link::MIN_SHARED_FRAGMENTS;
 use super::selection::CalibrantInputs;
+use super::top_n::CalibrantPick;
 use crate::data_sources::reference_library::{
     MAX_FRAGMENTS,
     MAX_PRECURSORS,

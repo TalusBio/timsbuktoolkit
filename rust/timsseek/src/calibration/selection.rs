@@ -8,10 +8,10 @@ use timsquery::traits::Target;
 use tracing::warn;
 
 use super::convergence::Convergence;
-use super::heaps::{
+use super::top_n::{
     CALIBRANT_RT_BANDS,
     CalibrantPick,
-    StratifiedCalibrantHeaps,
+    StratifiedTopN,
 };
 use super::{
     CalibrationConfig,
@@ -68,7 +68,7 @@ pub struct Aborted {
 
 /// The run-level calibrants after a batch merged, as the observer sees them.
 pub struct CalibrantView<'a> {
-    heaps: &'a StratifiedCalibrantHeaps<Option<f64>>,
+    heaps: &'a StratifiedTopN<Option<f64>>,
 }
 
 impl<'a> CalibrantView<'a> {
@@ -145,11 +145,8 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         let rt_range = library.rt_range();
         let capacity_per_band = capacity_per_rt_band(inputs.config);
         let acquisition_rt_range = scorer.acquisition_rt_range_seconds();
-        let mut heaps = StratifiedCalibrantHeaps::for_library(
-            capacity_per_band,
-            rt_range,
-            acquisition_rt_range,
-        );
+        let mut heaps =
+            StratifiedTopN::for_library(capacity_per_band, rt_range, acquisition_rt_range);
         let mut convergence = inputs.link.convergence_rt_range(library).and_then(|range| {
             Convergence::new(inputs.config, range, acquisition_rt_range)
                 .inspect_err(|error| {
@@ -242,11 +239,7 @@ impl<I: ScorerQueriable> BatchScorer<'_, I> {
         feature = "instrumentation",
         tracing::instrument(skip_all, level = "trace")
     )]
-    fn score(
-        &mut self,
-        flats: &[FlatIdx],
-        timings: &mut PrescoreTimings,
-    ) -> StratifiedCalibrantHeaps<()> {
+    fn score(&mut self, flats: &[FlatIdx], timings: &mut PrescoreTimings) -> StratifiedTopN<()> {
         let Self {
             scorer,
             library,
@@ -272,7 +265,7 @@ impl<I: ScorerQueriable> BatchScorer<'_, I> {
                 CalibrantWorker::new(num_cycles, dump.is_some())
             },
             |worker, chunk| {
-                let mut heaps = StratifiedCalibrantHeaps::for_library(
+                let mut heaps = StratifiedTopN::for_library(
                     capacity_per_band,
                     library_rt_range,
                     acquisition_rt_range,

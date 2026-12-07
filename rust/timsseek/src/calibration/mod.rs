@@ -19,13 +19,11 @@
 //! [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
 
 mod convergence;
-mod heaps;
 mod link;
 mod measure;
 mod selection;
+mod top_n;
 
-pub use heaps::CalibrantPick;
-pub(crate) use heaps::CalibrantSplitHasher;
 pub use link::RtLink;
 pub use measure::calibrate;
 #[cfg(feature = "test-support")]
@@ -37,6 +35,8 @@ pub use selection::{
     CalibrantView,
     Calibrants,
 };
+pub use top_n::CalibrantPick;
+pub(crate) use top_n::CalibrantSplitHasher;
 
 /// Calibration configuration (`[calibration]`): every tunable parameter, with
 /// defaults.

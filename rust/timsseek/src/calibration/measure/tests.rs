@@ -1,12 +1,12 @@
 use std::ops::ControlFlow;
 
 use super::*;
-use crate::calibration::heaps::{
-    CalibrantHeap,
-    CalibrantPick,
-};
 use crate::calibration::link::tests::empty_main_link;
 use crate::calibration::selection::tests::score_slots;
+use crate::calibration::top_n::{
+    CalibrantPick,
+    CalibrantTopN,
+};
 use crate::calibration::{
     Aborted,
     CalibrantInputs,
@@ -179,7 +179,7 @@ fn broad_bounds(pipeline: &Scorer<TestIndex>) -> QueryBounds {
 }
 
 #[test]
-fn calibrant_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
+fn calibrant_top_n_prefers_higher_lazyscore_over_higher_apex_profile() {
     let (library, pipeline) = flat_and_spike_candidates();
     let mut flats = library.geometry().flats();
     let broad = flats.next().unwrap();
@@ -203,7 +203,7 @@ fn calibrant_heap_prefers_higher_lazyscore_over_higher_apex_profile() {
 
     let candidates = score_slots(&pipeline, &library, &bounds, vec![broad, narrow], None);
     assert_eq!(candidates.len(), 2);
-    let mut heap = CalibrantHeap::new(1);
+    let mut heap = CalibrantTopN::new(1);
     for candidate in candidates {
         heap.push(candidate);
     }

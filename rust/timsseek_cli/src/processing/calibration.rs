@@ -60,7 +60,7 @@ pub(super) fn search_calibrants<I: ScorerQueriable>(
 
 /// Test-only record of the frames [`calib_dash_hook::on_batch`] receives: per
 /// batch, the merged calibrants with a finite library RT, best first per
-/// heap, as `(slot, library RT, observed RT)`.
+/// top-N set, as `(slot, library RT, observed RT)`.
 #[cfg(test)]
 pub(super) mod frame_capture {
     use super::CalibrantPick;
@@ -192,7 +192,7 @@ pub(super) mod calib_dash_hook {
 
         /// Breaks on `Ctrl-C` at a pause, and the caller exits: raw mode
         /// swallows `SIGINT`, and returning to the pipeline would only run
-        /// Phases 2 and 3 against a truncated calibrant heap.
+        /// Phases 2 and 3 against a truncated calibrant top-N set.
         pub fn on_batch<'a>(
             dash: &mut Dash,
             chunk: usize,
