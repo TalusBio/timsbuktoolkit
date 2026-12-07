@@ -14,7 +14,9 @@
 //! - `KERNEL_BENCH_BASELINE=<path>` compares with a baseline and exits 1 on a
 //!   regression outside its measured noise: a kernel whose median exceeds
 //!   both the baseline's 90th percentile and 1.03x the baseline median.
-//!   A kernel absent from the baseline is reported, not failed.
+//!   A kernel absent from the baseline fails, except those in
+//!   `NOT_IN_0A_BASELINE`, added after the checked-in baseline was recorded,
+//!   which are reported and timed from then on.
 //!
 //! The checked-in baseline is `benches/kernels_baseline.tsv`. Baselines are
 //! per machine: compare runs from the same host only.
@@ -32,6 +34,10 @@ const SAMPLE_TARGET: Duration = Duration::from_millis(5);
 const WARMUP: Duration = Duration::from_millis(200);
 /// A kernel regresses only beyond both its baseline p90 and this ratio.
 const REGRESSION_RATIO: f64 = 1.03;
+/// Kernels added after the checked-in 0a baseline was recorded: missing from
+/// a baseline, they are reported, not failed. Any other missing kernel fails,
+/// so a renamed or dropped seam cannot pass unnoticed.
+const NOT_IN_0A_BASELINE: [&str; 1] = ["project_lanes_filtered"];
 
 type Kernel = fn(&mut KernelFixture);
 
@@ -136,9 +142,11 @@ fn regressions(baseline: &str, timings: &[Timing]) -> Vec<String> {
             .lines()
             .find(|line| line.split('\t').next() == Some(timing.name))
         else {
-            // A kernel added after the baseline was recorded has nothing to
-            // regress from; it is reported, and timed from here on.
-            eprintln!("{}: not in the baseline (new kernel)", timing.name);
+            if NOT_IN_0A_BASELINE.contains(&timing.name) {
+                eprintln!("{}: not in the baseline (added after 0a)", timing.name);
+            } else {
+                out.push(format!("{}: missing from the baseline", timing.name));
+            }
             continue;
         };
         let fields: Vec<f64> = line
