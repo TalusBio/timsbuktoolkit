@@ -14,14 +14,19 @@
 //! | `measure_apex` | `measure_apex` on the held main `Located` |
 //! | `spectral_requery` | `QueryBounds::at_apex` + `SpectrumScratch::requery`, the re-query chain of `measure_spectrum` (recenter, refine, isotope) |
 //! | `spectral_blocks` | `SpectrumScratch::blocks`, the blocks of `measure_spectrum` off the held collectors |
-//! | `project_lanes` | `write_competed_all_row` (the MLP's all-lane row) |
+//! | `project_lanes` | `RunPlan::write_all_row` (the MLP's all-lane row), full lanes |
+//! | `project_lanes_filtered` | the same row through the plan of an RT-absent, isotope-disabled library |
 //!
 //! The finder and `measure_apex` seams time a held fill, as the 0a seams timed
 //! held traces. A fill view borrows its worker's buffers and extraction, so
 //! those two come from a second pair of workers leaked for the process: one
-//! fixture per bench or test process.
+//! fixture per bench or test process. The run and the filtered library are
+//! leaked too, so the run plans can borrow them.
 
-use super::synthetic::SyntheticRun;
+use super::synthetic::{
+    LibraryOptions,
+    SyntheticRun,
+};
 use crate::ml::{
     N_RESCORE_FOLDS,
     RescoreSeedSalt,
@@ -47,6 +52,7 @@ use crate::scoring::pipeline::{
     TOP_N_FRAGMENTS,
 };
 use crate::scoring::results::ScoredCandidate;
+use crate::scoring::run_plan::RunPlan;
 use crate::scoring::spectrum::SpectralBlocks;
 use crate::scoring::traces::{
     Filled,
@@ -105,7 +111,7 @@ pub fn new_worker(kind: WorkerKind, num_cycles: usize) -> Worker {
 }
 
 /// The rescore fold of each row of `data`, after the canonical sort and the
-/// seeded shuffle every rescorer applies first. `data` is left in that order.
+/// seeded shuffle `rescore_with` applies first. `data` is left in that order.
 pub fn fold_assignment(
     data: &mut [ScoredCandidate],
     library: &ReferenceLibrary,
@@ -120,16 +126,16 @@ pub fn fold_assignment(
 
 /// One candidate's all-lane row (linear then nonlinear), as the MLP projects it.
 #[must_use]
-pub fn all_lane_row(library: &ReferenceLibrary, candidate: &ScoredCandidate) -> Vec<f64> {
-    let mut row = vec![0.0; crate::ml::qvalues::all_ncols(library)];
-    crate::ml::qvalues::write_competed_all_row(library, candidate, &mut row);
+pub fn all_lane_row(plan: &RunPlan<'_>, candidate: &ScoredCandidate) -> Vec<f64> {
+    let mut row = vec![0.0; plan.width()];
+    plan.write_all_row(candidate, &mut row);
     row
 }
 
 /// One fixed candidate of the synthetic run, extracted once and held ready for
 /// each kernel.
 pub struct KernelFixture {
-    run: SyntheticRun,
+    run: &'static SyntheticRun,
     calibration: CalibrationResult,
     flat: FlatIdx,
     /// Refilled by `fill_calibrant`.
@@ -144,7 +150,12 @@ pub struct KernelFixture {
     apex_scratch: ApexScratch,
     pick: Pick,
     competed: ScoredCandidate,
+    /// Full lanes: the run library has RT and fragment isotopes.
+    plan: RunPlan<'static>,
     lane_row: Vec<f64>,
+    /// The RT and fragment-isotope ranges dropped.
+    filtered_plan: RunPlan<'static>,
+    filtered_lane_row: Vec<f64>,
 }
 
 impl KernelFixture {
@@ -153,18 +164,18 @@ impl KernelFixture {
     /// Panics if the fixed candidate does not extract or score; a fixture bug.
     #[must_use]
     pub fn new() -> Self {
-        let run = SyntheticRun::build();
+        let run: &'static SyntheticRun = Box::leak(Box::new(SyntheticRun::build()));
         let calibration = run.truth_calibration();
-        let flat = fixed_flat(&run);
+        let flat = fixed_flat(run);
         let num_cycles = run.scorer.index.ms1_cycle_mapping().len();
         let mut calibrant = CalibrantWorker::new(num_cycles, false);
         let mut main = MainWorker::new(num_cycles, TraceSpec::new(Smoothing::SavGol7));
-        extract_broad(&run, flat, &mut calibrant.extraction);
-        extract_calibrated(&run, &calibration, flat, &mut main.extraction);
+        extract_broad(run, flat, &mut calibrant.extraction);
+        extract_calibrated(run, &calibration, flat, &mut main.extraction);
 
         let held: &'static mut CalibrantWorker =
             Box::leak(Box::new(CalibrantWorker::new(num_cycles, false)));
-        extract_broad(&run, flat, &mut held.extraction);
+        extract_broad(run, flat, &mut held.extraction);
         let held_calibrant = held
             .traces
             .fill(held.extraction.as_ref().expect("extracted"));
@@ -172,7 +183,7 @@ impl KernelFixture {
             num_cycles,
             TraceSpec::new(Smoothing::SavGol7),
         )));
-        extract_calibrated(&run, &calibration, flat, &mut held.extraction);
+        extract_calibrated(run, &calibration, flat, &mut held.extraction);
         let held_main = held
             .traces
             .fill(held.extraction.as_ref().expect("extracted"));
@@ -196,7 +207,20 @@ impl KernelFixture {
             .into_iter()
             .next()
             .expect("the fixed candidate scores");
-        let lane_row = all_lane_row(&run.library, &competed);
+        let plan = RunPlan::new(&run.library);
+        let lane_row = all_lane_row(&plan, &competed);
+        let filtered: &'static ReferenceLibrary =
+            Box::leak(Box::new(run.library_with(LibraryOptions {
+                rt: false,
+                fragment_isotopes: false,
+                ..LibraryOptions::DEFAULT
+            })));
+        let filtered_plan = RunPlan::new(filtered);
+        assert!(
+            filtered_plan.width() < plan.width(),
+            "the filtered plan drops lanes"
+        );
+        let filtered_lane_row = all_lane_row(&filtered_plan, &competed);
         let mut fixture = Self {
             run,
             calibration,
@@ -209,7 +233,10 @@ impl KernelFixture {
             apex_scratch: ApexScratch::new(TOP_N_FRAGMENTS),
             pick,
             competed,
+            plan,
             lane_row,
+            filtered_plan,
+            filtered_lane_row,
         };
         fixture.fill_calibrant();
         fixture.fill_main();
@@ -296,12 +323,16 @@ impl KernelFixture {
     /// Projects the fixed competed row into reused scratch; returns its sum so
     /// the projection cannot be optimized out.
     pub fn project_lanes(&mut self) -> f64 {
-        crate::ml::qvalues::write_competed_all_row(
-            &self.run.library,
-            &self.competed,
-            &mut self.lane_row,
-        );
+        self.plan.write_all_row(&self.competed, &mut self.lane_row);
         self.lane_row.iter().sum()
+    }
+
+    /// [`Self::project_lanes`] through the filtered plan: RT and
+    /// fragment-isotope ranges dropped, so each row copies several ranges.
+    pub fn project_lanes_filtered(&mut self) -> f64 {
+        self.filtered_plan
+            .write_all_row(&self.competed, &mut self.filtered_lane_row);
+        self.filtered_lane_row.iter().sum()
     }
 }
 

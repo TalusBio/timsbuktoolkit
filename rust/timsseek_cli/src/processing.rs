@@ -52,6 +52,8 @@ use timsseek::scoring::timings::{
 use timsseek::scoring::{
     PipelineReport,
     QueryBounds,
+    ResultMode,
+    RunPlan,
     ScoreTimings,
     ScoredCandidate,
     SkipCounts,
@@ -147,7 +149,7 @@ fn write_feature_stats_sidecar(
 /// batch and one row group, unless shadows need the run's rows together: then
 /// they are retained, shadow-scored and written.
 fn score_raw<I: ScorerQueriable>(
-    library: &ReferenceLibrary,
+    plan: &RunPlan<'_>,
     pipeline: &Scorer<I>,
     broad: &QueryBounds,
     options: &PipelineOptions<'_>,
@@ -156,13 +158,14 @@ fn score_raw<I: ScorerQueriable>(
     info!(
         "No decoys: raw spectrum scoring over full acquisition RT; calibration, competition, rescoring and q-value filtering disabled"
     );
+    let library = plan.library();
     let path = std::path::Path::new(&options.output.uri).join(RESULTS_PARQUET);
     let io_error = |source| TimsSeekError::Io {
         source,
         path: Some(path.clone()),
     };
     let mut writer =
-        timsseek::scoring::parquet_writer::ResultParquetWriter::raw(&path, 20_000, library)
+        timsseek::scoring::parquet_writer::ResultParquetWriter::new(&path, 20_000, plan)
             .map_err(io_error)?;
     let shadow = pipeline.prepare_shadows(broad)?;
     let run = ScoreRun {
@@ -202,7 +205,7 @@ fn score_raw<I: ScorerQueriable>(
     }
     let mut report = PipelineReport {
         raw_scores: true,
-        total_scored: scores.total_scored,
+        total_scored: scores.scored.total(),
         scored: scores.scored,
         // Raw scoring writes every scored row.
         written: scores.scored,
@@ -241,7 +244,6 @@ struct ScoreRun<'a, 'index, I: ScorerQueriable> {
 struct RunScores {
     timings: ScoreTimings,
     skips: SkipCounts,
-    total_scored: usize,
     scored: TargetDecoyCounts,
 }
 
@@ -265,7 +267,6 @@ impl<I: ScorerQueriable> ScoreRun<'_, '_, I> {
         let mut scores = RunScores {
             timings: ScoreTimings::default(),
             skips: SkipCounts::default(),
-            total_scored: 0,
             scored: TargetDecoyCounts::default(),
         };
         for batch in self.library.chunks(self.chunk_size).progress_with(progress) {
@@ -278,7 +279,6 @@ impl<I: ScorerQueriable> ScoreRun<'_, '_, I> {
             );
             scores.timings += timings;
             scores.skips += skips;
-            scores.total_scored += rows.len();
             for row in &rows {
                 scores.scored.add(row.scoring.identity.is_target);
             }
@@ -332,8 +332,11 @@ where
 {
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
     let broad = QueryBounds::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
-    if !speclib.has_decoys() {
-        return score_raw(speclib, pipeline, &broad, options, trace);
+    // One column/lane selection for the run: the writer, the rescorer and the
+    // dashboard read it. Built before scoring, since raw output streams.
+    let plan = RunPlan::new(speclib);
+    if plan.mode() == ResultMode::Raw {
+        return score_raw(&plan, pipeline, &broad, options, trace);
     }
     let PipelineOptions {
         chunk_size,
@@ -526,7 +529,7 @@ where
         "Phase 5 rescore model: {rescore_model:?}, seed salt: {}",
         rescore_seed_salt.0
     );
-    let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, speclib)?;
+    let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, &plan)?;
     let phase5_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
     mem_log::log_phase("rescore", speclib, &pipeline.index, Candidates::None);
@@ -557,13 +560,13 @@ where
     // precompute -- including its ~1 GB feature matrix -- runs while nothing is
     // on disk yet; only the blocking TUI is after the write.
     #[cfg(feature = "dashboard")]
-    let dashboard = crate::dashboard::build(speclib, &data, &feature_stats, &qval_report);
+    let dashboard = crate::dashboard::build(&plan, &data, &feature_stats, &qval_report);
 
     // === PHASE 6: Write Parquet output ===
     let step = TimedStep::begin("Phase 6: Write output");
     let out_path_pq = std::path::Path::new(&out_path.uri).join(RESULTS_PARQUET);
     let mut pq_writer =
-        timsseek::scoring::parquet_writer::ResultParquetWriter::new(&out_path_pq, 20_000, speclib)
+        timsseek::scoring::parquet_writer::ResultParquetWriter::new(&out_path_pq, 20_000, &plan)
             .map_err(|e| TimsSeekError::Io {
                 path: out_path_pq.clone().into(),
                 source: e,
@@ -628,7 +631,7 @@ where
         phase4_competition_ms: phase4_ms,
         phase5_rescore_ms: phase5_ms,
         phase6_output_ms: phase6_ms,
-        total_scored: phase3.total_scored,
+        total_scored: phase3.scored.total(),
         total_after_competition,
         scored: phase3.scored,
         competed: competed_counts,
@@ -690,7 +693,7 @@ fn phase3_score<I: ScorerQueriable>(
         results.extend(batch);
         Ok(())
     })?;
-    assert_eq!(results.len(), scores.total_scored);
+    assert_eq!(results.len(), scores.scored.total());
     // Return the skipped rows' slack. glibc shrinks a large block in place (mremap).
     results.shrink_to_fit();
 

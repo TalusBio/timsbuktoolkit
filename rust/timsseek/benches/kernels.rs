@@ -14,6 +14,7 @@
 //! - `KERNEL_BENCH_BASELINE=<path>` compares with a baseline and exits 1 on a
 //!   regression outside its measured noise: a kernel whose median exceeds
 //!   both the baseline's 90th percentile and 1.03x the baseline median.
+//!   A kernel absent from the baseline is reported, not failed.
 //!
 //! The checked-in baseline is `benches/kernels_baseline.tsv`. Baselines are
 //! per machine: compare runs from the same host only.
@@ -34,7 +35,7 @@ const REGRESSION_RATIO: f64 = 1.03;
 
 type Kernel = fn(&mut KernelFixture);
 
-const KERNELS: [(&str, Kernel); 8] = [
+const KERNELS: [(&str, Kernel); 9] = [
     ("fill_calibrant", |f| f.fill_calibrant()),
     ("fill_main", |f| f.fill_main()),
     ("find_calibrant", |f| {
@@ -52,6 +53,9 @@ const KERNELS: [(&str, Kernel); 8] = [
     }),
     ("project_lanes", |f| {
         black_box(f.project_lanes());
+    }),
+    ("project_lanes_filtered", |f| {
+        black_box(f.project_lanes_filtered());
     }),
 ];
 
@@ -132,7 +136,9 @@ fn regressions(baseline: &str, timings: &[Timing]) -> Vec<String> {
             .lines()
             .find(|line| line.split('\t').next() == Some(timing.name))
         else {
-            out.push(format!("{}: not in the baseline", timing.name));
+            // A kernel added after the baseline was recorded has nothing to
+            // regress from; it is reported, and timed from here on.
+            eprintln!("{}: not in the baseline (new kernel)", timing.name);
             continue;
         };
         let fields: Vec<f64> = line

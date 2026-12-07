@@ -15,6 +15,7 @@ pub mod plan;
 pub mod query_bounds;
 pub mod rank;
 pub mod results;
+pub mod run_plan;
 mod scores;
 mod shadow;
 pub mod skip;
@@ -35,6 +36,10 @@ pub use rank::RankScore;
 pub use results::{
     ScoredCandidate,
     ScoringFields,
+};
+pub use run_plan::{
+    ResultMode,
+    RunPlan,
 };
 pub use skip::{
     SkipCounts,

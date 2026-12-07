@@ -115,11 +115,6 @@ impl ScoredCandidate {
         }
     }
 
-    /// The discriminant score and q-value, once rescoring has assigned them.
-    pub fn meta(&self) -> Option<ResultMeta> {
-        self.meta
-    }
-
     /// The rescored meta block.
     ///
     /// # Panics

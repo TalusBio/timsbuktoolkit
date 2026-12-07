@@ -123,6 +123,16 @@ impl Lane {
             format_ident!("{names}"),
         )
     }
+
+    /// The positional range const of a `#[block]` field in this lane:
+    /// `{FIELD}_LINEAR` or `{FIELD}_NONLINEAR`.
+    fn range_const(self, field: &Ident) -> Ident {
+        let lane = match self {
+            Lane::Linear => "LINEAR",
+            Lane::Nonlinear => "NONLINEAR",
+        };
+        format_ident!("{}_{lane}", field.to_string().to_uppercase())
+    }
 }
 
 /// The scalar element types a field may declare.
@@ -463,6 +473,9 @@ struct LaneCode {
     fills: Vec<TokenStream>,
     /// `NameSink` pushes, in the same order as `fills`.
     name_calls: Vec<TokenStream>,
+    /// One positional range per `#[block]` field: its const name and the
+    /// range expression over this lane's value array.
+    block_ranges: Vec<(Ident, TokenStream)>,
 }
 
 /// Emits the value-array fills, the width terms, and the `NameSink` calls for
@@ -473,6 +486,7 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
         len_terms: Vec::new(),
         fills: Vec::new(),
         name_calls: Vec::new(),
+        block_ranges: Vec::new(),
     };
 
     for field in fields {
@@ -484,6 +498,12 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
         let (shape, generators, names, indices) = match &field.kind {
             FieldKind::Block { ty } => {
                 let (len_const, array_method, names_method) = lane.members();
+                let prior = &code.len_terms;
+                let start = quote! { 0usize #( + #prior )* };
+                code.block_ranges.push((
+                    lane.range_const(ident),
+                    quote! { #start..#start + <#ty>::#len_const },
+                ));
                 code.len_terms.push(quote! { <#ty>::#len_const });
                 code.fills.push(quote! {
                     {
@@ -595,8 +615,18 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
 /// entirely (a `let mut at` no statement ever touches is an `unused_mut`).
 fn lane_methods(code: &LaneCode, len_const: Ident, method: Ident) -> TokenStream {
     let LaneCode {
-        len_terms, fills, ..
+        len_terms,
+        fills,
+        block_ranges,
+        ..
     } = code;
+    let ranges = block_ranges.iter().map(|(const_name, range)| {
+        quote! {
+            /// This `#[block]` field's positions in the lane value array, so a
+            /// run can select or drop the block without matching names.
+            pub const #const_name: ::core::ops::Range<usize> = #range;
+        }
+    });
     let body = if fills.is_empty() {
         quote! { [0.0f64; Self::#len_const] }
     } else {
@@ -619,6 +649,8 @@ fn lane_methods(code: &LaneCode, len_const: Ident, method: Ident) -> TokenStream
         pub fn #method(&self) -> [f64; Self::#len_const] {
             #body
         }
+
+        #(#ranges)*
     }
 }
 
@@ -825,6 +857,9 @@ pub(crate) fn derive_score_block(input: DeriveInput) -> Result<TokenStream> {
 /// - `pub const LINEAR_LEN: usize` / `pub const NONLINEAR_LEN: usize`
 /// - `pub fn linear_feature_array(&self) -> [f64; Self::LINEAR_LEN]`
 /// - `pub fn nonlinear_feature_array(&self) -> [f64; Self::NONLINEAR_LEN]`
+/// - per `#[block]` field, `pub const {FIELD}_LINEAR` / `{FIELD}_NONLINEAR`:
+///   `Range<usize>`, the field's positions in each lane array. Nested blocks
+///   compose by offset; a run drops a block by range, never by name.
 ///
 /// The lane values are inherent because `-> [f64; Self::LEN]` in a *trait*
 /// needs unstable `generic_const_exprs`. Inherent, the width is a plain
@@ -1091,6 +1126,22 @@ mod tests {
         );
         assert!(
             f.contains("first:<Identity>::sample_default(),second:<Rt>::sample_default()"),
+            "{ts}"
+        );
+        // Each block's positional range per lane, from the running width.
+        assert!(
+            f.contains(
+                "pubconstFIRST_LINEAR:::core::ops::Range<usize>=\
+                 0usize..0usize+<Identity>::LINEAR_LEN;"
+            ),
+            "{ts}"
+        );
+        assert!(
+            f.contains(
+                "pubconstSECOND_NONLINEAR:::core::ops::Range<usize>=\
+                 0usize+<Identity>::NONLINEAR_LEN..\
+                 0usize+<Identity>::NONLINEAR_LEN+<Rt>::NONLINEAR_LEN;"
+            ),
             "{ts}"
         );
         // A delegated field is never a Parquet column under its own name.

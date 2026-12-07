@@ -1,3 +1,11 @@
+//! Rescoring and q-values.
+//!
+//! [`rescore_with`] is the one public rescore entry: it applies the canonical
+//! sort and seeded fold shuffle, then runs the selected model body (GBM, LDA,
+//! hybrid, MLP; all private) over lanes projected through the run's
+//! [`RunPlan`]. Every body ends in the same stable discriminant sort and
+//! q-value walk.
+
 use super::cv::{
     CrossValidatedScorer,
     FeatureLike,
@@ -19,28 +27,21 @@ use super::mlp_fold::MlpFoldModel;
 use super::{
     LabelledScore,
     N_RESCORE_FOLDS,
+    RescoreModel,
     RescoreSeedSalt,
     TargetDecoy,
 };
 use crate::data_sources::reference_library::ReferenceLibrary;
 use crate::scoring::blocks::derived::Derived;
 use crate::scoring::blocks::result_meta::ResultMeta;
-use crate::scoring::blocks::{
-    NameSink,
-    ScoreBlock,
-};
-use crate::scoring::results::{
-    ScoredCandidate,
-    ScoringFields,
-};
+use crate::scoring::results::ScoredCandidate;
+use crate::scoring::run_plan::RunPlan;
 use crate::utils::maybe_par;
 use rand::prelude::*;
 use std::sync::Arc;
 
 #[cfg(test)]
 use super::cv::RowMajorDataset;
-#[cfg(test)]
-use crate::scoring::blocks::sequence_counts;
 use tracing::debug;
 
 /// Failure to produce a valid discriminant score for every rescore fold.
@@ -163,7 +164,7 @@ pub fn report_qvalues_at_thresholds<T: LabelledScore + std::fmt::Debug>(
     out
 }
 
-/// Fixed shuffle seed used by `rescore`. Makes the pre-rescore shuffle
+/// Fixed shuffle seed used by [`rescore_with`]. Makes the pre-rescore shuffle
 /// (and therefore the fold assignment + downstream target counts)
 /// reproducible across runs, eliminating RNG-driven noise in benches.
 /// `GBMConfig::default().seed == 0` already makes the boosting itself
@@ -173,9 +174,9 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 
 /// Canonicalize candidate order, then apply the fixed seeded shuffle.
 ///
-/// Shared by all four rescorers so the row order -- and therefore the positional
-/// fold partition `fold(i) = i % N_RESCORE_FOLDS` derived from it -- has exactly
-/// one definition.
+/// Called once, by [`rescore_with`], before any model body, so the row order --
+/// and therefore the positional fold partition `fold(i) = i % N_RESCORE_FOLDS`
+/// derived from it -- has exactly one definition.
 ///
 /// Canonicalizing first matters because upstream stages can emit candidates in
 /// an order that drifts with floating-point accumulation quirks (e.g. different
@@ -212,6 +213,31 @@ pub(crate) fn canonicalize_and_shuffle(
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(salt.apply(RESCORE_SHUFFLE_SEED));
     data.shuffle(&mut rng);
+}
+
+/// Rescore competed rows with the model named by `model`, every seed under
+/// `salt`: the one public rescore entry.
+///
+/// Owns the canonical sort and seeded shuffle (see `canonicalize_and_shuffle`),
+/// so every model body receives rows in fold order and projects its lanes
+/// through `plan` after it.
+#[cfg_attr(
+    feature = "instrumentation",
+    tracing::instrument(skip_all, level = "trace")
+)]
+pub fn rescore_with(
+    model: RescoreModel,
+    salt: RescoreSeedSalt,
+    mut data: Vec<ScoredCandidate>,
+    plan: &RunPlan<'_>,
+) -> RescoreResult {
+    canonicalize_and_shuffle(&mut data, plan.library(), salt);
+    match model {
+        RescoreModel::Gbm => gbm(data, plan, salt),
+        RescoreModel::Lda => lda(data, plan),
+        RescoreModel::Hybrid => hybrid(data, plan, salt),
+        RescoreModel::Mlp => mlp(data, MlpConfig::default(), plan, salt),
+    }
 }
 
 /// The shared tail of all four rescorers: rank by discriminant score, derive
@@ -372,27 +398,16 @@ fn ensure_tree_splits(
     }
 }
 
-#[cfg_attr(
-    feature = "instrumentation",
-    tracing::instrument(skip_all, level = "trace")
-)]
-pub fn rescore(
-    mut data: Vec<ScoredCandidate>,
-    library: &ReferenceLibrary,
-    salt: RescoreSeedSalt,
-) -> RescoreResult {
+/// Gradient-boosted trees over the ALL lane. `data` is in fold order.
+fn gbm(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt) -> RescoreResult {
     let config = GBMConfig::default().salted(salt);
-
-    canonicalize_and_shuffle(&mut data, library, salt);
 
     // The ALL-lane matrix (linear ++ nonlinear), built over `data` in its
     // post-shuffle order -- see `canonicalize_and_shuffle` for why that order is
     // load-bearing.
-    let names = all_feature_name_set(library);
-    debug_assert_eq!(names.len(), all_ncols(library));
-    let feat = build_all_matrix(library, competed_rows(&data));
+    let feat = build_all_matrix(plan, &data);
     let responses: Vec<f64> = data.iter().map(|c| c.get_y()).collect();
-    let precomputed = PrecomputedFeatures::from_row_major(feat, all_ncols(library), responses);
+    let precomputed = PrecomputedFeatures::from_row_major(feat, plan.width(), responses);
 
     let mut scorer =
         CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
@@ -400,7 +415,7 @@ pub fn rescore(
             data,
             config,
             precomputed,
-            names,
+            plan.names().to_vec(),
         );
     scorer.fit().map_err(|e| RescoreError::Model {
         model: "GBM",
@@ -417,7 +432,8 @@ pub fn rescore(
 /// is generally much cheaper and less sensitive than GBM, with neither gap
 /// constant across candidate counts.
 ///
-/// Scores each row with an LDA model fitted without that row.
+/// Scores each row with an LDA model fitted without that row. `data` is in
+/// fold order.
 ///
 /// Returns per-fold `FoldStats`: feature
 /// means/NaN ratios over each fold's held-out rows, `|coef|` importance from
@@ -426,29 +442,16 @@ pub fn rescore(
 /// Selected via the `rescore_model` config field / `--rescore-model` CLI flag
 /// ([`crate::ml::RescoreModel::Lda`]).
 /// See `ml::lda` for the fit details.
-pub fn rescore_lda(
-    mut data: Vec<ScoredCandidate>,
-    library: &ReferenceLibrary,
-    salt: RescoreSeedSalt,
-) -> RescoreResult {
-    // Canonical sort + seeded shuffle -- the same helper, key and seed as every
-    // other rescorer.
-    canonicalize_and_shuffle(&mut data, library, salt);
-
+fn lda(mut data: Vec<ScoredCandidate>, plan: &RunPlan<'_>) -> RescoreResult {
     // LDA trains on the LINEAR lane only: fields that are approx-Gaussian after
     // their declared per-row transform (raw/log2/ln1p). Skew-taming is done at
     // emit time by the grammar, so there is no data-dependent normalization step
     // here -- the only remaining data-dependent op is LDA's own standardization.
-    // Built after the shuffle, per `canonicalize_and_shuffle`.
-    let names: Vec<Arc<str>> = linear_feature_name_set(library);
+    // Rows stream through `plan` one at a time; no matrix is retained.
     let nrows = data.len();
-    let ncols = linear_ncols(library);
-    debug_assert_eq!(names.len(), ncols);
-
-    let write_row = |candidate: &ScoredCandidate, out: &mut [f64]| {
-        write_competed_linear_row(library, candidate, out)
-    };
-    let dataset = StreamingDataset::new(&data, names.clone(), N_RESCORE_FOLDS as usize, &write_row);
+    let write_row =
+        |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_linear_row(candidate, out);
+    let dataset = linear_dataset(plan, &data, &write_row);
 
     let cf = crossfit_lda(&dataset)?;
     debug!("LDA cross-fit scored {nrows} candidates across {N_RESCORE_FOLDS} folds");
@@ -462,20 +465,18 @@ pub fn rescore_lda(
     Ok(finalize(data, stats))
 }
 
-/// The LINEAR-lane dataset a hybrid cross-fits its extra column over.
+/// The streamed LINEAR-lane dataset the LDA and the hybrid cross-fit over.
 ///
-/// `data` must already be through [`canonicalize_and_shuffle`].
-///
-/// The fold count and assignment match the GBM's
-/// [`CrossValidatedScorer`] partition.
-fn hybrid_linear_dataset<'a>(
-    library: &ReferenceLibrary,
+/// `data` must already be in fold order. The fold count and assignment match
+/// the GBM's [`CrossValidatedScorer`] partition.
+fn linear_dataset<'a>(
+    plan: &RunPlan<'_>,
     data: &'a [ScoredCandidate],
     write_row: &'a (dyn Fn(&ScoredCandidate, &mut [f64]) + Sync),
 ) -> StreamingDataset<'a, ScoredCandidate> {
     StreamingDataset::new(
         data,
-        linear_feature_name_set(library),
+        plan.linear_names().to_vec(),
         N_RESCORE_FOLDS as usize,
         write_row,
     )
@@ -487,10 +488,10 @@ fn hybrid_linear_dataset<'a>(
 /// Matrix values and names are built together so the appended column cannot
 /// drift from its name or position.
 ///
-/// `data` must be post-[`canonicalize_and_shuffle`], and `score` / `responses`
-/// must be in that same row order.
+/// `data` must be in fold order, and `score` / `responses` in that same row
+/// order.
 fn hybrid_frame(
-    library: &ReferenceLibrary,
+    plan: &RunPlan<'_>,
     data: &[ScoredCandidate],
     responses: Vec<f64>,
     score_name: &str,
@@ -507,16 +508,17 @@ fn hybrid_frame(
     );
     assert_eq!(responses.len(), nrows, "responses must be one per row");
 
-    let ncols = nonlinear_ncols(library) + 1;
-    let nl = build_nonlinear_matrix(library, data);
+    let nonlinear_width = plan.nonlinear_width();
+    let ncols = nonlinear_width + 1;
+    let nl = build_nonlinear_matrix(plan, data);
     let mut feat = Vec::with_capacity(nrows * ncols);
-    for (row, s) in nl.chunks_exact(nonlinear_ncols(library)).zip(score) {
+    for (row, s) in nl.chunks_exact(nonlinear_width).zip(score) {
         feat.extend_from_slice(row);
         feat.push(s);
     }
-    let mut names = nonlinear_feature_name_set(library);
+    let mut names = Vec::with_capacity(ncols);
+    names.extend_from_slice(plan.nonlinear_names());
     names.push(Arc::from(score_name));
-    debug_assert_eq!(names.len(), ncols);
     debug_assert_eq!(feat.len(), nrows * ncols);
 
     (
@@ -526,38 +528,25 @@ fn hybrid_frame(
 }
 
 /// Hybrid rescorer: cross-fit an LDA on the LINEAR lane, append its held-out
-/// score to the NONLINEAR lane, then train the GBM on both lanes.
+/// score to the NONLINEAR lane, then train the GBM on both lanes. `data` is in
+/// fold order.
 ///
 /// Selected via the `rescore_model` config field / `--rescore-model` CLI flag
 /// ([`crate::ml::RescoreModel::Hybrid`]).
-#[cfg_attr(
-    feature = "instrumentation",
-    tracing::instrument(skip_all, level = "trace")
-)]
-pub fn rescore_hybrid(
-    mut data: Vec<ScoredCandidate>,
-    library: &ReferenceLibrary,
-    salt: RescoreSeedSalt,
-) -> RescoreResult {
+fn hybrid(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt) -> RescoreResult {
     let config = GBMConfig::default().salted(salt);
 
-    // Canonical sort + seeded shuffle -- IDENTICAL to `rescore` (same helper,
-    // same key, same seed) so fold assignment and downstream q-values are
-    // reproducible.
-    canonicalize_and_shuffle(&mut data, library, salt);
-
-    // Both lane projections read `data` in its post-shuffle order (see
-    // `canonicalize_and_shuffle`), so row `i` is the same candidate in the
-    // streamed linear source, nonlinear frame, lda_score, responses, and moved data.
+    // Both lane projections read `data` in its fold order, so row `i` is the
+    // same candidate in the streamed linear source, nonlinear frame, lda_score,
+    // responses, and moved data.
     let responses: Vec<f64> = data.iter().map(|c| c.get_y()).collect();
-    let write_row = |candidate: &ScoredCandidate, out: &mut [f64]| {
-        write_competed_linear_row(library, candidate, out)
-    };
-    let lin_dataset = hybrid_linear_dataset(library, &data, &write_row);
+    let write_row =
+        |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_linear_row(candidate, out);
+    let lin_dataset = linear_dataset(plan, &data, &write_row);
 
     let lda_score = crossfit::<_, LdaModel>(&lin_dataset, &LdaConfig::default(), "LDA")?.scores;
 
-    let (precomputed, names) = hybrid_frame(library, &data, responses, "lda_score", lda_score);
+    let (precomputed, names) = hybrid_frame(plan, &data, responses, "lda_score", lda_score);
 
     let mut scorer =
         CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
@@ -578,39 +567,38 @@ pub fn rescore_hybrid(
     Ok(finalize(scorer.score(), stats))
 }
 
+/// MLP rescorer over the ALL lane (linear ++ nonlinear) -- the same feature set
+/// the GBM gets, so the two are directly comparable. `data` is in fold order.
+///
 /// `config` is a parameter so tests can train a smaller net than
-/// [`MlpConfig::default`] without tuning the production default for test runtime.
-/// Fold assignment and per-fold RNGs are deterministic after
-/// [`canonicalize_and_shuffle`]. A failed fold returns [`RescoreError`].
-fn rescore_mlp_with(
-    mut data: Vec<ScoredCandidate>,
+/// [`MlpConfig::default`] without tuning the production default for test
+/// runtime. Fold assignment and per-fold RNGs are deterministic after
+/// `canonicalize_and_shuffle`. A failed fold returns [`RescoreError`].
+///
+/// Runtime and sensitivity comparisons are not constant across candidate counts.
+fn mlp(
+    data: Vec<ScoredCandidate>,
     config: MlpConfig,
-    library: &ReferenceLibrary,
+    plan: &RunPlan<'_>,
     salt: RescoreSeedSalt,
 ) -> RescoreResult {
     let config = MlpConfig {
         seed: salt.apply(config.seed),
         ..config
     };
-    canonicalize_and_shuffle(&mut data, library, salt);
 
-    // Fold assignment remains positional after this shuffle. There is no raw
+    // Fold assignment remains positional after the shuffle. There is no raw
     // candidate matrix on this path: each fold model projects its own rows
     // through its fitted transform while it trains (see `mlp_fold::FoldMatrix`)
     // and again for the rows it scores.
-    let names = all_feature_name_set(library);
-    let ncols = all_ncols(library);
-    debug_assert_eq!(names.len(), ncols);
-
-    let write_row = |candidate: &ScoredCandidate, out: &mut [f64]| {
-        write_competed_all_row(library, candidate, out)
-    };
+    let write_row =
+        |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_all_row(candidate, out);
     let mut scorer =
         CrossValidatedScorer::<ScoredCandidate, MlpFoldModel>::new_from_shuffled_streaming(
             N_RESCORE_FOLDS,
             data,
             config,
-            names,
+            plan.names().to_vec(),
             &write_row,
         );
     scorer.fit_parallel().map_err(|e| RescoreError::Model {
@@ -623,275 +611,65 @@ fn rescore_mlp_with(
     Ok(finalize(scorer.score(), stats))
 }
 
-/// MLP rescorer over the ALL lane (linear ++ nonlinear) -- the same feature set
-/// [`rescore`] gives the GBM, so the two are directly comparable. The one
-/// [`crate::ml::RescoreModel::Mlp`] selects.
-///
-/// See `rescore_mlp_with` for the cross-fit and determinism contracts.
-///
-/// Runtime and sensitivity comparisons are not constant across candidate counts.
-pub fn rescore_mlp(
-    data: Vec<ScoredCandidate>,
-    library: &ReferenceLibrary,
-    salt: RescoreSeedSalt,
-) -> RescoreResult {
-    rescore_mlp_with(data, MlpConfig::default(), library, salt)
-}
-
 // ---------------------------------------------------------------------------
-// Lane feature projections -- shared ordering for streaming and matrix consumers
+// Retained lane matrices (GBM, hybrid, dashboard)
 // ---------------------------------------------------------------------------
 //
-// GBM consumers retain a flat row-major `Vec<f64>`; LDA and MLP project the same
-// rows into one-row scratch and retain no raw frame. Every contributing block's
-// widths are inherent constants; selected operation widths are resolved per library.
-//
-// The per-row walk order is fixed -- scoring blocks (composition order) ->
-// `Derived` -> (nonlinear only) `sequence_counts` -- and the name-set walks
-// further down repeat it exactly, which is what keeps column `j` and name `j`
-// the same feature.
+// GBM consumers retain a flat row-major `Vec<f64>`; LDA and MLP project the
+// same rows into one-row scratch through `RunPlan::write_linear_row` /
+// `write_all_row` and retain no raw frame. Every value comes from the run
+// plan's selection, so column `j` and `plan` name `j` are the same feature.
 //
 // `ResultMeta` is not walked: it is the model's output, `None` on every row
 // the model reads, so it can carry no lane.
 const _: () = assert!(ResultMeta::LINEAR_LEN == 0);
 const _: () = assert!(ResultMeta::NONLINEAR_LEN == 0);
 
-/// LINEAR-lane width (LDA): fields approx-Gaussian after their declared
-/// per-row transform.
-const LINEAR_NCOLS: usize = ScoringFields::LINEAR_LEN + Derived::LINEAR_LEN;
-
-/// NONLINEAR-lane width: the rest (context, counts, sequence).
-const BASE_NONLINEAR_NCOLS: usize = ScoringFields::NONLINEAR_LEN + Derived::NONLINEAR_LEN;
-fn nonlinear_ncols(library: &ReferenceLibrary) -> usize {
-    library.scoring_plan().nonlinear_indices().len()
-        + Derived::NONLINEAR_LEN
-        + library.scoring_plan().width()
-}
-fn linear_ncols(library: &ReferenceLibrary) -> usize {
-    library.scoring_plan().linear_indices().len() + Derived::LINEAR_LEN
-}
-pub(crate) fn all_ncols(library: &ReferenceLibrary) -> usize {
-    linear_ncols(library) + nonlinear_ncols(library)
-}
-const _: () = assert!(LINEAR_NCOLS > 0 && BASE_NONLINEAR_NCOLS > 0);
-
-#[cfg(test)]
-const NONLINEAR_NCOLS: usize = BASE_NONLINEAR_NCOLS
-    + sequence_counts::ResidueCounts::NONLINEAR_LEN
-    + sequence_counts::ModificationCounts::NONLINEAR_LEN;
-#[cfg(test)]
-const ALL_NCOLS: usize = LINEAR_NCOLS + NONLINEAR_NCOLS;
-
-trait ValueSink {
-    fn push(&mut self, values: &[f64]);
-}
-
-impl ValueSink for Vec<f64> {
-    fn push(&mut self, values: &[f64]) {
-        self.extend_from_slice(values);
-    }
-}
-
-struct SliceSink<'a> {
-    out: &'a mut [f64],
-    written: usize,
-}
-
-impl<'a> SliceSink<'a> {
-    fn new(out: &'a mut [f64]) -> Self {
-        Self { out, written: 0 }
-    }
-
-    fn finish(self) {
-        assert_eq!(self.written, self.out.len());
-    }
-}
-
-impl ValueSink for SliceSink<'_> {
-    fn push(&mut self, values: &[f64]) {
-        let end = self
-            .written
-            .checked_add(values.len())
-            .expect("feature row width overflow");
-        assert!(end <= self.out.len(), "feature row exceeds its lane width");
-        self.out[self.written..end].copy_from_slice(values);
-        self.written = end;
-    }
-}
-
-/// Project one row's linear values into a streaming or retained sink.
-fn project_linear_row(
-    library: &ReferenceLibrary,
-    scoring: &ScoringFields,
-    derived: &Derived,
-    out: &mut impl ValueSink,
-) {
-    let values = scoring.linear_feature_array();
-    let indices = library.scoring_plan().linear_indices();
-    if indices.len() == values.len() {
-        out.push(&values);
-    } else {
-        for &i in indices {
-            out.push(&values[i..i + 1]);
-        }
-    }
-    out.push(&derived.linear_feature_array());
-}
-
-/// Project one row's nonlinear values into a streaming or retained sink.
-fn project_nonlinear_row(
-    library: &ReferenceLibrary,
-    scoring: &ScoringFields,
-    derived: &Derived,
-    out: &mut impl ValueSink,
-) {
-    let values = scoring.nonlinear_feature_array();
-    for &i in library.scoring_plan().nonlinear_indices() {
-        out.push(&values[i..i + 1]);
-    }
-    out.push(&derived.nonlinear_feature_array());
-    library.scoring_plan().project(
-        || library.geometry().analyte(scoring.identity.row),
-        |values| out.push(values),
-    );
-}
-
-/// Write one candidate's all-lane row into caller-owned scratch.
-/// This is the MLP boundary: raw `f64` values live for one row only and are
-/// transformed into a reusable `f32` batch buffer by the consumer.
-pub(crate) fn write_competed_all_row(
-    library: &ReferenceLibrary,
-    candidate: &ScoredCandidate,
-    out: &mut [f64],
-) {
-    assert_eq!(out.len(), all_ncols(library));
-    let scoring = &candidate.scoring;
-    let derived = Derived::compute(scoring);
-    let mut sink = SliceSink::new(out);
-    project_linear_row(library, scoring, &derived, &mut sink);
-    project_nonlinear_row(library, scoring, &derived, &mut sink);
-    sink.finish();
-}
-
-/// Matrix-free LINEAR-lane projection for the standalone and hybrid LDA paths.
-fn write_competed_linear_row(
-    library: &ReferenceLibrary,
-    candidate: &ScoredCandidate,
-    out: &mut [f64],
-) {
-    assert_eq!(out.len(), linear_ncols(library));
-    let scoring = &candidate.scoring;
-    let derived = Derived::compute(scoring);
-    let mut sink = SliceSink::new(out);
-    project_linear_row(library, scoring, &derived, &mut sink);
-    sink.finish();
-}
-
 /// The LINEAR-lane matrix for `data` in its current order.
 #[cfg(test)]
-fn build_linear_matrix(library: &ReferenceLibrary, data: &[ScoredCandidate]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(data.len() * linear_ncols(library));
+fn build_linear_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(data.len() * plan.linear_width());
     for c in data {
-        project_linear_row(library, &c.scoring, &Derived::compute(&c.scoring), &mut out);
+        plan.push_linear(&c.scoring, &Derived::compute(&c.scoring), &mut out);
     }
     out
 }
 
-/// The NONLINEAR-lane matrix for `data`, `NONLINEAR_NCOLS` wide.
-fn build_nonlinear_matrix(library: &ReferenceLibrary, data: &[ScoredCandidate]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(data.len() * nonlinear_ncols(library));
+/// The NONLINEAR-lane matrix for `data`, `plan.nonlinear_width()` wide.
+fn build_nonlinear_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(data.len() * plan.nonlinear_width());
     for c in data {
-        project_nonlinear_row(library, &c.scoring, &Derived::compute(&c.scoring), &mut out);
+        plan.push_nonlinear(&c.scoring, &Derived::compute(&c.scoring), &mut out);
     }
     out
 }
 
 /// The ALL-lane matrix (linear then nonlinear, per row) -- the GBM feature set,
-/// `ALL_NCOLS` wide, matching [`all_feature_name_set`]'s order.
-///
-/// Each row is projected once, with its linear features followed by its
-/// nonlinear features.
-fn build_all_matrix<'a>(
-    library: &ReferenceLibrary,
-    rows: impl ExactSizeIterator<Item = &'a ScoringFields>,
-) -> Vec<f64> {
-    let mut out = Vec::with_capacity(rows.len() * all_ncols(library));
-    for s in rows {
-        let derived = Derived::compute(s);
-        project_linear_row(library, s, &derived, &mut out);
-        project_nonlinear_row(library, s, &derived, &mut out);
+/// `plan.width()` wide, in `plan.names()` order.
+fn build_all_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(data.len() * plan.width());
+    for c in data {
+        let derived = Derived::compute(&c.scoring);
+        plan.push_linear(&c.scoring, &derived, &mut out);
+        plan.push_nonlinear(&c.scoring, &derived, &mut out);
     }
     out
 }
 
-/// Competed candidates in the shape `build_all_matrix` consumes.
-fn competed_rows(data: &[ScoredCandidate]) -> impl ExactSizeIterator<Item = &ScoringFields> {
-    data.iter().map(|c| &c.scoring)
-}
-
-/// The ALL-lane feature names + matrix for post-rescore rows: the dashboard's
-/// entry point.
+/// The ALL-lane matrix for post-rescore rows, in `plan.names()` order: the
+/// rescore dashboard's entry point.
 ///
-/// Row-major: value `j` of row `i` is at `matrix[i * names.len() + j]`.
-pub fn feature_frame(
-    library: &ReferenceLibrary,
-    data: &[ScoredCandidate],
-) -> (Vec<Arc<str>>, Vec<f64>) {
-    let rows = data.iter().map(|r| &r.scoring);
-    (
-        all_feature_name_set(library),
-        build_all_matrix(library, rows),
-    )
-}
-
-/// LINEAR-lane feature names (LDA), in `project_linear_row`'s order.
-pub fn linear_feature_name_set(library: &ReferenceLibrary) -> Vec<Arc<str>> {
-    let mut n = NameSink::new();
-    <ScoringFields as ScoreBlock>::linear_feature_names(&mut n);
-    let all = n.into_names();
-    let mut n = NameSink::new();
-    <Derived as ScoreBlock>::linear_feature_names(&mut n);
-    library
-        .scoring_plan()
-        .linear_indices()
-        .iter()
-        .map(|&i| all[i].clone())
-        .chain(n.into_names())
-        .collect()
-}
-
-/// NONLINEAR-lane feature names, in `project_nonlinear_row`'s order. The
-/// library plan selects sequence operations once for all rows.
-pub fn nonlinear_feature_name_set(library: &ReferenceLibrary) -> Vec<Arc<str>> {
-    let mut n = NameSink::new();
-    <ScoringFields as ScoreBlock>::nonlinear_feature_names(&mut n);
-    let all = n.into_names();
-    let mut n = NameSink::new();
-    <Derived as ScoreBlock>::nonlinear_feature_names(&mut n);
-    let mut names: Vec<_> = library
-        .scoring_plan()
-        .nonlinear_indices()
-        .iter()
-        .map(|&i| all[i].clone())
-        .chain(n.into_names())
-        .collect();
-    names.extend(library.scoring_plan().names().cloned());
-    names
-}
-
-/// The ALL-lane feature names (GBM) = linear ++ nonlinear, matching
-/// `build_all_matrix`'s column order.
-pub fn all_feature_name_set(library: &ReferenceLibrary) -> Vec<Arc<str>> {
-    let mut v = linear_feature_name_set(library);
-    v.extend(nonlinear_feature_name_set(library));
-    v
+/// Row-major: value `j` of row `i` is at `matrix[i * plan.width() + j]`.
+pub fn feature_frame(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
+    build_all_matrix(plan, data)
 }
 
 // ---------------------------------------------------------------------------
 // Label / score plumbing. `FeatureLike` is the label+score half only -- the
-// GBM/LDA feature values reach the scorer as a prebuilt lane frame
-// (`PrecomputedFeatures::from_row_major`); the MLP supplies the same projection
-// through `write_competed_all_row` one row at a time. Neither route needs
+// GBM feature values reach the scorer as a prebuilt lane frame
+// (`PrecomputedFeatures::from_row_major`); the LDA and the MLP stream the same
+// projection through `RunPlan::write_linear_row` / `write_all_row` one row at a
+// time. Neither route needs
 // `FeatureVector` (the self-walking supertrait used only by
 // `CrossValidatedScorer::new_from_shuffled`).
 // ---------------------------------------------------------------------------
@@ -1067,9 +845,55 @@ mod feature_tests {
             std::sync::LazyLock::new(|| library_with_sequence("PEPTIDEK"));
         &LIBRARY
     }
+    fn plan() -> &'static RunPlan<'static> {
+        static PLAN: std::sync::LazyLock<RunPlan<'static>> =
+            std::sync::LazyLock::new(|| RunPlan::new(library()));
+        &PLAN
+    }
+    fn plan_of(library: &ReferenceLibrary) -> RunPlan<'_> {
+        RunPlan::new(library)
+    }
+
+    /// Lane widths of a library with RT, fragment isotopes and every sequence
+    /// operation enabled.
+    const LINEAR_NCOLS: usize = ScoringFields::LINEAR_LEN + Derived::LINEAR_LEN;
+    const BASE_NONLINEAR_NCOLS: usize = ScoringFields::NONLINEAR_LEN + Derived::NONLINEAR_LEN;
+    const NONLINEAR_NCOLS: usize = BASE_NONLINEAR_NCOLS
+        + sequence_counts::ResidueCounts::NONLINEAR_LEN
+        + sequence_counts::ModificationCounts::NONLINEAR_LEN;
+    const ALL_NCOLS: usize = LINEAR_NCOLS + NONLINEAR_NCOLS;
+
+    fn rescore_lda(
+        data: Vec<ScoredCandidate>,
+        library: &ReferenceLibrary,
+        salt: RescoreSeedSalt,
+    ) -> RescoreResult {
+        rescore_with(RescoreModel::Lda, salt, data, &plan_of(library))
+    }
+
+    fn rescore_hybrid(
+        data: Vec<ScoredCandidate>,
+        library: &ReferenceLibrary,
+        salt: RescoreSeedSalt,
+    ) -> RescoreResult {
+        rescore_with(RescoreModel::Hybrid, salt, data, &plan_of(library))
+    }
+
+    /// The MLP body on a test-sized net, behind the same canonical sort and
+    /// shuffle as [`rescore_with`].
+    fn rescore_mlp_with(
+        mut data: Vec<ScoredCandidate>,
+        config: MlpConfig,
+        library: &ReferenceLibrary,
+        salt: RescoreSeedSalt,
+    ) -> RescoreResult {
+        canonicalize_and_shuffle(&mut data, library, salt);
+        mlp(data, config, &plan_of(library), salt)
+    }
 
     use super::*;
     use crate::ml::lda::DEFAULT_SHRINKAGE;
+    use crate::scoring::blocks::sequence_counts;
     use crate::scoring::results::{
         ScoredCandidate,
         ScoringFields,
@@ -1119,10 +943,10 @@ mod feature_tests {
             1024
         );
         let data = vec![sample_competed_candidate()];
-        let full_names = all_feature_name_set(full);
-        let full_values = build_all_matrix(full, competed_rows(&data));
-        let names = all_feature_name_set(&mixed);
-        let values = build_all_matrix(&mixed, competed_rows(&data));
+        let full_names = plan_of(full).names().to_vec();
+        let full_values = build_all_matrix(&plan_of(full), &data);
+        let names = plan_of(&mixed).names().to_vec();
+        let values = build_all_matrix(&plan_of(&mixed), &data);
         assert_eq!(full_names.len() - names.len(), 2);
         assert_eq!(values.len(), names.len());
         for (name, value) in names.iter().zip(&values) {
@@ -1131,13 +955,13 @@ mod feature_tests {
             assert_eq!(value.to_bits(), full_values[i].to_bits());
         }
         let mut streamed = vec![0.0; values.len()];
-        write_competed_all_row(&mixed, &data[0], &mut streamed);
+        plan_of(&mixed).write_all_row(&data[0], &mut streamed);
         assert_eq!(streamed, values);
-        let linear = build_linear_matrix(&mixed, &data);
+        let linear = build_linear_matrix(&plan_of(&mixed), &data);
         let mut streamed = vec![0.0; linear.len()];
-        write_competed_linear_row(&mixed, &data[0], &mut streamed);
+        plan_of(&mixed).write_linear_row(&data[0], &mut streamed);
         assert_eq!(streamed, linear);
-        assert_eq!(linear.len(), linear_feature_name_set(&mixed).len());
+        assert_eq!(linear.len(), plan_of(&mixed).linear_names().to_vec().len());
     }
 
     // --- Lane walks (the live ML path) ---
@@ -1154,21 +978,24 @@ mod feature_tests {
     fn lane_matrix_widths_match_name_sets() {
         for context in [library_with_sequence("PEPTIDEK"), library_with_sequence("")] {
             let data = vec![sample_competed_candidate()];
-            assert_eq!(linear_feature_name_set(library()).len(), LINEAR_NCOLS);
+            assert_eq!(plan().linear_names().to_vec().len(), LINEAR_NCOLS);
             assert_eq!(
-                nonlinear_feature_name_set(&context).len(),
-                nonlinear_ncols(&context)
+                plan_of(&context).nonlinear_names().to_vec().len(),
+                plan_of(&context).nonlinear_width()
             );
-            assert_eq!(all_feature_name_set(&context).len(), all_ncols(&context));
+            assert_eq!(
+                plan_of(&context).names().to_vec().len(),
+                plan_of(&context).width()
+            );
 
-            assert_eq!(build_linear_matrix(library(), &data).len(), LINEAR_NCOLS);
+            assert_eq!(build_linear_matrix(plan(), &data).len(), LINEAR_NCOLS);
             assert_eq!(
-                build_nonlinear_matrix(&context, &data).len(),
-                nonlinear_ncols(&context)
+                build_nonlinear_matrix(&plan_of(&context), &data).len(),
+                plan_of(&context).nonlinear_width()
             );
             assert_eq!(
-                build_all_matrix(&context, competed_rows(&data)).len(),
-                all_ncols(&context)
+                build_all_matrix(&plan_of(&context), &data).len(),
+                plan_of(&context).width()
             );
         }
     }
@@ -1179,22 +1006,22 @@ mod feature_tests {
     #[test]
     fn all_matrix_is_linear_then_nonlinear_per_row() {
         let data = vec![sample_competed_candidate(), sample_competed_candidate()];
-        let lin = build_linear_matrix(library(), &data);
-        let nl = build_nonlinear_matrix(library(), &data);
-        let all = build_all_matrix(library(), competed_rows(&data));
+        let lin = build_linear_matrix(plan(), &data);
+        let nl = build_nonlinear_matrix(plan(), &data);
+        let all = build_all_matrix(plan(), &data);
 
         let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         for i in 0..data.len() {
             let row = &all[i * ALL_NCOLS..(i + 1) * ALL_NCOLS];
             let mut streamed_linear = vec![0.0; LINEAR_NCOLS];
-            write_competed_linear_row(library(), &data[i], &mut streamed_linear);
+            plan().write_linear_row(&data[i], &mut streamed_linear);
             assert_eq!(
                 bits(&lin[i * LINEAR_NCOLS..(i + 1) * LINEAR_NCOLS]),
                 bits(&streamed_linear),
                 "the matrix-free LDA row writer must preserve the canonical linear projection"
             );
             let mut streamed = vec![0.0; ALL_NCOLS];
-            write_competed_all_row(library(), &data[i], &mut streamed);
+            plan().write_all_row(&data[i], &mut streamed);
             assert_eq!(
                 bits(row),
                 bits(&streamed),
@@ -1216,21 +1043,22 @@ mod feature_tests {
     fn missing_sequence_removes_columns_in_materialized_and_streamed_paths() {
         let missing = library_with_sequence("");
         let data = [sample_competed_candidate()];
-        let names = all_feature_name_set(&missing);
+        let names = plan_of(&missing).names().to_vec();
         assert_eq!(names.len(), LINEAR_NCOLS + BASE_NONLINEAR_NCOLS);
         assert!(
             !names
                 .iter()
                 .any(|n| n.starts_with("peptide_") || n.starts_with("aa_count_"))
         );
-        let matrix = build_all_matrix(&missing, competed_rows(&data));
+        let matrix = build_all_matrix(&plan_of(&missing), &data);
         let mut streamed = vec![0.0; names.len()];
-        write_competed_all_row(&missing, &data[0], &mut streamed);
+        plan_of(&missing).write_all_row(&data[0], &mut streamed);
         assert_eq!(
             matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             streamed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
-        let (_, hybrid_names) = hybrid_frame(&missing, &data, vec![1.0], "lda_score", vec![0.0]);
+        let (_, hybrid_names) =
+            hybrid_frame(&plan_of(&missing), &data, vec![1.0], "lda_score", vec![0.0]);
         assert_eq!(hybrid_names.len(), BASE_NONLINEAR_NCOLS + 1);
     }
 
@@ -1240,37 +1068,37 @@ mod feature_tests {
             timsquery::chemistry::analyte::Analyte::from_sequence_fields("", "PEPTIDEK").unwrap(),
         );
         let data = [sample_competed_candidate()];
-        let names = all_feature_name_set(&library);
+        let names = plan_of(&library).names().to_vec();
         assert_eq!(names.len(), ALL_NCOLS - 1);
         assert!(!names.iter().any(|n| n.contains("peptide_n_mods")));
-        let matrix = build_all_matrix(&library, competed_rows(&data));
+        let matrix = build_all_matrix(&plan_of(&library), &data);
         let length = names.iter().position(|n| &**n == "peptide_length").unwrap();
         assert_eq!(matrix[length], 8.0);
         let mut streamed = vec![0.0; names.len()];
-        write_competed_all_row(&library, &data[0], &mut streamed);
+        plan_of(&library).write_all_row(&data[0], &mut streamed);
         assert_eq!(
             matrix.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             streamed.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
-        let (_, hybrid_names) = hybrid_frame(&library, &data, vec![1.0], "lda_score", vec![0.0]);
-        assert_eq!(hybrid_names.len(), nonlinear_ncols(&library) + 1);
+        let (_, hybrid_names) =
+            hybrid_frame(&plan_of(&library), &data, vec![1.0], "lda_score", vec![0.0]);
+        assert_eq!(hybrid_names.len(), plan_of(&library).nonlinear_width() + 1);
         assert!(!hybrid_names.iter().any(|n| n.contains("peptide_n_mods")));
-        let (dashboard_names, _) = feature_frame(&library, &[]);
-        assert_eq!(dashboard_names, names);
+        assert!(feature_frame(&plan_of(&library), &[]).is_empty());
     }
 
     #[test]
     fn feature_names_are_unique() {
         // Exact counts may change, but duplicate names make reports ambiguous.
         let mut seen = std::collections::HashSet::new();
-        for n in all_feature_name_set(library()) {
+        for n in plan().names().to_vec() {
             assert!(seen.insert(n.clone()), "dup feature name: {n}");
         }
     }
 
     #[test]
     fn competition_group_margins_are_not_features() {
-        let names = all_feature_name_set(library());
+        let names = plan().names().to_vec();
         assert!(
             !names
                 .iter()
@@ -1403,19 +1231,36 @@ mod feature_tests {
             library.geometry().capabilities().decoys,
             timsquery::models::capabilities::DecoyStrategy::MassShift { .. }
         ));
-        let names = all_feature_name_set(&library);
+        let names = plan_of(&library).names().to_vec();
         assert!(
             names
                 .iter()
                 .all(|n| !n.contains("calibrated_rt") && !n.contains("calibrated_delta_rt"))
         );
         let data = synthetic_competed(90);
-        let mut streamed = vec![0.0; all_ncols(&library)];
-        write_competed_all_row(&library, &data[0], &mut streamed);
-        assert_eq!(
-            streamed,
-            build_all_matrix(&library, competed_rows(&data[..1]))
-        );
+        let mut streamed = vec![0.0; plan_of(&library).width()];
+        plan_of(&library).write_all_row(&data[0], &mut streamed);
+        assert_eq!(streamed, build_all_matrix(&plan_of(&library), &data[..1]));
+        // The positional selection keeps exactly what name matching kept: the
+        // full row minus the RT names, value for value.
+        let full_names = plan().names();
+        let full_row = build_all_matrix(plan(), &data[..1]);
+        let mut rt_names = crate::scoring::blocks::NameSink::new();
+        <crate::scoring::blocks::rt::Rt as crate::scoring::blocks::ScoreBlock>::linear_feature_names(&mut rt_names);
+        <crate::scoring::blocks::rt::Rt as crate::scoring::blocks::ScoreBlock>::nonlinear_feature_names(&mut rt_names);
+        let rt_names = rt_names.into_names();
+        let expected: Vec<(&Arc<str>, u64)> = full_names
+            .iter()
+            .zip(&full_row)
+            .filter(|(name, _)| !rt_names.contains(name))
+            .map(|(name, value)| (name, value.to_bits()))
+            .collect();
+        let actual: Vec<(&Arc<str>, u64)> = names
+            .iter()
+            .zip(&streamed)
+            .map(|(name, value)| (name, value.to_bits()))
+            .collect();
+        assert_eq!(actual, expected);
         let (out, stats) = rescore_lda(data, &library, RescoreSeedSalt::default()).unwrap();
         assert_eq!(out.len(), 90);
         assert!(!stats.is_empty());
@@ -1611,7 +1456,7 @@ mod feature_tests {
         }
 
         let lane: std::collections::HashSet<Arc<str>> =
-            linear_feature_name_set(library()).into_iter().collect();
+            plan().linear_names().to_vec().into_iter().collect();
         let reported: std::collections::HashSet<Arc<str>> = stats[0]
             .feature_importance
             .iter()
@@ -1944,9 +1789,8 @@ mod feature_tests {
     fn crossfit_rejects_incomplete_prediction_vectors() {
         let mut data = synthetic_competed(12);
         canonicalize_and_shuffle(&mut data, library(), RescoreSeedSalt::default());
-        let write_row =
-            |c: &ScoredCandidate, out: &mut [f64]| write_competed_linear_row(library(), c, out);
-        let dataset = hybrid_linear_dataset(library(), &data, &write_row);
+        let write_row = |c: &ScoredCandidate, out: &mut [f64]| plan().write_linear_row(c, out);
+        let dataset = linear_dataset(plan(), &data, &write_row);
 
         let error = match crossfit::<_, ShortPredict>(&dataset, &(), "short predictor") {
             Err(error) => error,
@@ -1970,13 +1814,12 @@ mod feature_tests {
         canonicalize_and_shuffle(&mut data, library(), RescoreSeedSalt::default());
         let responses: Vec<f64> = data.iter().map(|c| c.get_y()).collect();
 
-        let write_row =
-            |c: &ScoredCandidate, out: &mut [f64]| write_competed_linear_row(library(), c, out);
-        let lin_dataset = hybrid_linear_dataset(library(), &data, &write_row);
+        let write_row = |c: &ScoredCandidate, out: &mut [f64]| plan().write_linear_row(c, out);
+        let lin_dataset = linear_dataset(plan(), &data, &write_row);
         let cf = crossfit::<_, FoldSpy>(&lin_dataset, &(), "spy").expect("the spy cannot fail");
 
         let (precomputed, names) =
-            hybrid_frame(library(), &data, responses, "spy_score", cf.scores.clone());
+            hybrid_frame(plan(), &data, responses, "spy_score", cf.scores.clone());
         let scorer =
             CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
                 N_RESCORE_FOLDS,
@@ -2077,8 +1920,8 @@ mod feature_tests {
     }
 
     fn assert_nonlinear_lane_is_flat(fixture: &[ScoredCandidate], column: &str) {
-        let nl = build_nonlinear_matrix(library(), fixture);
-        for (j, name) in nonlinear_feature_name_set(library()).iter().enumerate() {
+        let nl = build_nonlinear_matrix(plan(), fixture);
+        for (j, name) in plan().nonlinear_names().to_vec().iter().enumerate() {
             let first = nl[j].to_bits();
             assert!(
                 (0..fixture.len()).all(|i| nl[i * NONLINEAR_NCOLS + j].to_bits() == first),
@@ -2143,13 +1986,13 @@ mod feature_tests {
         //       never NaN, so demanding NaN there would be wrong);
         //   (b) every non-mobility feature is bit-for-bit unchanged. Without (b)
         //       an impl that NaN'd the whole record would pass (a).
-        let before = build_all_matrix(library(), competed_rows(&[sample_competed_candidate()]));
+        let before = build_all_matrix(plan(), &[sample_competed_candidate()]);
 
         let mut cand = sample_competed_candidate();
         cand.scoring.neutralize_mobility();
-        let after = build_all_matrix(library(), competed_rows(&[cand]));
+        let after = build_all_matrix(plan(), &[cand]);
 
-        let names = all_feature_name_set(library());
+        let names = plan().names().to_vec();
         assert_eq!(names.len(), ALL_NCOLS);
         assert_eq!(before.len(), ALL_NCOLS);
         assert_eq!(after.len(), ALL_NCOLS);
@@ -2215,7 +2058,8 @@ mod feature_tests {
             })
             .collect();
 
-        let (names, got) = feature_frame(library(), &rows);
+        let names = plan().names();
+        let got = feature_frame(plan(), &rows);
         let nf = names.len();
         assert_eq!(got.len(), rows.len() * nf, "one value per name per row");
 

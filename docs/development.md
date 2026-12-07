@@ -45,14 +45,19 @@ its row assembly, and batch scorers; `competition`: structural dedup and
 one winner per competition group, reporting each outcome to the caller;
 `params`: `ScoringParams`, the
 `[scoring]` section (main smoothing and apex-profile knobs, validated as they
-are deserialized); shadows; Parquet),
+are deserialized); `plan`: the library's `ScoringPlan` (geometry decisions);
+`run_plan`: `RunPlan`, the one run-level column/lane selection built at search
+setup and read by the Parquet writer, the rescorer and the rescore dashboard;
+shadows; Parquet),
 `calibration` (calibrant selection: `CalibrantSearch` walks the library in
 batches into stratified top-N sets, links each pick to the main library's RT axis
 through `RtLink`, stops on convergence and reports each batch to an
 observer; `calibrate` turns the picks into a `CalibrationResult`, falling
 back to broad bounds),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
-diagnostics, `calibration.json`), `ml` (rescoring models, cross-validation, q-values),
+diagnostics, `calibration.json`), `ml` (rescoring: `rescore_with` is the one entry, owning the canonical sort
+and seeded fold shuffle before the private model bodies; cross-validation,
+q-values),
 `fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic
 run and kernel seams for the stage-split parity suite; feature `test-support`).
 

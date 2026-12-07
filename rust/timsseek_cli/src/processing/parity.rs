@@ -329,19 +329,18 @@ fn stage_split_parity_schemas() {
             assert!(!library.scoring_plan().fragment_isotopes().enabled);
             assert_eq!(library.geometry().rt_axis(), &timsquery::RtAxis::Absent);
         }
-        check_golden(
-            &format!("lanes_{shape}.tsv"),
-            &lane_names(&library),
-            &[0, 1],
-        );
-        for mode in ["supervised", "raw"] {
+        let plan = RunPlan::new(&library);
+        check_golden(&format!("lanes_{shape}.tsv"), &lane_names(&plan), &[0, 1]);
+        for (mode, result_mode) in [
+            ("supervised", ResultMode::Rescored),
+            ("raw", ResultMode::Raw),
+        ] {
             let path = dir.path().join(format!("{shape}_{mode}.parquet"));
-            let writer = if mode == "raw" {
-                timsseek::scoring::parquet_writer::ResultParquetWriter::raw(&path, 16, &library)
-            } else {
-                timsseek::scoring::parquet_writer::ResultParquetWriter::new(&path, 16, &library)
-            };
-            writer.unwrap().close().unwrap();
+            let plan = plan.clone().with_mode(result_mode);
+            timsseek::scoring::parquet_writer::ResultParquetWriter::new(&path, 16, &plan)
+                .unwrap()
+                .close()
+                .unwrap();
             check_golden(&format!("schema_{shape}_{mode}.tsv"), &schema(&path), &[0]);
         }
     }
@@ -383,7 +382,6 @@ fn raw_scoring_without_shadows_holds_one_batch_at_a_time() {
     assert_eq!(batches, library.len().div_ceil(CHUNK_SIZE));
     assert!(rows_max <= CHUNK_SIZE, "rows_max={rows_max}");
     assert!(rows_total > CHUNK_SIZE, "the fixture spans several batches");
-    assert_eq!(rows_total, scores.total_scored);
     assert_eq!(scores.scored.total(), rows_total);
 }
 
@@ -497,8 +495,9 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
         scored.extend(rows);
         skips += batch_skips;
     }
+    let plan = RunPlan::new(library);
     let slots_tsv = slot_outcomes(library, &flats, &traces, &skips);
-    let scored_tsv = scored_rows(library, &slots, &scored);
+    let scored_tsv = scored_rows(&plan, &slots, &scored);
 
     let competed = timsseek::scoring::competition::compete(scored, library, ());
     let winners_tsv = winners(library, &slots, &competed);
@@ -506,16 +505,16 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
     let mut ordered = competed.clone();
     let folds = fold_assignment(&mut ordered, library, RescoreSeedSalt::default());
     let folds_tsv = fold_rows(library, &slots, &ordered, &folds);
-    let projected_tsv = projected_rows(library, &slots, &ordered);
+    let projected_tsv = projected_rows(&plan, &slots, &ordered);
 
     let (finals, _) = rescore_with(
         RescoreModel::default(),
         RescoreSeedSalt::default(),
         competed,
-        library,
+        &plan,
     )
     .expect("the synthetic run rescores");
-    let dashboard_tsv = dashboard_frame(library, &slots, &finals);
+    let dashboard_tsv = dashboard_frame(&plan, &slots, &finals);
     let qvalues_tsv = qvalue_rows(library, &slots, &finals);
 
     vec![
@@ -628,14 +627,11 @@ fn slot_outcomes(
 
 /// Every Phase-3 row before competition: its slot, main score and rank, then
 /// its all-lane feature row.
-fn scored_rows(
-    library: &ReferenceLibrary,
-    slots: &SlotIndex,
-    scored: &[ScoredCandidate],
-) -> String {
-    let names = timsseek::ml::qvalues::all_feature_name_set(library);
+fn scored_rows(plan: &RunPlan<'_>, slots: &SlotIndex, scored: &[ScoredCandidate]) -> String {
+    let library = plan.library();
+    let names = plan.names();
     let mut text = String::from("library_id\tvariant\tis_target\tmain_score\trank");
-    for name in &names {
+    for name in names {
         write!(text, "\t{name}").unwrap();
     }
     text.push('\n');
@@ -650,7 +646,7 @@ fn scored_rows(
             row.scoring.primary.rank(),
         )
         .unwrap();
-        let lanes = all_lane_row(library, row);
+        let lanes = all_lane_row(plan, row);
         assert_eq!(lanes.len(), names.len());
         for value in lanes {
             write!(text, "\t{value:?}").unwrap();
@@ -691,17 +687,13 @@ fn winners(library: &ReferenceLibrary, slots: &SlotIndex, competed: &[ScoredCand
     text
 }
 
-fn lane_names(library: &ReferenceLibrary) -> String {
-    let linear = timsseek::ml::qvalues::linear_feature_name_set(library);
-    let nonlinear = timsseek::ml::qvalues::nonlinear_feature_name_set(library);
-    let all = timsseek::ml::qvalues::all_feature_name_set(library);
+fn lane_names(plan: &RunPlan<'_>) -> String {
+    let linear = plan.linear_names();
+    let nonlinear = plan.nonlinear_names();
+    let all = plan.names();
     assert_eq!(all.len(), linear.len() + nonlinear.len());
     let mut text = String::from("lane\tposition\tname\n");
-    for (lane, names) in [
-        ("linear", &linear),
-        ("nonlinear", &nonlinear),
-        ("all", &all),
-    ] {
+    for (lane, names) in [("linear", linear), ("nonlinear", nonlinear), ("all", all)] {
         for (position, name) in names.iter().enumerate() {
             writeln!(text, "{lane}\t{position}\t{name}").unwrap();
         }
@@ -724,16 +716,13 @@ fn fold_rows(
 }
 
 /// The first rows of the fold order, long format: one value per line.
-fn projected_rows(
-    library: &ReferenceLibrary,
-    slots: &SlotIndex,
-    ordered: &[ScoredCandidate],
-) -> String {
-    let names = timsseek::ml::qvalues::all_feature_name_set(library);
+fn projected_rows(plan: &RunPlan<'_>, slots: &SlotIndex, ordered: &[ScoredCandidate]) -> String {
+    let library = plan.library();
+    let names = plan.names();
     let mut text = String::from("library_id\tvariant\tlane_position\tname\tvalue\n");
     for row in ordered.iter().take(REPRESENTATIVE_ROWS) {
         let slot = slot_name(library, slots.flat_of(&row.scoring));
-        for (position, (name, value)) in names.iter().zip(all_lane_row(library, row)).enumerate() {
+        for (position, (name, value)) in names.iter().zip(all_lane_row(plan, row)).enumerate() {
             writeln!(text, "{slot}\t{position}\t{name}\t{value:?}").unwrap();
         }
     }
@@ -742,13 +731,11 @@ fn projected_rows(
 
 /// `feature_frame` (the rescore dashboard's input) for the best rows by
 /// q-value order, long format.
-fn dashboard_frame(
-    library: &ReferenceLibrary,
-    slots: &SlotIndex,
-    finals: &[ScoredCandidate],
-) -> String {
+fn dashboard_frame(plan: &RunPlan<'_>, slots: &SlotIndex, finals: &[ScoredCandidate]) -> String {
+    let library = plan.library();
     let rows = &finals[..REPRESENTATIVE_ROWS.min(finals.len())];
-    let (names, matrix) = timsseek::ml::qvalues::feature_frame(library, rows);
+    let names = plan.names();
+    let matrix = timsseek::ml::qvalues::feature_frame(plan, rows);
     assert_eq!(matrix.len(), names.len() * rows.len());
     let mut text = String::from("library_id\tvariant\tlane_position\tname\tvalue\n");
     for (row, values) in rows.iter().zip(matrix.chunks_exact(names.len())) {
