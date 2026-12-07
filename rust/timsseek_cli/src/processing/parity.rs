@@ -63,21 +63,24 @@ const THREADS: usize = 4;
 /// Rows of the projected-row and dashboard-frame captures.
 const REPRESENTATIVE_ROWS: usize = 8;
 
-/// Phase 3 timer keys are assigned inline on the raw and supervised paths,
-/// and the e2e captures strip `*_ms`, so a swapped assignment would pass
-/// them. Pin each counter-to-key assignment in the source on both paths.
+/// Phase 3 timer keys are assigned in one helper both paths call, and the
+/// e2e captures strip `*_ms`, so a swapped assignment would pass them. Pin
+/// each counter-to-key assignment in the source, once, and no other writer.
 #[test]
 fn stage_split_parity_phase3_timer_keys() {
     let source = include_str!("../processing.rs");
+    assert_eq!(
+        source.matches("set_phase3_timers(&mut report, &").count(),
+        2
+    );
     for counter in ["extraction", "scoring", "spectral_query", "assembly"] {
         let key = format!("phase3_{counter}_thread_ms");
-        let raw = format!("report.{key} = timings.{counter}.as_millis() as u64;");
-        let supervised = format!("{key}: phase3_timings.{counter}.as_millis() as u64,");
-        assert_eq!(source.matches(&raw).count(), 1, "raw path: {raw}");
+        let assignment = format!("report.{key} = timings.{counter}.as_millis() as u64;");
+        assert_eq!(source.matches(&assignment).count(), 1, "{assignment}");
         assert_eq!(
-            source.matches(&supervised).count(),
+            source.matches(&key).count(),
             1,
-            "supervised path: {supervised}"
+            "only the helper writes {key}"
         );
     }
 }
@@ -342,6 +345,46 @@ fn stage_split_parity_schemas() {
             check_golden(&format!("schema_{shape}_{mode}.tsv"), &schema(&path), &[0]);
         }
     }
+}
+
+/// Raw scoring without shadows streams: the batch loop hands every batch to
+/// its sink and holds nothing past it, so memory is one batch plus the
+/// writer's row group however large the library.
+#[test]
+fn raw_scoring_without_shadows_holds_one_batch_at_a_time() {
+    let run = SyntheticRun::build();
+    let library = run.library_with(LibraryOptions {
+        decoys: timsseek::DecoyPolicy::Never,
+        ..LibraryOptions::DEFAULT
+    });
+    assert!(!library.has_decoys());
+    let broad = run.broad_bounds();
+    let pass = ScoreRun {
+        library: &library,
+        pipeline: &run.scorer,
+        bounds: &broad,
+        poisson_gain: None,
+        chunk_size: CHUNK_SIZE,
+        trace: None,
+        shadow: None,
+    };
+    let mut batches = 0usize;
+    let mut rows_max = 0usize;
+    let mut rows_total = 0usize;
+    let scores = in_pool(|| {
+        pass.score(|rows| {
+            batches += 1;
+            rows_max = rows_max.max(rows.len());
+            rows_total += rows.len();
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(batches, library.len().div_ceil(CHUNK_SIZE));
+    assert!(rows_max <= CHUNK_SIZE, "rows_max={rows_max}");
+    assert!(rows_total > CHUNK_SIZE, "the fixture spans several batches");
+    assert_eq!(rows_total, scores.total_scored);
+    assert_eq!(scores.scored.total(), rows_total);
 }
 
 #[test]

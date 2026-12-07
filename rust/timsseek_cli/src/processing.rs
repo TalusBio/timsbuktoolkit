@@ -141,8 +141,13 @@ fn write_feature_stats_sidecar(
     Ok(())
 }
 
-/// Decoy-free libraries use full-RT spectrum scoring and a schema without FDR fields.
-fn execute_raw_pipeline<I: ScorerQueriable>(
+/// A library without decoys: full-RT scoring and a schema without FDR fields;
+/// no calibration, competition, rescoring or q-values.
+///
+/// Rows stream to the writer batch by batch, so memory stays bounded by one
+/// batch and one row group, unless shadows need the run's rows together: then
+/// they are retained, shadow-scored and written.
+fn score_raw<I: ScorerQueriable>(
     library: &ReferenceLibrary,
     pipeline: &Scorer<I>,
     broad: &QueryBounds,
@@ -160,59 +165,128 @@ fn execute_raw_pipeline<I: ScorerQueriable>(
     let mut writer =
         timsseek::scoring::parquet_writer::ResultParquetWriter::raw(&path, 20_000, library)
             .map_err(io_error)?;
-    let mut report = PipelineReport {
-        raw_scores: true,
-        ..Default::default()
-    };
-    let mut timings = ScoreTimings::default();
     let shadow = pipeline.prepare_shadows(broad)?;
-    let mut shadow_rows = shadow.as_ref().map(|_| Vec::default());
-    let mut batch_scorer = pipeline.batch_scorer(
+    let run = ScoreRun {
         library,
-        broad,
-        None,
-        trace.as_ref().map(|trace| &trace.phase3),
-        shadow.as_ref(),
-    );
-    for batch in library.chunks(options.chunk_size) {
-        let (rows, timing, skips) = batch_scorer.score(&batch);
-        timings += timing;
-        report.phase3_skips += skips;
-        report.total_scored += rows.len();
-        report.scored +=
-            TargetDecoyCounts::of(rows.iter().map(|row| row.scoring.identity.is_target));
-        if let Some(shadow_rows) = &mut shadow_rows {
-            shadow_rows.reserve(rows.len());
-            shadow_rows.extend(rows);
-        } else {
-            for row in rows {
-                writer.add_raw(row).map_err(io_error)?;
-            }
-        }
-    }
-    if let Some((shadow, mut rows)) = shadow.zip(shadow_rows) {
+        pipeline,
+        bounds: broad,
+        poisson_gain: None,
+        chunk_size: options.chunk_size,
+        trace: trace.as_ref(),
+        shadow: shadow.as_ref(),
+    };
+    let scores = if let Some(shadow) = &shadow {
+        let mut rows = Vec::new();
+        let scores = run.score(|batch| {
+            rows.reserve(batch.len());
+            rows.extend(batch);
+            Ok(())
+        })?;
         let step = TimedStep::begin("Phase 3.5: Shadow scores");
         shadow.score(&mut rows, library)?;
         step.finish();
         for row in rows {
             writer.add_raw(row).map_err(io_error)?;
         }
-    }
+        scores
+    } else {
+        run.score(|batch| {
+            for row in batch {
+                writer.add_raw(row).map_err(io_error)?;
+            }
+            Ok(())
+        })?
+    };
     writer.close().map_err(io_error)?;
     if let Some(trace) = &mut trace {
         trace.write(library, &path, true)?;
     }
-    // Raw scoring writes every scored row.
-    report.written = report.scored;
-    report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
-    report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
-    report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
-    report.phase3_assembly_thread_ms = timings.assembly.as_millis() as u64;
+    let mut report = PipelineReport {
+        raw_scores: true,
+        total_scored: scores.total_scored,
+        scored: scores.scored,
+        // Raw scoring writes every scored row.
+        written: scores.scored,
+        phase3_skips: scores.skips,
+        ..Default::default()
+    };
+    set_phase3_timers(&mut report, &scores.timings);
     println!(
         "{} raw scored candidates; no FDR estimates",
         report.total_scored
     );
     Ok(report)
+}
+
+/// The Phase-3 thread timers, one key per counter, on both paths.
+fn set_phase3_timers(report: &mut PipelineReport, timings: &ScoreTimings) {
+    report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
+    report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
+    report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
+    report.phase3_assembly_thread_ms = timings.assembly.as_millis() as u64;
+}
+
+/// One Phase-3 pass over the whole library: where it looks, with what, and
+/// what it records on the way.
+struct ScoreRun<'a, 'index, I: ScorerQueriable> {
+    library: &'a ReferenceLibrary,
+    pipeline: &'a Scorer<I>,
+    bounds: &'a QueryBounds,
+    poisson_gain: Option<f64>,
+    chunk_size: usize,
+    trace: Option<&'a PrecursorTrace<'a>>,
+    shadow: Option<&'a ShadowRun<'index>>,
+}
+
+/// What a scoring pass adds up to, whichever way its rows were kept.
+struct RunScores {
+    timings: ScoreTimings,
+    skips: SkipCounts,
+    total_scored: usize,
+    scored: TargetDecoyCounts,
+}
+
+impl<I: ScorerQueriable> ScoreRun<'_, '_, I> {
+    /// The one batch loop. Each batch's rows go to `keep`, which owns the
+    /// retention policy: stream them out, or retain them for the run-wide
+    /// passes. The loop itself holds at most one batch.
+    fn score(
+        &self,
+        mut keep: impl FnMut(Vec<ScoredCandidate>) -> Result<(), TimsSeekError>,
+    ) -> Result<RunScores, TimsSeekError> {
+        let n_chunks = self.library.len().div_ceil(self.chunk_size);
+        let progress = make_progress_bar(n_chunks as u64, "Phase 3");
+        let mut batch_scorer = self.pipeline.batch_scorer(
+            self.library,
+            self.bounds,
+            self.poisson_gain,
+            self.trace.map(|trace| &trace.phase3),
+            self.shadow,
+        );
+        let mut scores = RunScores {
+            timings: ScoreTimings::default(),
+            skips: SkipCounts::default(),
+            total_scored: 0,
+            scored: TargetDecoyCounts::default(),
+        };
+        for batch in self.library.chunks(self.chunk_size).progress_with(progress) {
+            let (rows, timings, skips) = batch_scorer.score(&batch);
+            assert!(
+                rows.len() <= batch.len(),
+                "rows={} batch={}",
+                rows.len(),
+                batch.len()
+            );
+            scores.timings += timings;
+            scores.skips += skips;
+            scores.total_scored += rows.len();
+            for row in &rows {
+                scores.scored.add(row.scoring.identity.is_target);
+            }
+            keep(rows)?;
+        }
+        Ok(scores)
+    }
 }
 
 pub struct PipelineOptions<'a> {
@@ -259,12 +333,8 @@ where
 {
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
     let broad = QueryBounds::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
-    if !matches!(
-        speclib.geometry().capabilities().decoys,
-        timsquery::models::capabilities::DecoyStrategy::MassShift { .. }
-    ) && speclib.geometry().n_stored_decoys() == 0
-    {
-        return execute_raw_pipeline(speclib, pipeline, &broad, options, trace);
+    if !speclib.has_decoys() {
+        return score_raw(speclib, pipeline, &broad, options, trace);
     }
     let PipelineOptions {
         chunk_size,
@@ -402,16 +472,14 @@ where
     info!("Phase 3: Scoring with calibrated extraction...");
     timscentroid::indexing::reset_for_each_peak_funnel();
     let step = TimedStep::begin("Phase 3: Score");
-    let mut phase3_timings = ScoreTimings::default();
-    let (mut results, phase3_skips) = phase3_score(
+    let (mut results, phase3) = phase3_score(
         speclib,
         pipeline,
         &calibration,
         chunk_size,
-        &mut phase3_timings,
         trace.as_ref(),
         shadow.as_ref(),
-    );
+    )?;
     step.finish_with(format_args!("{} peptides", results.len()));
     alloc_track::snap!("Phase 3: Score");
     mem_log::log_phase(
@@ -428,9 +496,6 @@ where
         step.finish();
         timscentroid::indexing::reset_for_each_peak_funnel();
     }
-
-    let total_scored = results.len();
-    let scored = TargetDecoyCounts::of(results.iter().map(|row| row.scoring.identity.is_target));
 
     // === PHASE 4: Target-decoy competition ===
     mem_log::log_phase(
@@ -560,49 +625,46 @@ where
     println!();
     println!("{} targets at 1% FDR", targets_at_1pct_qval);
 
-    Ok(PipelineReport {
+    let mut report = PipelineReport {
         raw_scores: false,
         load_index_ms: 0,           // set by caller after return
         dropped_cycles: Vec::new(), // set by caller after return
         phase1_prescore_ms: phase1_ms,
         phase1_detail: phase1_timings,
         phase2_calibration_ms: phase2_ms,
-        phase3_extraction_thread_ms: phase3_timings.extraction.as_millis() as u64,
-        phase3_scoring_thread_ms: phase3_timings.scoring.as_millis() as u64,
-        phase3_spectral_query_thread_ms: phase3_timings.spectral_query.as_millis() as u64,
-        phase3_assembly_thread_ms: phase3_timings.assembly.as_millis() as u64,
         phase4_competition_ms: phase4_ms,
         phase5_rescore_ms: phase5_ms,
         phase6_output_ms: phase6_ms,
-        total_scored,
+        total_scored: phase3.total_scored,
         total_after_competition,
-        scored,
+        scored: phase3.scored,
         competed: competed_counts,
         written,
         targets_at_1pct_qval,
         targets_at_5pct_qval,
         targets_at_10pct_qval,
-        phase3_skips,
-    })
+        phase3_skips: phase3.skips,
+        ..Default::default()
+    };
+    set_phase3_timers(&mut report, &phase3.timings);
+    Ok(report)
 }
 
 #[cfg_attr(
     feature = "instrumentation",
     tracing::instrument(skip_all, level = "trace")
 )]
+/// Phase 3 on the supervised path: every row is retained for the run-wide
+/// passes, in a buffer sized up front to the admitted rows.
 fn phase3_score<I: ScorerQueriable>(
     speclib: &ReferenceLibrary,
     pipeline: &Scorer<I>,
     calibration: &CalibrationResult,
     chunk_size: usize,
-    timings: &mut ScoreTimings,
     trace: Option<&PrecursorTrace<'_>>,
     shadow: Option<&ShadowRun<'_>>,
-) -> (Vec<ScoredCandidate>, SkipCounts) {
+) -> Result<(Vec<ScoredCandidate>, RunScores), TimsSeekError> {
     let total_peptides = speclib.len();
-    let n_chunks = total_peptides.div_ceil(chunk_size);
-    let pb = make_progress_bar(n_chunks as u64, "Phase 3");
-
     // Each library entry yields at most one result, and an entry outside the
     // fragmented range yields none: Phase 3 skips it through the same gate
     // counted here. So the bound is known before scoring. Growing by doubling
@@ -614,41 +676,28 @@ fn phase3_score<I: ScorerQueriable>(
         total_peptides, "Phase 3 results bound: library entries in the fragmented range"
     );
     let mut results = Vec::with_capacity(results_bound);
-    let mut skips = SkipCounts::default();
-
-    let mut batch_scorer = pipeline.batch_scorer(
-        speclib,
-        calibration.bounds(),
-        calibration.poisson_gain(),
-        trace.map(|trace| &trace.phase3),
+    let run = ScoreRun {
+        library: speclib,
+        pipeline,
+        bounds: calibration.bounds(),
+        poisson_gain: calibration.poisson_gain(),
+        chunk_size,
+        trace,
         shadow,
-    );
-    // Chunk the flat index space `0..len` and hand each range to the batch
-    // scorer, which drives the lazy flyweight by index.
-    for batch in speclib.chunks(chunk_size).progress_with(pb) {
-        let (batch_results, batch_timings, batch_skips) = batch_scorer.score(&batch);
-        let batch_in_range = usize::try_from(batch_skips.precursor_out_of_fragmented_range)
-            .ok()
-            .and_then(|out_of_range| batch.len().checked_sub(out_of_range))
-            .expect("range skips are a subset of the batch");
-        assert!(
-            batch_results.len() <= batch_in_range,
-            "batch_results={} batch_in_range={batch_in_range} batch={}",
-            batch_results.len(),
-            batch.len()
-        );
-        *timings += batch_timings;
-        skips += batch_skips;
+    };
+    let scores = run.score(|batch| {
         // The bound comes from the same gate Phase 3 skips on, so it cannot
         // undercount; if it does, the two have diverged and that is a bug.
         assert!(
-            results.capacity() - results.len() >= batch_results.len(),
+            results.capacity() - results.len() >= batch.len(),
             "Phase 3 results bound too small: bound={results_bound} len={} batch={}",
             results.len(),
-            batch_results.len()
+            batch.len()
         );
-        results.extend(batch_results);
-    }
+        results.extend(batch);
+        Ok(())
+    })?;
+    assert_eq!(results.len(), scores.total_scored);
     // Return the skipped rows' slack. glibc shrinks a large block in place (mremap).
     results.shrink_to_fit();
 
@@ -661,11 +710,11 @@ fn phase3_score<I: ScorerQueriable>(
             skipped,
             total_peptides,
             (skipped as f64 / total_peptides as f64) * 100.0,
-            skips.percentage_summary(total_peptides),
+            scores.skips.percentage_summary(total_peptides),
         );
     }
 
-    (results, skips)
+    Ok((results, scores))
 }
 
 #[cfg_attr(
