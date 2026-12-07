@@ -182,10 +182,11 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// peak-bucket layouts produce identical features but different vec orderings).
 /// Without a stable sort here, the seeded shuffle sees different inputs across
 /// runs -> different fold assignment -> different q-values -> drifting target
-/// counts across equivalent configs. `(source_id, precursor_charge)` is a
-/// non-FP composite key unique after target-decoy competition.
-/// Source identity, unlike arena row, is stable across persisted and in-memory
-/// prediction routes.
+/// counts across equivalent configs. `(output_id, precursor_charge)` is a
+/// non-FP composite key unique after target-decoy competition (seal rejects
+/// duplicate ids, competition keeps one row per group and charge). Source
+/// identity, unlike arena row, is stable across persisted and in-memory
+/// prediction routes; it is borrowed from the arena, not owned by the row.
 ///
 /// The shuffle is NOT cosmetic: every fold partition below is positional, so an
 /// unshuffled (library-ordered) input would make folds correlate with library
@@ -195,16 +196,17 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// Feature rows must be projected after this call because fold assignment and
 /// labels are positional. Building a frame first would misalign its rows after
 /// the shuffle without changing its shape.
-pub(crate) fn canonicalize_and_shuffle(data: &mut [ScoredCandidate], salt: RescoreSeedSalt) {
+pub(crate) fn canonicalize_and_shuffle(
+    data: &mut [ScoredCandidate],
+    library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
+) {
+    let geom = library.geometry();
     data.sort_unstable_by(|a, b| {
-        (
-            &a.scoring.identity.source_id,
-            a.scoring.identity.precursor_charge,
-        )
-            .cmp(&(
-                &b.scoring.identity.source_id,
-                b.scoring.identity.precursor_charge,
-            ))
+        let a = &a.scoring.identity;
+        let b = &b.scoring.identity;
+        (geom.output_id(a.row), a.precursor_charge)
+            .cmp(&(geom.output_id(b.row), b.precursor_charge))
     });
 
     use rand::SeedableRng;
@@ -381,7 +383,7 @@ pub fn rescore(
 ) -> RescoreResult {
     let config = GBMConfig::default().salted(salt);
 
-    canonicalize_and_shuffle(&mut data, salt);
+    canonicalize_and_shuffle(&mut data, library, salt);
 
     // The ALL-lane matrix (linear ++ nonlinear), built over `data` in its
     // post-shuffle order -- see `canonicalize_and_shuffle` for why that order is
@@ -431,7 +433,7 @@ pub fn rescore_lda(
 ) -> RescoreResult {
     // Canonical sort + seeded shuffle -- the same helper, key and seed as every
     // other rescorer.
-    canonicalize_and_shuffle(&mut data, salt);
+    canonicalize_and_shuffle(&mut data, library, salt);
 
     // LDA trains on the LINEAR lane only: fields that are approx-Gaussian after
     // their declared per-row transform (raw/log2/ln1p). Skew-taming is done at
@@ -542,7 +544,7 @@ pub fn rescore_hybrid(
     // Canonical sort + seeded shuffle -- IDENTICAL to `rescore` (same helper,
     // same key, same seed) so fold assignment and downstream q-values are
     // reproducible.
-    canonicalize_and_shuffle(&mut data, salt);
+    canonicalize_and_shuffle(&mut data, library, salt);
 
     // Both lane projections read `data` in its post-shuffle order (see
     // `canonicalize_and_shuffle`), so row `i` is the same candidate in the
@@ -590,7 +592,7 @@ fn rescore_mlp_with(
         seed: salt.apply(config.seed),
         ..config
     };
-    canonicalize_and_shuffle(&mut data, salt);
+    canonicalize_and_shuffle(&mut data, library, salt);
 
     // Fold assignment remains positional after this shuffle. There is no raw
     // candidate matrix on this path: each fold model projects its own rows
@@ -1075,6 +1077,14 @@ mod feature_tests {
     use std::sync::Arc;
     use timsquery::models::test_handles;
 
+    /// A test row's source id: `library()` mints ids equal to row positions.
+    fn id_of(candidate: &ScoredCandidate) -> timsquery::models::OwnedSourceId {
+        library()
+            .geometry()
+            .output_id(candidate.scoring.identity.row)
+            .to_owned_id()
+    }
+
     /// Pairs each candidate with the score it got, sorted, so two runs are
     /// comparable regardless of output order. Keyed on stable source id because
     /// that is what `canonicalize_and_shuffle` sorts by, so a run that assigned
@@ -1082,12 +1092,7 @@ mod feature_tests {
     fn determinism_key(out: &[ScoredCandidate]) -> Vec<(timsquery::models::OwnedSourceId, u32)> {
         let mut v: Vec<_> = out
             .iter()
-            .map(|r| {
-                (
-                    r.scoring.identity.source_id.clone(),
-                    r.rescored().discriminant_score.to_bits(),
-                )
-            })
+            .map(|r| (id_of(r), r.rescored().discriminant_score.to_bits()))
             .collect();
         v.sort_unstable();
         v
@@ -1286,7 +1291,6 @@ mod feature_tests {
             .map(|i| {
                 let mut c = sample_competed_candidate();
                 c.scoring.identity.row = test_handles::row(i);
-                c.scoring.identity.source_id = timsquery::models::OwnedSourceId::Numeric(i as u64);
                 let is_target = i % 2 == 0;
                 c.scoring.identity.is_target = is_target;
                 let base: u8 = if is_target { 20 } else { 8 };
@@ -1460,9 +1464,9 @@ mod feature_tests {
     fn shuffled_order(salt: RescoreSeedSalt) -> Vec<timsquery::models::OwnedSourceId> {
         let mut data = synthetic_competed(60);
         data.reverse();
-        canonicalize_and_shuffle(&mut data, salt);
+        canonicalize_and_shuffle(&mut data, library(), salt);
         data.into_iter()
-            .map(|candidate| candidate.scoring.identity.source_id)
+            .map(|candidate| id_of(&candidate))
             .collect()
     }
 
@@ -1471,19 +1475,76 @@ mod feature_tests {
     #[test]
     fn default_seed_salt_keeps_the_compiled_fold_shuffle() {
         let mut expected = synthetic_competed(60);
-        expected.sort_unstable_by(|a, b| {
-            a.scoring
-                .identity
-                .source_id
-                .cmp(&b.scoring.identity.source_id)
-        });
+        expected.sort_unstable_by_key(id_of);
         expected.shuffle(&mut StdRng::seed_from_u64(RESCORE_SHUFFLE_SEED));
         let expected: Vec<_> = expected
             .into_iter()
-            .map(|candidate| candidate.scoring.identity.source_id)
+            .map(|candidate| id_of(&candidate))
             .collect();
 
         assert_eq!(shuffled_order(RescoreSeedSalt::default()), expected);
+    }
+
+    /// The canonical key borrows the id from the arena; on text ids it must
+    /// order rows exactly as the owned `(source id, charge)` key did, so fold
+    /// assignment does not move.
+    #[test]
+    fn borrowed_canonical_key_orders_text_ids_like_the_owned_key() {
+        use timsquery::models::{
+            Row,
+            TargetColumnsBuilder,
+        };
+        use timsquery::serde::TargetTable;
+        let ids = ["b", "a10", "a2", "B", "a", "\u{e9}", "a2_", "10"];
+        let frags = [(timsquery::ion::IonAnnot::try_from("y1").unwrap(), 300.0)];
+        let mut builder = TargetColumnsBuilder::with_capabilities(
+            timsquery::models::TargetCapabilities::default_diann(),
+        );
+        for (i, id) in ids.iter().enumerate() {
+            builder.push_row(Row {
+                analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEPTIDEK")
+                    .as_input(),
+                charge: 2 + u8::try_from(i % 2).unwrap(),
+                precursor_mz: 500.0,
+                frags: &frags,
+                id: Some((*id).into()),
+                ..Default::default()
+            });
+        }
+        let text_library = ReferenceLibrary::from_sealed_arena(TargetTable::Mzpaf {
+            geom: builder
+                .seal(timsquery::models::capabilities::DecoyPolicy::Never)
+                .unwrap(),
+            frag_intens: Some(vec![1.0; ids.len()]),
+        })
+        .unwrap();
+        let geom = text_library.geometry();
+        let mut rows: Vec<ScoredCandidate> = geom
+            .rows()
+            .map(|row| {
+                let mut c = sample_competed_candidate();
+                c.scoring.identity.row = row;
+                c.scoring.identity.precursor_charge = geom.charge(row);
+                c
+            })
+            .collect();
+        rows.reverse();
+        let owned_key = |c: &ScoredCandidate| {
+            (
+                geom.output_id(c.scoring.identity.row).to_owned_id(),
+                c.scoring.identity.precursor_charge,
+            )
+        };
+        for salt in [RescoreSeedSalt::default(), RescoreSeedSalt(0x5A17)] {
+            let mut expected = rows.clone();
+            expected.sort_unstable_by_key(owned_key);
+            expected.shuffle(&mut StdRng::seed_from_u64(salt.apply(RESCORE_SHUFFLE_SEED)));
+            let mut actual = rows.clone();
+            canonicalize_and_shuffle(&mut actual, &text_library, salt);
+            let expected: Vec<_> = expected.iter().map(owned_key).collect();
+            let actual: Vec<_> = actual.iter().map(owned_key).collect();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
@@ -1882,7 +1943,7 @@ mod feature_tests {
     #[test]
     fn crossfit_rejects_incomplete_prediction_vectors() {
         let mut data = synthetic_competed(12);
-        canonicalize_and_shuffle(&mut data, RescoreSeedSalt::default());
+        canonicalize_and_shuffle(&mut data, library(), RescoreSeedSalt::default());
         let write_row =
             |c: &ScoredCandidate, out: &mut [f64]| write_competed_linear_row(library(), c, out);
         let dataset = hybrid_linear_dataset(library(), &data, &write_row);
@@ -1906,7 +1967,7 @@ mod feature_tests {
         const N: usize = 47;
 
         let mut data = synthetic_competed(N as u32);
-        canonicalize_and_shuffle(&mut data, RescoreSeedSalt::default());
+        canonicalize_and_shuffle(&mut data, library(), RescoreSeedSalt::default());
         let responses: Vec<f64> = data.iter().map(|c| c.get_y()).collect();
 
         let write_row =
@@ -1953,7 +2014,6 @@ mod feature_tests {
             .map(|i| {
                 let mut c = sample_competed_candidate();
                 c.scoring.identity.row = test_handles::row(i);
-                c.scoring.identity.source_id = timsquery::models::OwnedSourceId::Numeric(i as u64);
                 c.scoring.identity.is_target = i % 2 == 0;
                 c
             })

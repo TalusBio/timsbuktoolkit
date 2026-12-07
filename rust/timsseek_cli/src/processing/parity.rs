@@ -504,7 +504,7 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
     let winners_tsv = winners(library, &slots, &competed);
 
     let mut ordered = competed.clone();
-    let folds = fold_assignment(&mut ordered, RescoreSeedSalt::default());
+    let folds = fold_assignment(&mut ordered, library, RescoreSeedSalt::default());
     let folds_tsv = fold_rows(library, &slots, &ordered, &folds);
     let projected_tsv = projected_rows(library, &slots, &ordered);
 

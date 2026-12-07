@@ -106,8 +106,12 @@ pub fn new_worker(kind: WorkerKind, num_cycles: usize) -> Worker {
 
 /// The rescore fold of each row of `data`, after the canonical sort and the
 /// seeded shuffle every rescorer applies first. `data` is left in that order.
-pub fn fold_assignment(data: &mut [ScoredCandidate], salt: RescoreSeedSalt) -> Vec<u8> {
-    crate::ml::qvalues::canonicalize_and_shuffle(data, salt);
+pub fn fold_assignment(
+    data: &mut [ScoredCandidate],
+    library: &ReferenceLibrary,
+    salt: RescoreSeedSalt,
+) -> Vec<u8> {
+    crate::ml::qvalues::canonicalize_and_shuffle(data, library, salt);
     let folds = usize::from(N_RESCORE_FOLDS);
     (0..data.len())
         .map(|row| u8::try_from(crate::ml::cv::fold_index(row, folds)).expect("fold fits u8"))

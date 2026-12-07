@@ -137,7 +137,6 @@ impl ScoreBlock for AnalyteColumns<'_> {
 /// Emit identifiers and analyte metadata first, then scoring and result metadata.
 ///
 /// Resolve `library_id` and `decoy_group_id` through the result's arena row.
-/// The owned source ID retained for rescoring order does not supply these columns.
 fn emit_row(r: &ScoredCandidate, geom: &TargetColumns<IonAnnot>, sink: &mut ColSink) {
     Ids::for_row(geom, r.scoring.identity.row).columns(sink);
     AnalyteColumns {

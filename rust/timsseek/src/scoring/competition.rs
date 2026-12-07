@@ -91,12 +91,12 @@ pub fn compete(
     // Removes instances where reversing a target creates another target.
     debug!(
         "First 10 result before deduplication for seq+charge+mz: {:#?}",
-        preview(&rows)
+        preview(&rows, library)
     );
     dedup_by_sequence(&mut rows, library, &mut events);
     debug!(
         "First 10 result after deduplication for seq+charge+mz: {:#?}",
-        preview(&rows)
+        preview(&rows, library)
     );
 
     // Sort by competition key so each group's members are adjacent. The
@@ -111,13 +111,13 @@ pub fn compete(
 }
 
 /// The first rows, for the debug log.
-fn preview(rows: &[ScoredCandidate]) -> Vec<String> {
+fn preview(rows: &[ScoredCandidate], library: &ReferenceLibrary) -> Vec<String> {
     rows[..10.min(rows.len())]
         .iter()
         .map(|row| {
             format!(
                 "{} {} {} {}",
-                row.scoring.identity.source_id,
+                library.geometry().output_id(row.scoring.identity.row),
                 row.scoring.identity.precursor_charge,
                 row.scoring.identity.precursor_mz,
                 row.scoring.primary.main_score
@@ -199,12 +199,11 @@ fn dedup_by_sequence(
                     .is_target
                     .cmp(&a.scoring.identity.is_target),
             )
-            .then(
-                a.scoring
-                    .identity
-                    .source_id
-                    .cmp(&b.scoring.identity.source_id),
-            )
+            .then_with(|| {
+                let geom = library.geometry();
+                geom.output_id(a.scoring.identity.row)
+                    .cmp(&geom.output_id(b.scoring.identity.row))
+            })
             .then(a.scoring.identity.row.cmp(&b.scoring.identity.row))
     });
     rows.dedup_by(|later, kept| {
@@ -271,7 +270,17 @@ fn keep_competition_winners(
 
 #[cfg(test)]
 mod tests {
-    fn fixture_library(results: &mut [ScoredCandidate]) -> ReferenceLibrary {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// The sequence of every candidate this test built, by arena row:
+        /// [`candidate`] registers one, [`fixture_library`] seals them all.
+        static SEQUENCES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// One arena row per registered candidate, in registration order, with
+    /// minted ids (the row position).
+    fn fixture_library() -> ReferenceLibrary {
         use timsquery::models::{
             Row,
             TargetColumnsBuilder,
@@ -281,28 +290,43 @@ mod tests {
             timsquery::models::TargetCapabilities::default_diann(),
         );
         let frags = [(timsquery::ion::IonAnnot::try_from("y1").unwrap(), 300.0)];
-        for (i, c) in results.iter_mut().enumerate() {
-            c.scoring.identity.row = test_handles::row(i as u32);
-            let analyte = timsquery::chemistry::analyte::Analyte::from_sequence(
-                &c.scoring.identity.source_id.to_string(),
-            );
-            builder.push_row(Row {
-                analyte: analyte.as_input(),
-                charge: 2,
-                precursor_mz: 500.0,
-                frags: &frags,
-                ..Default::default()
-            });
-        }
+        let n = SEQUENCES.with_borrow(|sequences| {
+            for sequence in sequences {
+                let analyte = timsquery::chemistry::analyte::Analyte::from_sequence(sequence);
+                builder.push_row(Row {
+                    analyte: analyte.as_input(),
+                    charge: 2,
+                    precursor_mz: 500.0,
+                    frags: &frags,
+                    ..Default::default()
+                });
+            }
+            sequences.len()
+        });
         ReferenceLibrary::try_from(TargetTable::Mzpaf {
             geom: builder.seal(Default::default()).unwrap(),
-            frag_intens: Some(vec![1.0; results.len()]),
+            frag_intens: Some(vec![1.0; n]),
         })
         .unwrap()
     }
-    fn compete_rows(mut results: Vec<ScoredCandidate>) -> Vec<ScoredCandidate> {
-        let library = fixture_library(&mut results);
+
+    /// The sequence a candidate was registered with, through its row's id.
+    fn sequence(library: &ReferenceLibrary, row: &ScoredCandidate) -> String {
+        let timsquery::models::SourceId::Numeric(position) =
+            library.geometry().output_id(row.scoring.identity.row)
+        else {
+            panic!("fixture ids are minted");
+        };
+        let position = usize::try_from(position).unwrap();
+        SEQUENCES.with_borrow(|sequences| sequences[position].clone())
+    }
+
+    fn compete_rows(results: Vec<ScoredCandidate>) -> Vec<String> {
+        let library = fixture_library();
         compete(results, &library, ())
+            .iter()
+            .map(|row| sequence(&library, row))
+            .collect()
     }
 
     use super::*;
@@ -314,7 +338,11 @@ mod tests {
     fn candidate(seq: &str, mz: f64, is_target: bool, group: u32) -> ScoredCandidate {
         let mut scoring = ScoringFields::sample_default();
         scoring.identity.precursor_mz = mz;
-        scoring.identity.source_id = seq.into();
+        let position = SEQUENCES.with_borrow_mut(|sequences| {
+            sequences.push(seq.to_owned());
+            sequences.len() - 1
+        });
+        scoring.identity.row = test_handles::row(u32::try_from(position).unwrap());
         scoring.identity.is_target = is_target;
         scoring.identity.group = test_handles::group(group);
         // All fixtures tie on score so the (seq, score, is_target) tiebreak arm
@@ -324,13 +352,13 @@ mod tests {
     }
 
     fn survivors(mut results: Vec<ScoredCandidate>) -> Vec<(String, u64, bool)> {
-        let library = fixture_library(&mut results);
+        let library = fixture_library();
         dedup_by_sequence(&mut results, &library, &mut ());
         results
             .iter()
             .map(|c| {
                 (
-                    c.scoring.identity.source_id.to_string(),
+                    sequence(&library, c),
                     c.scoring.identity.precursor_mz.to_bits(),
                     c.scoring.identity.is_target,
                 )
@@ -348,7 +376,7 @@ mod tests {
         b.scoring.primary.main_score = 5.0;
         different_charge.scoring.primary.main_score = 6.0;
         let mut rows = vec![a, different_charge, b];
-        let library = fixture_library(&mut rows);
+        let library = fixture_library();
         dedup_by_sequence(&mut rows, &library, &mut ());
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|r| r.scoring.identity.is_target));
@@ -365,7 +393,7 @@ mod tests {
             candidate("unknown!", 500.0, false, 3),
             candidate("PEPTIDE", 500.0, true, 4),
         ];
-        let library = fixture_library(&mut rows);
+        let library = fixture_library();
         dedup_by_sequence(&mut rows, &library, &mut ());
         assert_eq!(rows.len(), 5);
     }
@@ -409,7 +437,7 @@ mod tests {
 
         let competed = compete_rows(vec![runner_up, best]);
         assert_eq!(competed.len(), 1);
-        assert_eq!(competed[0].scoring.identity.source_id, "BEST".into());
+        assert_eq!(competed[0], "BEST");
     }
 
     /// `MassShift` makes every group three members; scan the whole group.
@@ -424,7 +452,7 @@ mod tests {
 
         let competed = compete_rows(vec![worst, middle, best]);
         assert_eq!(competed.len(), 1, "one group, one survivor");
-        assert_eq!(competed[0].scoring.identity.source_id, "BEST".into());
+        assert_eq!(competed[0], "BEST");
     }
 
     #[test]
@@ -434,7 +462,7 @@ mod tests {
 
         let competed = compete_rows(vec![only]);
         assert_eq!(competed.len(), 1);
-        assert_eq!(competed[0].scoring.identity.source_id, "ALONE".into());
+        assert_eq!(competed[0], "ALONE");
     }
 
     /// Groups are found by walking runs of the sort order, so a result that
@@ -449,16 +477,8 @@ mod tests {
 
         let competed = compete_rows(vec![a, b]);
         assert_eq!(competed.len(), 2, "two groups, two survivors");
-        assert!(
-            competed
-                .iter()
-                .any(|c| c.scoring.identity.source_id == "A".into())
-        );
-        assert!(
-            competed
-                .iter()
-                .any(|c| c.scoring.identity.source_id == "B".into())
-        );
+        assert!(competed.iter().any(|c| c == "A"));
+        assert!(competed.iter().any(|c| c == "B"));
     }
 
     /// The pre-in-place competition: collect one winner per run into a new

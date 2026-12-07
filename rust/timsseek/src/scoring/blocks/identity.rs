@@ -1,10 +1,9 @@
-//! Candidate identity and precursor metadata. Chemistry is resolved from the
-//! owning library by row; source_id remains owned for canonical rescoring order.
+//! Candidate identity and precursor metadata. Chemistry and the source id are
+//! resolved from the owning library by row, so the row owns no heap memory.
 
 use timsquery::Target;
 use timsquery::models::{
     GroupCode,
-    OwnedSourceId,
     RowIdx,
 };
 
@@ -21,14 +20,11 @@ use crate::scoring::blocks::{
 
 #[derive(Debug, Clone)]
 pub struct Identity {
-    /// Stored arena row, used for row-based tie-breaking and output lookup.
-    /// Opaque.
+    /// Stored arena row: resolves the source id (canonical rescoring order,
+    /// dedup tie-break, output ids) and chemistry. Opaque.
     pub row: RowIdx,
     /// Opaque competition-group handle; combined with charge for competition.
     pub group: GroupCode,
-    /// Owned source-row key used to canonicalize rescoring order across library
-    /// reloads. Parquet resolves its ID columns from `row`, not this copy.
-    pub source_id: OwnedSourceId,
     pub precursor_mz: f64,
     pub precursor_charge: u8,
     pub precursor_mobility: f32,
@@ -44,14 +40,13 @@ impl Identity {
     /// resolves from `row`.
     pub const NONLINEAR_LEN: usize = 3;
 
-    /// The scored slot's identity; allocates the owned source id.
+    /// The scored slot's identity.
     #[must_use]
     pub fn of(query: &RefQuery<'_>) -> Self {
         let handles = query.handles();
         Self {
             row: handles.row,
             group: handles.group,
-            source_id: query.output_id().to_owned_id(),
             precursor_mz: query.mono_precursor_mz(),
             precursor_charge: query.precursor_charge(),
             precursor_mobility: query.mobility_ook0(),
@@ -95,7 +90,6 @@ impl Identity {
         Self {
             row: RowIdx::default(),
             group: GroupCode::default(),
-            source_id: OwnedSourceId::placeholder(),
             precursor_mz: 500.0,
             precursor_charge: 2,
             precursor_mobility: 0.9,

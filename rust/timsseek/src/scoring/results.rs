@@ -134,10 +134,11 @@ impl ScoredCandidate {
 
 impl alloc_track::HeapSize for ScoringFields {
     fn heap_bytes(&self) -> usize {
-        // Every block but `identity` holds plain values. Destructured in full
-        // so a block that starts owning heap memory has to be added here.
+        // Every block holds plain values (the source id is resolved from the
+        // arena by row). Destructured in full so a block that starts owning
+        // heap memory has to be added here.
         let Self {
-            identity,
+            identity: _,
             rt: _,
             mobility: _,
             primary: _,
@@ -153,7 +154,7 @@ impl alloc_track::HeapSize for ScoringFields {
             shadow: _,
             poisson: _,
         } = self;
-        identity.source_id.heap_bytes()
+        0
     }
 }
 
