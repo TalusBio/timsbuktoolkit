@@ -103,6 +103,15 @@ pub fn compete(
     // winner is found by scanning that group; runner-up ordering is unnecessary.
     rows.sort_unstable_by_key(|row| row.scoring.identity.competition_key());
     info!("Number of results before t/d competition: {}", rows.len());
+    // Main scoring rejects a NaN rank, so one here is a scoring bug. Every row
+    // is checked, a lone group member too, which no comparison reaches.
+    for row in &rows {
+        assert!(
+            !row.scoring.primary.rank().is_nan(),
+            "NaN rank should have been filtered during Phase 3 scoring: {:?}",
+            row.scoring.identity
+        );
+    }
     keep_competition_winners(&mut rows, &mut events);
     info!("Number of results after t/d competition: {}", rows.len());
     // The buffer still spans every scored row; return the losers' share.
@@ -463,6 +472,18 @@ mod tests {
         let competed = compete_rows(vec![only]);
         assert_eq!(competed.len(), 1);
         assert_eq!(competed[0], "ALONE");
+    }
+
+    /// A NaN rank reaching competition is a scoring bug and fails loudly, even
+    /// for a row alone in its group that no comparison would touch.
+    #[test]
+    #[should_panic(expected = "NaN rank should have been filtered")]
+    fn a_nan_rank_fails_competition() {
+        let mut alone = candidate("ALONE", 501.0, true, 7);
+        alone.scoring.primary.main_score = f32::NAN;
+        let mut other = candidate("OTHER", 502.0, true, 8);
+        other.scoring.primary.main_score = 1.0;
+        compete_rows(vec![other, alone]);
     }
 
     /// Groups are found by walking runs of the sort order, so a result that

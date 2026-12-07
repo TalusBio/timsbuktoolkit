@@ -504,14 +504,7 @@ where
         Candidates::Scored(&results),
     );
     let step = TimedStep::begin("Phase 4: Compete");
-    let mut competed = timsseek::scoring::competition::compete(results, speclib, trace.as_mut());
-    competed.sort_unstable_by(|x, y| {
-        y.scoring
-            .primary
-            .rank()
-            .partial_cmp(&x.scoring.primary.rank())
-            .expect("NaN rank should have been filtered during Phase 3 scoring")
-    });
+    let competed = timsseek::scoring::competition::compete(results, speclib, trace.as_mut());
     let total_after_competition = competed.len();
     let competed_counts =
         TargetDecoyCounts::of(competed.iter().map(|row| row.scoring.identity.is_target));
