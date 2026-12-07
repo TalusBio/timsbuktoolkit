@@ -68,9 +68,6 @@ mzdata = ["timsseek/mzdata"]
 dashboard = ["dep:rescore_dash"]
 
 [dev-dependencies]
-# Decoding `results.parquet` in the stage-split parity captures.
-arrow = { workspace = true }
-parquet = { workspace = true }
 base64 = "0.22"
 flate2 = "1.1"
 # Constructors for the opaque arena handles, for the competition tests, which

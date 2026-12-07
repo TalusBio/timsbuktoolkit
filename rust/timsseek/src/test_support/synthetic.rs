@@ -5,7 +5,7 @@
 //! at the m/z the scorer queries for a chosen slot (`library.item_at(flat)`),
 //! which keeps the fixture independent of how decoys are derived.
 //!
-//! Every row falls into one of these signal kinds, so the parity captures see
+//! Every row falls into one of these signal kinds, so the fixture reaches
 //! every skip reason the scorer can reach on an eager index and a competition
 //! won by a mass-shift variant:
 //!
@@ -162,7 +162,7 @@ impl LibraryOptions {
 }
 
 impl SyntheticRun {
-    /// The fixture every parity capture and kernel bench runs on.
+    /// The fixture every kernel bench runs on.
     ///
     /// # Panics
     ///

@@ -1,4 +1,4 @@
-//! Kernel seams for the parity benches and the allocation baseline.
+//! Kernel seams for the kernel benches.
 //!
 //! Each method is one invocation of one per-candidate kernel, on one fixed
 //! extraction of the synthetic run. The names are the stage-split plan's
@@ -87,8 +87,7 @@ pub enum WorkerKind {
 
 /// A worker of either consumer.
 ///
-/// Not boxed: a fixture builds a handful of workers once, and a box would add
-/// a heap allocation to the worker-init bytes `parity_alloc` counts.
+/// Not boxed: a fixture builds a handful of workers once.
 #[allow(clippy::large_enum_variant)]
 pub enum Worker {
     Calibrant(CalibrantWorker),

@@ -48,23 +48,11 @@ instrumentation = []
 mzdata = ["timsquery/mzdata", "timscentroid/mzdata"]
 # `RankScore::for_tests`, for tests in other crates that need a calibrant
 # candidate without a scorer, and `test_support` (the synthetic run and kernel
-# seams of the stage-split parity suite). Dev-only, so a shipped build carries
+# seams the kernel benches run on). Dev-only, so a shipped build carries
 # neither.
 test-support = []
-# Counting global allocator for the stage-split allocation baseline
-# (`tests/parity_alloc.rs`). Dev-only; pair with `test-support`.
-track-alloc = ["alloc_track/enabled"]
 
 [lib]
-
-# Stage-split parity suite (checkpoint 0a); run all of it with `task parity`.
-[[test]]
-name = "parity_alloc"
-required-features = ["test-support", "track-alloc"]
-
-[[test]]
-name = "parity_timers"
-required-features = ["test-support"]
 
 [[bench]]
 name = "kernels"

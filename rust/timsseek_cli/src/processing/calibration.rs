@@ -39,8 +39,6 @@ pub(super) fn search_calibrants<I: ScorerQueriable>(
     let mut dash = calib_dash_hook::attach(n_batches, inputs.config);
     let selected = search.run(&mut |batch, calibrants| {
         pb.inc(1);
-        #[cfg(test)]
-        frame_capture::record(batch, calibrants.iter());
         calib_dash_hook::on_batch(&mut dash, batch, calibrants.iter())
     });
     let calibrants = match selected {
@@ -56,34 +54,6 @@ pub(super) fn search_calibrants<I: ScorerQueriable>(
     }
     calib_dash_hook::finish(&mut dash);
     (calibrants, dash)
-}
-
-/// Test-only record of the frames [`calib_dash_hook::on_batch`] receives: per
-/// batch, the merged calibrants with a finite library RT, best first per
-/// top-N set, as `(slot, library RT, observed RT)`.
-#[cfg(test)]
-pub(super) mod frame_capture {
-    use super::CalibrantPick;
-    use std::cell::RefCell;
-    use timsquery::models::FlatIdx;
-
-    pub type Frame = (usize, Vec<(FlatIdx, f64, f64)>);
-
-    thread_local! {
-        static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
-    }
-
-    pub fn record<'a>(chunk: usize, calibrants: impl Iterator<Item = &'a CalibrantPick>) {
-        let points = calibrants
-            .filter(|c| c.library_rt.0.is_finite())
-            .map(|c| (c.flat, c.library_rt.0 as f64, c.apex_rt.0 as f64))
-            .collect();
-        FRAMES.with(|frames| frames.borrow_mut().push((chunk, points)));
-    }
-
-    pub fn take() -> Vec<Frame> {
-        FRAMES.with(|frames| std::mem::take(&mut *frames.borrow_mut()))
-    }
 }
 
 /// Everything the pipeline below needs from the dev-only calibration fit

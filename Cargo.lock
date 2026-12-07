@@ -8137,7 +8137,6 @@ version = "0.35.1"
 dependencies = [
  "alloc_track",
  "anyhow",
- "arrow 59.2.0",
  "base64 0.22.1",
  "calib_dash",
  "chrono",
@@ -8148,7 +8147,6 @@ dependencies = [
  "mimalloc",
  "msspeculator-core",
  "msspeculator-inference",
- "parquet 59.3.3",
  "rayon",
  "regex",
  "rescore_dash",

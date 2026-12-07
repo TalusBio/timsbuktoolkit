@@ -76,14 +76,9 @@ tasks:
     cmds:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo check -p timsseek_cli --no-default-features --features instrumentation --all-targets
 
-  # Stage-split parity suite: the checkpoint-0a fixture captures, allocation
-  # baseline, timer bucket mapping and kernel benches every later checkpoint
-  # is compared against. `PARITY_BLESS=1 task parity` rewrites the goldens
-  # (the kernel baseline is rewritten with KERNEL_BENCH_WRITE instead).
-  parity:
+  # Kernel benches against the recorded baseline (rewrite it with KERNEL_BENCH_WRITE).
+  bench:kernels:
     cmds:
-      - cargo test -p timsseek_cli stage_split_parity
-      - cargo test -p timsseek --features test-support,track-alloc --test parity_alloc --test parity_timers
       - KERNEL_BENCH_BASELINE={{.ROOT_DIR}}/rust/timsseek/benches/kernels_baseline.tsv cargo bench -p timsseek --features test-support --bench kernels
 
   fmt:

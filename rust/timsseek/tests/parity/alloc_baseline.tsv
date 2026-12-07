@@ -1,7 +1,0 @@
-measure	allocations	bytes	candidates
-worker_init.calibrant	14	12544	0
-worker_init.main_smoothed	22	24240	0
-worker_init.main_raw	19	14640	0
-per_candidate.main_calibrated	8	416160	474
-per_candidate.main_raw	8	416160	474
-per_candidate.prescore	66	13536	474

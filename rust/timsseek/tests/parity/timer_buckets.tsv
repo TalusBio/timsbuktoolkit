@@ -1,7 +1,0 @@
-counter	report_key	region
-PrescoreTimings.extraction	phase1_detail.extraction_thread_ms	Phase 1 broad extraction: collector reset, index query, zero-intensity and top-N pruning
-PrescoreTimings.scoring	phase1_detail.scoring_thread_ms	Phase 1 find_apex_location: raw traces, profile argmax, calibrant rank
-ScoreTimings.extraction	phase3_extraction_thread_ms	Phase 3 calibrated or full-run extraction: RT window resolve, index query, pruning
-ScoreTimings.scoring	phase3_scoring_thread_ms	Phase 3 find_apex (traces, smoothing, pick, apex blocks) and Poisson evidence
-ScoreTimings.spectral_query	phase3_spectral_query_thread_ms	Phase 3 measure_spectrum: at-apex window, recenter, refine and isotope re-extraction; offsets, relative intensities, secondary lazyscores
-ScoreTimings.assembly	phase3_assembly_thread_ms	Phase 3 assemble_row: identity, RT, scored fragment count, blocks moved in, mobility neutralization

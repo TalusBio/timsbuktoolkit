@@ -155,14 +155,6 @@ impl<'a> RunPlan<'a> {
         }
     }
 
-    /// The same selection under another result mode: the parity captures
-    /// write both schemas for every library shape.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn with_mode(self, mode: ResultMode) -> Self {
-        Self { mode, ..self }
-    }
-
     #[must_use]
     pub fn library(&self) -> &'a ReferenceLibrary {
         self.library
