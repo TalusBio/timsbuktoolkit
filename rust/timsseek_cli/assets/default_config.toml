@@ -87,7 +87,7 @@ rt       = "Unrestricted"
 
 ## Apex profile the apex is picked on:
 ##   cos^cos_pow * I^i_exp * (s_ratio + s_norm), then blur_passes Gaussian blurs.
-## cos_pow, i_exp and s_ratio are finite and >= 0; blur_passes is 0 to 16.
+## cos_pow, i_exp and s_ratio are 0 to 8; blur_passes is 0 to 16.
 [scoring.main.profile]
 cos_pow     = 0.25
 i_exp       = 1.0

@@ -73,6 +73,8 @@ pub enum ParamError {
     NotFinite(f32),
     /// Below zero.
     Negative(f32),
+    /// Above [`NonNegative::MAX`].
+    TooLarge(f32),
     /// More than [`BlurPasses::MAX`].
     TooManyBlurPasses(u32),
 }
@@ -82,6 +84,13 @@ impl fmt::Display for ParamError {
         match self {
             Self::NotFinite(value) => write!(f, "{value} is not finite"),
             Self::Negative(value) => write!(f, "{value} is negative; the minimum is 0"),
+            Self::TooLarge(value) => {
+                write!(
+                    f,
+                    "{value} is too large; the maximum is {}",
+                    NonNegative::MAX
+                )
+            }
             Self::TooManyBlurPasses(passes) => {
                 write!(
                     f,
@@ -95,21 +104,29 @@ impl fmt::Display for ParamError {
 
 impl std::error::Error for ParamError {}
 
-/// A finite `f32` no smaller than zero. A negative exponent sends a zero
-/// cosine or intensity to infinity; a negative floor can flip the profile's
-/// sign; NaN or infinity poisons the argmax.
+/// A finite `f32` in `0..=MAX`. A negative exponent sends a zero cosine or
+/// intensity to infinity; a negative floor can flip the profile's sign; NaN or
+/// infinity poisons the argmax. The cap keeps the profile finite: the log
+/// intensity of any finite `f32` is at most 88.7, and `88.7^8 * (8 + 1)` is
+/// about 3e16, far below `f32::MAX`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "f32", into = "f32")]
 pub struct NonNegative(f32);
 
 impl NonNegative {
-    /// `value` when finite and at least zero.
+    /// Largest accepted value.
+    pub const MAX: f32 = 8.0;
+
+    /// `value` when finite and in `0..=MAX`.
     pub fn new(value: f32) -> Result<Self, ParamError> {
         if !value.is_finite() {
             return Err(ParamError::NotFinite(value));
         }
         if value < 0.0 {
             return Err(ParamError::Negative(value));
+        }
+        if value > Self::MAX {
+            return Err(ParamError::TooLarge(value));
         }
         Ok(Self(value))
     }
@@ -118,6 +135,7 @@ impl NonNegative {
     const fn new_const(value: f32) -> Self {
         assert!(value.is_finite());
         assert!(value >= 0.0);
+        assert!(value <= Self::MAX);
         Self(value)
     }
 
@@ -203,9 +221,14 @@ mod tests {
     }
 
     #[test]
-    fn non_negative_accepts_zero_and_finite_values_and_refuses_the_rest() {
+    fn non_negative_accepts_zero_through_max_and_refuses_the_rest() {
         assert_eq!(NonNegative::new(0.0).map(NonNegative::get), Ok(0.0));
-        assert_eq!(NonNegative::new(1e30).map(NonNegative::get), Ok(1e30));
+        assert_eq!(
+            NonNegative::new(NonNegative::MAX).map(NonNegative::get),
+            Ok(NonNegative::MAX)
+        );
+        assert_eq!(NonNegative::new(8.001), Err(ParamError::TooLarge(8.001)));
+        assert_eq!(NonNegative::new(50.0), Err(ParamError::TooLarge(50.0)));
         assert_eq!(NonNegative::new(-1e-6), Err(ParamError::Negative(-1e-6)));
         assert_eq!(
             NonNegative::new(f32::INFINITY),

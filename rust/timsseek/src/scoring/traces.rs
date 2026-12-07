@@ -694,6 +694,30 @@ mod tests {
         assert_eq!(reused.scribe_profile(), fresh.scribe_profile());
     }
 
+    /// The largest accepted knobs keep the apex profile finite even at the
+    /// largest intensity an `f32` holds.
+    #[test]
+    fn largest_profile_knobs_keep_the_profile_finite() {
+        use crate::scoring::params::NonNegative;
+        let max = NonNegative::new(NonNegative::MAX).unwrap();
+        let spec = TraceSpec {
+            smoothing: Smoothing::Off,
+            profile: ProfileParams {
+                cos_pow: max,
+                i_exp: max,
+                s_ratio: max,
+                ..ProfileParams::default()
+            },
+        };
+        let huge = extraction(&[1.0, f32::MAX, 1.0, f32::MAX / 2.0, 1.0], &[0.0; 5]);
+        let mut buffers = TraceBuffers::new(spec, 5, 1);
+        let filled = buffers.fill(&huge);
+        let profile = filled.traces().apex_profile();
+        assert_eq!(profile.len(), 5);
+        assert!(profile.iter().all(|v| v.is_finite()), "{profile:?}");
+        assert!(profile.iter().any(|v| *v > 0.0), "{profile:?}");
+    }
+
     fn argmax_of(values: &[f32]) -> usize {
         crate::scoring::apex_dsp::argmax(values)
     }

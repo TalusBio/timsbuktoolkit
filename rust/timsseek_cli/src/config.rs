@@ -729,7 +729,7 @@ rt = "Unrestricted"
     fn scoring_main_fields_are_validated_at_load() {
         let parse = |scoring: &str| Config::parse(&with_keys("", scoring), ConfigFormat::Toml);
         for field in ["cos_pow", "i_exp", "s_ratio"] {
-            for accepted in ["0.0", "0.5", "3.0e30"] {
+            for accepted in ["0.0", "0.5", "8.0"] {
                 let config = parse(&format!("[scoring.main.profile]\n{field} = {accepted}"))
                     .unwrap_or_else(|e| panic!("{field} = {accepted} must load: {e}"));
                 assert_ne!(
@@ -738,7 +738,7 @@ rt = "Unrestricted"
                     "{field} = {accepted}"
                 );
             }
-            for refused in ["-0.001", "nan", "inf", "-inf"] {
+            for refused in ["-0.001", "8.001", "50.0", "nan", "inf", "-inf"] {
                 assert!(
                     parse(&format!("[scoring.main.profile]\n{field} = {refused}")).is_err(),
                     "{field} = {refused} must not load"
