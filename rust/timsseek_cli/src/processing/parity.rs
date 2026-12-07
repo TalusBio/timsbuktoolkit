@@ -500,7 +500,7 @@ fn library_chain(run: &SyntheticRun) -> Vec<(&'static str, String, Vec<usize>)> 
     let slots_tsv = slot_outcomes(library, &flats, &traces, &skips);
     let scored_tsv = scored_rows(library, &slots, &scored);
 
-    let competed = target_decoy_compete(scored, library, None);
+    let competed = timsseek::scoring::competition::compete(scored, library, ());
     let winners_tsv = winners(library, &slots, &competed);
 
     let mut ordered = competed.clone();

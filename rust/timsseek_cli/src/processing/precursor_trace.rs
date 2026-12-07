@@ -238,6 +238,23 @@ pub(super) struct PrecursorTrace<'a> {
     downstream: HashMap<ScoredKey, Downstream>,
 }
 
+/// Competition outcomes land on the traced rows they decide.
+impl timsseek::scoring::competition::CompetitionEvents for PrecursorTrace<'_> {
+    fn duplicate(&mut self, loser: &ScoringFields, kept: &ScoringFields) {
+        self.dropped(loser, kept, true);
+    }
+
+    fn won(&mut self, winner: &ScoringFields) {
+        if let Some(row) = self.downstream(winner) {
+            row.phase4 = Phase4::Won;
+        }
+    }
+
+    fn lost(&mut self, loser: &ScoringFields, winner: &ScoringFields) {
+        self.dropped(loser, winner, false);
+    }
+}
+
 impl<'a> PrecursorTrace<'a> {
     pub(super) fn new(selection: &'a TraceSelection) -> Self {
         let phase3 = selection
@@ -268,12 +285,7 @@ impl<'a> PrecursorTrace<'a> {
             .get_mut(&(id.row, id.is_target, id.precursor_mz.to_bits()))
     }
 
-    pub(super) fn dropped(
-        &mut self,
-        loser: &ScoringFields,
-        winner: &ScoringFields,
-        deduplicated: bool,
-    ) {
+    fn dropped(&mut self, loser: &ScoringFields, winner: &ScoringFields, deduplicated: bool) {
         if let Some(row) = self.downstream(loser) {
             let winner = Winner {
                 row: winner.identity.row,
@@ -286,12 +298,6 @@ impl<'a> PrecursorTrace<'a> {
             } else {
                 Phase4::Lost(winner)
             };
-        }
-    }
-
-    pub(super) fn won(&mut self, winner: &ScoringFields) {
-        if let Some(row) = self.downstream(winner) {
-            row.phase4 = Phase4::Won;
         }
     }
 
@@ -802,7 +808,7 @@ mod tests {
                 ScoredCandidate::new(scoring)
             })
             .collect();
-        let competed = super::super::target_decoy_compete(candidates, &library, Some(&mut trace));
+        let competed = timsseek::scoring::competition::compete(candidates, &library, &mut trace);
         let [winner] = competed.as_slice() else {
             panic!("expected one competition winner");
         };

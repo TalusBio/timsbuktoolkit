@@ -2,6 +2,7 @@ mod accumulator;
 pub(crate) mod apex_dsp;
 pub mod apex_finding;
 pub mod blocks;
+pub mod competition;
 mod denoise;
 pub mod extraction;
 pub mod offsets;
