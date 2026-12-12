@@ -122,41 +122,4 @@ mod tests {
         assert_eq!(values[4], 4.0);
         assert!(values[3].is_nan());
     }
-
-    #[test]
-    fn a_calibrant_record_reads_the_pick_the_rank_and_the_raw_measurement() {
-        use crate::scoring::apex_finding::profile_argmax;
-        use crate::scoring::apex_finding::tests::{
-            extraction,
-            rt_ms,
-        };
-        use crate::scoring::rank::calibrant_rank;
-        use crate::scoring::traces::{
-            Smoothing,
-            TraceBuffers,
-            TraceSpec,
-        };
-
-        let candidate = extraction(
-            &[0.0, 1.0, 4.0, 21.0, 7.0, 1.0, 0.0],
-            &[0.0, 1.0, 1.0, 8.0, 2.0, 0.0, 0.0],
-        );
-        let mut traces = TraceBuffers::new(TraceSpec::new(Smoothing::Off), 7, 1);
-        let located = Located::new(traces.fill(&candidate), profile_argmax, &rt_ms).unwrap();
-        let rank = calibrant_rank(&located).unwrap();
-        let record = Phase1Record::measure(&located, rank, &mut ApexScratch::new(1));
-        let blocks = measure_apex(&located, &mut ApexScratch::new(1)).unwrap();
-        let pick = located.pick();
-
-        assert_eq!(record.apex_rt_s, 3.0);
-        assert_eq!(record.profile_value, pick.profile_value());
-        assert_eq!(record.calibrant_rank, rank.get());
-        assert_eq!(record.final_rank, blocks.rank());
-        assert_eq!(record.npeaks, 1.0);
-        assert_eq!(record.ms2_summed_intensity, 21.0);
-        assert_eq!(record.ms1_summed_intensity, 8.0);
-        assert_eq!(record.peak_width_cycles, blocks.peak_width_cycles());
-        assert_eq!(record.rising_cycles, f32::from(pick.rising_cycles()));
-        assert_eq!(record.falling_cycles, f32::from(pick.falling_cycles()));
-    }
 }

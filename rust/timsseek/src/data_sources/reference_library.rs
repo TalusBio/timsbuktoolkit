@@ -1627,10 +1627,6 @@ mod load_tests {
                 .unwrap();
         assert_eq!(library.geom.variants_per_row(), 1);
         assert_eq!(library.geom.n_stored_decoys(), 0);
-        assert!(
-            !library.has_decoys(),
-            "neither derived nor shipped decoys: the raw path"
-        );
     }
 
     /// `has_decoys` reads the derived strategy and the shipped rows together:

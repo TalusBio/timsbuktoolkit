@@ -58,7 +58,7 @@ impl RankScore {
     /// # Panics
     ///
     /// Panics if `value` is not finite.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn for_tests(value: f32) -> Self {
         Self::new(value).expect("test rank score is finite")
     }

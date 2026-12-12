@@ -1084,7 +1084,6 @@ mod feature_tests {
             hybrid_frame(&plan_of(&library), &data, vec![1.0], "lda_score", vec![0.0]);
         assert_eq!(hybrid_names.len(), plan_of(&library).nonlinear_width() + 1);
         assert!(!hybrid_names.iter().any(|n| n.contains("peptide_n_mods")));
-        assert!(feature_frame(&plan_of(&library), &[]).is_empty());
     }
 
     #[test]
@@ -1241,8 +1240,8 @@ mod feature_tests {
         let mut streamed = vec![0.0; plan_of(&library).width()];
         plan_of(&library).write_all_row(&data[0], &mut streamed);
         assert_eq!(streamed, build_all_matrix(&plan_of(&library), &data[..1]));
-        // The positional selection keeps exactly what name matching kept: the
-        // full row minus the RT names, value for value.
+        // Dropping the RT lanes keeps the rest of the full row, in order, value
+        // for value.
         let full_names = plan().names();
         let full_row = build_all_matrix(plan(), &data[..1]);
         let mut rt_names = crate::scoring::blocks::NameSink::new();

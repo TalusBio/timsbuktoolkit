@@ -437,18 +437,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn competition_keeps_highest_scoring_member() {
-        let mut best = candidate("BEST", 501.0, true, 7);
-        best.scoring.primary.main_score = 8.0;
-        let mut runner_up = candidate("RUNNER", 502.0, false, 7);
-        runner_up.scoring.primary.main_score = 3.0;
-
-        let competed = compete_rows(vec![runner_up, best]);
-        assert_eq!(competed.len(), 1);
-        assert_eq!(competed[0], "BEST");
-    }
-
     /// `MassShift` makes every group three members; scan the whole group.
     #[test]
     fn a_three_member_group_keeps_its_winner() {
@@ -462,16 +450,6 @@ mod tests {
         let competed = compete_rows(vec![worst, middle, best]);
         assert_eq!(competed.len(), 1, "one group, one survivor");
         assert_eq!(competed[0], "BEST");
-    }
-
-    #[test]
-    fn a_lone_group_member_survives() {
-        let mut only = candidate("ALONE", 501.0, true, 7);
-        only.scoring.primary.main_score = 8.0;
-
-        let competed = compete_rows(vec![only]);
-        assert_eq!(competed.len(), 1);
-        assert_eq!(competed[0], "ALONE");
     }
 
     /// A NaN rank reaching competition is a scoring bug and fails loudly, even

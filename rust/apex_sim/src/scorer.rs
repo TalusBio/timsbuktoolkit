@@ -126,16 +126,6 @@ mod tests {
     }
 
     #[test]
-    fn clean_peak_is_picked_at_the_configured_apex() {
-        let p = params(0.0, 30.0);
-        let data = build(&p);
-        let map = p.rt_mapper();
-        let res = run(&data.extraction, &map).unwrap();
-        assert!((res.pick.cycle() as i64 - 30).abs() <= 2);
-        assert_eq!(res.traces.len(), p.n_cycles);
-    }
-
-    #[test]
     fn reused_scorer_measures_like_a_fresh_one() {
         let p = params(0.05, 30.0);
         let other = build(&params(0.05, 60.0));

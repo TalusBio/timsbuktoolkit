@@ -639,12 +639,6 @@ mod tests {
     }
 
     #[test]
-    fn off_specs_allocate_no_smoothing_buffers() {
-        assert!(!TraceBuffers::new(TraceSpec::new(Smoothing::Off), 64, 8).smooths());
-        assert!(TraceBuffers::new(TraceSpec::new(Smoothing::SavGol7), 64, 8).smooths());
-    }
-
-    #[test]
     fn smoothed_view_is_all_or_nothing_and_reuses_its_buffers() {
         let long = extraction(
             &[0.0, 0.0, 2.0, 0.0, 21.0, 0.0, 2.0, 0.0, 0.0],

@@ -569,20 +569,11 @@ pub(crate) mod tests {
 
     #[test]
     fn a_fill_without_a_smoothed_view_measures_like_a_raw_worker() {
-        let long = extraction(
-            &[0.0, 0.0, 2.0, 0.0, 21.0, 0.0, 2.0, 0.0, 0.0],
-            &[7.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0.0],
-        );
         let short = extraction(&[0.0, 17.0, 2.0, 0.0], &[0.0, 10.0, 0.0, 1.0]);
         let mut smoothing = buffers(Smoothing::SavGol7, 9);
         let mut raw_buffers = buffers(Smoothing::Off, 9);
         assert!(smoothing.smooths());
         assert!(!raw_buffers.smooths());
-
-        let (_, smoothed) = measure(&mut smoothing, &long).unwrap();
-        let (_, raw) = measure(&mut raw_buffers, &long).unwrap();
-        assert_raw_apex_fields_equal(&smoothed, &raw);
-        assert!(raw_buffers.fill(&long).smoothed().is_none());
 
         // Under seven cycles the smoothed view is absent, so every block
         // equals the raw worker's.

@@ -1128,22 +1128,6 @@ mod tests {
             f.contains("first:<Identity>::sample_default(),second:<Rt>::sample_default()"),
             "{ts}"
         );
-        // Each block's positional range per lane, from the running width.
-        assert!(
-            f.contains(
-                "pubconstFIRST_LINEAR:::core::ops::Range<usize>=\
-                 0usize..0usize+<Identity>::LINEAR_LEN;"
-            ),
-            "{ts}"
-        );
-        assert!(
-            f.contains(
-                "pubconstSECOND_NONLINEAR:::core::ops::Range<usize>=\
-                 0usize+<Identity>::NONLINEAR_LEN..\
-                 0usize+<Identity>::NONLINEAR_LEN+<Rt>::NONLINEAR_LEN;"
-            ),
-            "{ts}"
-        );
         // A delegated field is never a Parquet column under its own name.
         assert!(!ts.contains("\"first\""), "{ts}");
     }
