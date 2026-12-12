@@ -300,52 +300,6 @@ impl<I: ScorerQueriable> BatchScorer<'_, I> {
     }
 }
 
-/// Test seam: one batch of every gated slot, rescored on demand with the
-/// same workers, so a test can warm them and then measure one pass.
-#[cfg(feature = "test-support")]
-pub(crate) struct GatedBatch<'a, I: ScorerQueriable> {
-    batches: BatchScorer<'a, I>,
-    gated: Vec<FlatIdx>,
-}
-
-#[cfg(feature = "test-support")]
-impl<'a, I: ScorerQueriable> GatedBatch<'a, I> {
-    /// Gates `library`'s slots in their arena order, counting into `timings`.
-    pub(crate) fn new(
-        scorer: &'a Scorer<I>,
-        library: &'a ReferenceLibrary,
-        bounds: &'a QueryBounds,
-        config: &CalibrationConfig,
-        timings: &mut PrescoreTimings,
-    ) -> Self {
-        let gated = gate(
-            scorer,
-            library,
-            library.geometry().flats().collect(),
-            timings,
-        );
-        let batches = BatchScorer {
-            scorer,
-            library,
-            bounds,
-            capacity_per_band: capacity_per_rt_band(config),
-            library_rt_range: library.rt_range(),
-            workers: BlockWorkers::new(),
-            dump: None,
-        };
-        Self { batches, gated }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.gated.len()
-    }
-
-    /// Scores every gated slot as one batch; returns how many it kept.
-    pub(crate) fn score(&mut self, timings: &mut PrescoreTimings) -> usize {
-        self.batches.score(&self.gated, timings).iter().count()
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

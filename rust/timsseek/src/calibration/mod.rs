@@ -26,8 +26,6 @@ mod top_n;
 
 pub use link::RtLink;
 pub use measure::calibrate;
-#[cfg(feature = "test-support")]
-pub(crate) use selection::GatedBatch;
 pub use selection::{
     Aborted,
     CalibrantInputs,

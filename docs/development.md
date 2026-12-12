@@ -58,8 +58,7 @@ back to broad bounds),
 diagnostics, `calibration.json`), `ml` (rescoring: `rescore_with` is the one entry, owning the canonical sort
 and seeded fold shuffle before the private model bodies; cross-validation,
 q-values),
-`fragment_mass` and `isotopes` (isotope envelopes), `test_support` (synthetic
-run and kernel seams for the stage-split parity suite; feature `test-support`).
+`fragment_mass` and `isotopes` (isotope envelopes).
 
 ## Library inputs
 

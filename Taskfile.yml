@@ -76,11 +76,6 @@ tasks:
     cmds:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo check -p timsseek_cli --no-default-features --features instrumentation --all-targets
 
-  # Kernel benches against the recorded baseline (rewrite it with KERNEL_BENCH_WRITE).
-  bench:kernels:
-    cmds:
-      - KERNEL_BENCH_BASELINE={{.ROOT_DIR}}/rust/timsseek/benches/kernels_baseline.tsv cargo bench -p timsseek --features test-support --bench kernels
-
   fmt:
     cmds:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo +nightly fmt --all --verbose

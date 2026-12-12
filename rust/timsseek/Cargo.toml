@@ -47,17 +47,10 @@ instrumentation = []
 # Not defaulted here (see timsseek_cli) so `--no-default-features` stays lean.
 mzdata = ["timsquery/mzdata", "timscentroid/mzdata"]
 # `RankScore::for_tests`, for tests in other crates that need a calibrant
-# candidate without a scorer, and `test_support` (the synthetic run and kernel
-# seams the kernel benches run on). Dev-only, so a shipped build carries
-# neither.
+# candidate without a scorer. Dev-only, so a shipped build cannot mint one.
 test-support = []
 
 [lib]
-
-[[bench]]
-name = "kernels"
-harness = false
-required-features = ["test-support"]
 
 [lints]
 workspace = true
