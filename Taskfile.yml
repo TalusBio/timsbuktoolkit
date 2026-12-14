@@ -21,6 +21,7 @@ tasks:
       - task: test:cli-and-sim
       - task: test:calibration
       - task: check:dashboards
+      - task: check:instrumentation
       - task: doc
       - task: license_check
 
@@ -68,6 +69,12 @@ tasks:
     cmds:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo check -p timsseek_cli --features dashboard --all-targets
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo check --verbose -p timsseek_cli --features calib-dashboard --all-targets
+
+  # `instrumentation` is opt-in and only works without rayon (see
+  # docs/development.md), so no other leg compiles its call sites.
+  check:instrumentation:
+    cmds:
+      - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo check -p timsseek_cli --no-default-features --features instrumentation --all-targets
 
   fmt:
     cmds:

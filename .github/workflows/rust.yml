@@ -68,6 +68,8 @@ jobs:
       # Opt-in, so these call sites compile under no other leg.
       - name: Type-check dashboard features
         run: task check:dashboards
+      - name: Type-check instrumentation feature
+        run: task check:instrumentation
 
   rust-tests:
     runs-on: ubuntu-latest
