@@ -499,6 +499,9 @@ fn mz_hull(scheme: &QuadrupoleIsolationScheme) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
     use timscentroid::indexing::{
         IndexedPeak,
         IndexedPeakGroup,
@@ -507,11 +510,29 @@ mod tests {
 
     use super::*;
 
-    /// A rescored run reports each count by target and decoy, so a reader
-    /// can tell an empty run from one whose targets all lost competition.
     #[test]
-    fn rescored_counts_split_targets_and_decoys() {
+    fn fixed_reports_serialize_all_counts_skips_and_timings() {
         let report = PipelineReport {
+            load_index_ms: 11,
+            phase1_prescore_ms: 12,
+            phase1_detail: timsseek::scoring::PrescoreTimings {
+                extraction: Duration::from_micros(13_999),
+                scoring: Duration::from_millis(14),
+                n_passed_filter: 19,
+                n_scored: 17,
+                skips: SkipCounts {
+                    no_observed_signal: 2,
+                    ..SkipCounts::default()
+                },
+            },
+            phase2_calibration_ms: 15,
+            phase3_extraction_thread_ms: 16,
+            phase3_scoring_thread_ms: 17,
+            phase3_spectral_query_thread_ms: 18,
+            phase3_assembly_thread_ms: 19,
+            phase4_competition_ms: 20,
+            phase5_rescore_ms: 21,
+            phase6_output_ms: 22,
             total_scored: 9,
             total_after_competition: 5,
             scored: TargetDecoyCounts {
@@ -527,26 +548,152 @@ mod tests {
                 decoys: 1,
             },
             targets_at_1pct_qval: 1,
+            targets_at_5pct_qval: 2,
+            targets_at_10pct_qval: 3,
+            phase3_skips: SkipCounts {
+                precursor_out_of_fragmented_range: 3,
+                ..SkipCounts::default()
+            },
+            dropped_cycles: [DroppedCycle {
+                first_frame: 7,
+                rt_seconds: 0.25,
+                has_ms1: true,
+                window_groups_present: 1,
+                window_groups_expected: 2,
+            }]
+            .into(),
             ..PipelineReport::default()
         };
-        let outcome = serde_json::to_value(Outcome::of(&report)).unwrap();
-        assert_eq!(outcome["score_kind"], "rescored");
-        assert_eq!(
-            outcome["counts"],
-            serde_json::json!({
-                "phase1_passed_filter": 0,
-                "phase1_scored": 0,
-                "targets_scored": 5,
-                "decoys_scored": 4,
-                "targets_after_competition": 3,
-                "decoys_after_competition": 2,
-                "targets_written": 2,
-                "decoys_written": 1,
-                "targets_at_1pct_qval": 1,
-                "targets_at_5pct_qval": 0,
-                "targets_at_10pct_qval": 0,
-            })
+        let phase3_timing = json!({
+            "load_index": 11,
+            "phase3_extraction_thread": 16,
+            "phase3_scoring_thread": 17,
+            "phase3_spectral_query_thread": 18,
+            "phase3_assembly_thread": 19
+        });
+        assert_summary(
+            &report,
+            json!({
+                "score_kind": "rescored",
+                "counts": {
+                    "phase1_passed_filter": 19, "phase1_scored": 17,
+                    "targets_scored": 5, "decoys_scored": 4,
+                    "targets_after_competition": 3, "decoys_after_competition": 2,
+                    "targets_written": 2, "decoys_written": 1,
+                    "targets_at_1pct_qval": 1, "targets_at_5pct_qval": 2, "targets_at_10pct_qval": 3
+                },
+                "skips": {"phase1": expected_skips(0, 2), "phase3": expected_skips(3, 0)},
+                "timings_ms": {
+                    "load_index": 11,
+                    "phase1_prescore": 12,
+                    "phase1_extraction_thread": 13,
+                    "phase1_scoring_thread": 14,
+                    "phase2_calibration": 15,
+                    "phase3_extraction_thread": 16,
+                    "phase3_scoring_thread": 17,
+                    "phase3_spectral_query_thread": 18,
+                    "phase3_assembly_thread": 19,
+                    "phase4_competition": 20,
+                    "phase5_rescore": 21,
+                    "phase6_output": 22
+                }
+            }),
         );
+
+        let raw = PipelineReport {
+            raw_scores: true,
+            total_after_competition: 0,
+            competed: TargetDecoyCounts::default(),
+            written: report.scored,
+            ..report
+        };
+        assert_summary(
+            &raw,
+            json!({
+                "score_kind": "raw",
+                "counts": {
+                    "targets_scored": 5, "decoys_scored": 4,
+                    "targets_written": 5, "decoys_written": 4
+                },
+                "skips": {"phase3": expected_skips(3, 0)},
+                "timings_ms": phase3_timing
+            }),
+        );
+    }
+
+    fn assert_summary(report: &PipelineReport, outcome: serde_json::Value) {
+        const LIBRARY_FINGERPRINT: &str =
+            "c47caf1bb40192a98f75917c4112476ac7251b8bc50541555f269f306478de8e";
+        const ENTRY_KEY_FINGERPRINT: &str =
+            "eabe5da3cbb2d11cfc888345800d2c71556b344b2cde0598effc0c25e137225a";
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../timsquery/tests/mzspeclib_files/minimal_predicted_decoy.mzspeclib.txt");
+        let policy = timsseek::LoadPolicy {
+            decoys: timsseek::DecoyPolicy::Never,
+            precursor: PrecursorFilter::Within((400.0, 600.0).try_into().unwrap()),
+            ..timsseek::LoadPolicy::default()
+        };
+        let library = ReferenceLibrary::from_file(&path, policy).unwrap();
+        let stamp =
+            LibraryStamp::new(Some("library.mzspeclib.txt".into()), policy, &library).unwrap();
+        let input = RunInput {
+            run_name: "fixture",
+            input_uri: "fixture.idx",
+            input_checksum: &InputChecksum::Index("index-digest".into()),
+            config_hash: "config-digest",
+            library: &stamp,
+        };
+        let index = overlapping_dia([[true; 4]; 2]);
+        let dir = tempfile::tempdir().unwrap();
+        input.write(&index, report, dir.path()).unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("summary.json")).unwrap())
+                .unwrap();
+
+        let mut expected = json!({
+            "run_name": "fixture",
+            "input_uri": "fixture.idx",
+            "input_checksum": "index-digest",
+            "input_checksum_kind": "index",
+            "acquisition_kind": "DIA",
+            "faims_present": false,
+            "cycle_count": 4,
+            "rt_range_seconds": [0.1, 0.4],
+            "dropped_cycles": [{
+                "first_frame": 7, "rt_seconds": 0.25, "has_ms1": true,
+                "window_groups_present": 1, "window_groups_expected": 2
+            }],
+            "timsseek_version": env!("CARGO_PKG_VERSION"),
+            "timsseek_git_sha": option_env!("TIMSSEEK_GIT_SHA"),
+            "config_hash": "config-digest",
+            "library_uri": "library.mzspeclib.txt",
+            "load_policy": {"decoys": "never", "unannotated": "keep"},
+            "precursor_mz_range": [400.0, 600.0],
+            "library_fingerprint": LIBRARY_FINGERPRINT,
+            "entry_key_fingerprint": ENTRY_KEY_FINGERPRINT,
+            "key_source": {"kind": "spectrum_keys", "count": 2}
+        });
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(outcome.as_object().unwrap().clone());
+        assert_eq!(actual, expected);
+    }
+
+    fn expected_skips(outside_range: u32, no_signal: u32) -> serde_json::Value {
+        json!({
+            "precursor_out_of_fragmented_range": outside_range,
+            "retention_time_out_of_bounds": 0,
+            "no_expected_fragments": 0,
+            "fragments_outside_scan_range": 0,
+            "no_observed_signal": no_signal,
+            "apex_empty_data": 0,
+            "apex_insufficient_data": 0,
+            "apex_non_finite_score": 0,
+            "finalize_error": 0,
+            "invariant_violation": 0
+        })
     }
 
     /// A DIA run without mobility: one MS2 window group per row of `presence`,

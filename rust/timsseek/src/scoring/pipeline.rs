@@ -864,11 +864,13 @@ mod tests {
     /// Library rows below, inside, straddling and above the 440-560 window.
     fn precursor_spread_lib() -> ReferenceLibrary {
         let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
-        let frags = [
-            (IonAnnot::try_from("y3").unwrap(), 300.0),
-            (IonAnnot::try_from("y8").unwrap(), 800.0),
-        ];
         for precursor_mz in [300.0, 439.5, 450.0, 500.0, 559.9, 600.0, 900.0] {
+            // The 450 m/z precursor is admitted, but has neither observed fragment.
+            let fragment_mz = if precursor_mz == 450.0 { 320.0 } else { 300.0 };
+            let frags = [
+                (IonAnnot::try_from("y3").unwrap(), fragment_mz),
+                (IonAnnot::try_from("y8").unwrap(), 800.0),
+            ];
             geom.push_row(Row {
                 precursor_mz,
                 charge: 2,
@@ -895,28 +897,46 @@ mod tests {
         let scorer = one_window_scorer();
         let lib = precursor_spread_lib();
         let in_range = scorer.count_in_fragmented_range(&lib);
-        // The fixture must exercise both sides of the gate.
-        assert!(in_range > 0, "in_range={in_range}");
-        assert!(
-            in_range < lib.len(),
-            "in_range={in_range} len={}",
-            lib.len()
-        );
+        assert_eq!(in_range, 4);
 
         let flats: Vec<_> = lib.geometry().flats().collect();
         let bounds = QueryBounds::broad(
             &timsquery::Tolerance::default(),
             scorer.index.ms1_cycle_mapping(),
         );
-        let (results, _, skips) = scorer
-            .batch_scorer(&lib, &bounds, None, None, None)
-            .score(&flats);
-        let out_of_range = usize::try_from(skips.precursor_out_of_fragmented_range).unwrap();
-        assert_eq!(in_range, lib.len() - out_of_range);
-        assert!(
-            results.len() <= in_range,
-            "results={} in_range={in_range}",
-            results.len()
+        let trace = flats
+            .iter()
+            .map(|&flat| (flat, Mutex::new(Phase3Trace::default())))
+            .collect::<TraceSlots>();
+        for trace in [None, Some(&trace)] {
+            let mut scorer = scorer.batch_scorer(&lib, &bounds, None, trace, None);
+            let mut skips = SkipCounts::default();
+            let results = flats
+                .chunks(2)
+                .flat_map(|batch| {
+                    let (rows, _, batch_skips) = scorer.score(batch);
+                    skips += batch_skips;
+                    rows
+                })
+                .map(|row| row.scoring.identity.precursor_mz)
+                .collect::<Vec<_>>();
+            assert_eq!(skips.precursor_out_of_fragmented_range, 3);
+            assert_eq!(skips.no_observed_signal, 1);
+            assert_eq!(skips.total(), 4);
+            assert_eq!(results, [439.5, 500.0, 559.9]);
+            assert_eq!(
+                in_range,
+                lib.len() - usize::try_from(skips.precursor_out_of_fragmented_range).unwrap()
+            );
+        }
+        let out_of_range = trace[&flats[0]].lock().unwrap();
+        assert_eq!(out_of_range.stage, Phase3Stage::PrecursorRange);
+        assert_eq!(
+            out_of_range.skip,
+            Some(SkipReason::PrecursorOutOfFragmentedRange)
         );
+        let no_signal = trace[&flats[2]].lock().unwrap();
+        assert_eq!(no_signal.stage, Phase3Stage::Extraction);
+        assert_eq!(no_signal.skip, Some(SkipReason::NoObservedSignal));
     }
 }

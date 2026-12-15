@@ -832,6 +832,11 @@ mod tests {
             &rows[2][column("precursor_mz")]
         );
         assert_eq!(&rows[0][column("qvalue")], "");
+        assert_eq!(&rows[0][column("dropped_stage")], "phase4_competition");
+        assert!(
+            rows[0][column("reached_stages")]
+                .ends_with("|phase3_scored|phase4_deduplication|phase4_competition")
+        );
         assert_eq!(&rows[2][column("lost_competition")], "n");
         assert_eq!(&rows[2][column("qvalue")], "0.05");
         assert_eq!(&rows[2][column("dropped_stage")], "phase6_qvalue_filter");

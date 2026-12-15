@@ -1,7 +1,28 @@
-//! A search writes `summary.json` per run, and no `performance_report.json`.
+//! Output contracts for both search modes against the same two-cycle DIA run.
 
+use std::fmt::Write as _;
+use std::fs::{
+    self,
+    File,
+};
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::process::Command;
 
+use parquet::file::reader::{
+    FileReader,
+    SerializedFileReader,
+};
+use parquet::record::{
+    Field,
+    Row,
+};
+use serde_json::{
+    Value,
+    json,
+};
 use sha2::{
     Digest,
     Sha256,
@@ -37,39 +58,18 @@ MS:1003270|proforma peptidoform ion notation=PEPTIDER/2
 350.0\t0.5\ty3/0.0
 ";
 
-/// Decoys off, so the run takes the raw-score path the two-cycle synthetic run
-/// can complete; the summary still carries the full identity and library.
 #[test]
 fn a_search_writes_a_summary_per_run() {
     let dir = tempfile::tempdir().unwrap();
-    let mzml = dir.path().join("synthetic.mzML");
-    let mzml_bytes = synthetic_mzml::synthetic_dia_mzml();
-    std::fs::write(&mzml, &mzml_bytes).unwrap();
+    let trace = "modified\tcharge\nPEPTIDEK\t2\nPEPTIDER\t2\n";
+    let mzml_bytes = write_search_inputs(dir.path(), LIBRARY, trace);
     let library = dir.path().join("summary.mzspeclib.txt");
-    std::fs::write(&library, LIBRARY).unwrap();
+    let mzml = dir.path().join("synthetic.mzML");
     let output = dir.path().join("out");
-
-    let run = Command::new(env!("CARGO_BIN_EXE_timsseek"))
-        .arg("--raw-inputs")
-        .arg(&mzml)
-        .arg("--speclib-uri")
-        .arg(&library)
-        .arg("--output-uri")
-        .arg(&output)
-        .args(["--decoy-strategy", "never"])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&run.stdout),
-        String::from_utf8_lossy(&run.stderr)
-    );
-
-    let sample = output.join("synthetic.mzML");
+    let sample = run_search(dir.path(), &output, "0");
     assert!(!sample.join("performance_report.json").exists());
-    let summary: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(sample.join("summary.json")).unwrap()).unwrap();
+    assert!(!sample.join("calibration.json").exists());
+    let summary = read_json(&sample.join("summary.json"));
     // The sample directory name: an mzML keeps its extension.
     assert_eq!(summary["run_name"], "synthetic.mzML");
     assert_eq!(summary["input_uri"], mzml.to_str().unwrap());
@@ -90,15 +90,13 @@ fn a_search_writes_a_summary_per_run() {
         serde_json::json!({"kind": "spectrum_keys", "count": 2})
     );
     assert_eq!(summary["score_kind"], "raw");
-    let counts = &summary["counts"];
-    assert_eq!(counts["decoys_scored"], 0);
-    assert_eq!(counts["decoys_written"], 0);
-    assert!(counts["targets_scored"].is_u64());
-    assert_eq!(counts["targets_written"], counts["targets_scored"]);
+    assert_eq!(
+        summary["counts"],
+        json!({"targets_scored": 2, "targets_written": 2, "decoys_scored": 0, "decoys_written": 0})
+    );
     assert!(summary["timings_ms"]["load_index"].is_u64());
 
-    let run_report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(output.join("run_report.json")).unwrap()).unwrap();
+    let run_report = read_json(&output.join("run_report.json"));
     let outputs = run_report["files"][0]["outputs"].as_array().unwrap();
     assert!(
         outputs.iter().any(|uri| uri
@@ -107,4 +105,273 @@ fn a_search_writes_a_summary_per_run() {
             .ends_with("synthetic.mzML/summary.json")),
         "{outputs:?}"
     );
+
+    let reader = open_results(&sample, "raw");
+    let rows = reader
+        .get_row_iter(None)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, (sequence, mz)) in rows.iter().zip([("PEPTIDEK", 401.0), ("PEPTIDER", 403.0)]) {
+        assert_eq!(column(row, "sequence"), &Field::Str(sequence.into()));
+        assert_eq!(column(row, "precursor_mz"), &Field::Double(mz));
+        assert_eq!(column(row, "obs_rt_seconds"), &Field::Float(7.8));
+        assert_eq!(column(row, "is_target"), &Field::Bool(true));
+    }
+    assert_trace(
+        &sample,
+        [
+            ("PEPTIDEK", "", "", "|phase6_written"),
+            ("PEPTIDER", "", "", "|phase6_written"),
+        ],
+    );
+}
+
+#[test]
+fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (library, trace) = rescored_fixture();
+    write_search_inputs(dir.path(), &library, &trace);
+    let output = dir.path().join("out");
+    let sample = run_search(dir.path(), &output, "0.125");
+    let summary = read_json(&sample.join("summary.json"));
+    let calibration_path = sample.join("calibration.json");
+    let calibration_bytes = fs::read(&calibration_path).unwrap();
+    let calibration = read_json(&calibration_path);
+    assert_eq!(calibration["version"], "v6");
+    assert_eq!(calibration["n_scored"], 16);
+    assert_eq!(calibration["rt_range_seconds"], json!([6.0, 7.8]));
+    assert_eq!(calibration["fit"], json!({"status": "no_curve"}));
+    assert_eq!(calibration["residuals"]["errors"]["ms2_mz_ppm"]["n"], 96);
+    assert_eq!(
+        calibration["residuals"].get("poisson_gain"),
+        Some(&Value::Null)
+    );
+
+    let populated = open_results(&sample, "rescored");
+    let rows = populated
+        .get_row_iter(None)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    for row in &rows {
+        assert_eq!(column(row, "qvalue"), &Field::Float(0.125));
+        assert_eq!(column(row, "is_target"), &Field::Bool(true));
+    }
+    let mut sequences = rows
+        .iter()
+        .map(|row| {
+            let Field::Str(sequence) = column(row, "sequence") else {
+                panic!("expected a peptide sequence");
+            };
+            sequence.as_str()
+        })
+        .collect::<Vec<_>>();
+    sequences.sort_unstable();
+    assert_eq!(
+        sequences,
+        [
+            "PEPTIDAK", "PEPTIDDK", "PEPTIDEK", "PEPTIDGK", "PEPTIDNK", "PEPTIDPK", "PEPTIDSK",
+            "PEPTIDTK"
+        ]
+    );
+    assert_trace(
+        &sample,
+        [
+            (
+                "PEPTIDAK",
+                "0.125",
+                "",
+                &format!("{SUPERVISED}|phase6_written"),
+            ),
+            ("PEPTIDCK", "0.375", "phase6_qvalue_filter", SUPERVISED),
+        ],
+    );
+    let sample = run_search(dir.path(), &output, "0.1249");
+    let filtered = read_json(&sample.join("summary.json"));
+    assert_rescored_counts(&summary, 8);
+    assert_rescored_counts(&filtered, 0);
+    assert_ne!(summary["config_hash"], filtered["config_hash"]);
+    assert_eq!(fs::read(&calibration_path).unwrap(), calibration_bytes);
+    assert_trace(
+        &sample,
+        [
+            ("PEPTIDAK", "0.125", "phase6_qvalue_filter", SUPERVISED),
+            ("PEPTIDCK", "0.375", "phase6_qvalue_filter", SUPERVISED),
+        ],
+    );
+
+    let empty = open_results(&sample, "rescored");
+    let empty_meta = empty.metadata().file_metadata();
+    let populated_meta = populated.metadata().file_metadata();
+    assert_eq!(empty_meta.num_rows(), 0);
+    assert!(empty.get_row_iter(None).unwrap().next().is_none());
+    assert_eq!(empty_meta.schema_descr(), populated_meta.schema_descr());
+    assert_eq!(
+        empty_meta.key_value_metadata(),
+        populated_meta.key_value_metadata()
+    );
+}
+
+fn assert_rescored_counts(summary: &Value, targets_written: u32) {
+    assert_eq!(summary["score_kind"], "rescored");
+    assert_eq!(
+        summary["counts"],
+        json!({
+            "phase1_passed_filter": 16, "phase1_scored": 16,
+            "targets_scored": 8, "decoys_scored": 8,
+            "targets_after_competition": 8, "decoys_after_competition": 8,
+            "targets_written": targets_written, "decoys_written": 0,
+            "targets_at_1pct_qval": 0, "targets_at_5pct_qval": 0, "targets_at_10pct_qval": 0,
+        })
+    );
+}
+
+fn write_search_inputs(root: &Path, library: &str, trace: &str) -> String {
+    let mzml = synthetic_mzml::synthetic_dia_mzml();
+    fs::write(root.join("synthetic.mzML"), &mzml).unwrap();
+    fs::write(root.join("summary.mzspeclib.txt"), library).unwrap();
+    fs::write(root.join("trace.tsv"), trace).unwrap();
+    let config = include_str!("../assets/default_config.toml")
+        .replace("chunk_size = 20000", "chunk_size = 1");
+    let config = config + "\n[diagnostics]\ntrace_precursors = 'trace.tsv'\n";
+    fs::write(root.join("search.toml"), config).unwrap();
+    mzml
+}
+
+fn run_search(root: &Path, output: &Path, cutoff: &str) -> PathBuf {
+    let run = Command::new(env!("CARGO_BIN_EXE_timsseek"))
+        .current_dir(root)
+        .env("RAYON_NUM_THREADS", "2")
+        .arg("--raw-inputs")
+        .arg(root.join("synthetic.mzML"))
+        .arg("--speclib-uri")
+        .arg(root.join("summary.mzspeclib.txt"))
+        .arg("--output-uri")
+        .arg(output)
+        .args([
+            "--config",
+            "search.toml",
+            "--decoy-strategy",
+            "never",
+            "--rescore-model",
+            "lda",
+        ])
+        .args(["--no-feature-stats", "--overwrite", "--max-qvalue", cutoff])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    output.join("synthetic.mzML")
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn open_results(sample: &Path, mode: &str) -> SerializedFileReader<File> {
+    let reader =
+        SerializedFileReader::new(File::open(sample.join("results.parquet")).unwrap()).unwrap();
+    let metadata = reader.metadata().file_metadata();
+    let key = |name| {
+        metadata
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .find(|key| key.key == name)
+            .and_then(|key| key.value.as_deref())
+    };
+    assert_eq!(key("result_mode"), Some(mode));
+    assert_eq!(key("results_format_version"), Some("6"));
+    let columns = metadata.schema_descr().columns();
+    assert!(columns.iter().any(|column| column.name() == "main_score"));
+    for name in ["qvalue", "discriminant_score"] {
+        assert_eq!(
+            columns.iter().any(|column| column.name() == name),
+            mode == "rescored"
+        );
+    }
+    reader
+}
+
+fn column<'a>(row: &'a Row, name: &str) -> &'a Field {
+    row.get_column_iter()
+        .find(|(column, _)| *column == name)
+        .unwrap()
+        .1
+}
+
+const PHASE3: &str = concat!(
+    "library|phase3_precursor_range|phase3_expected_fragments|phase3_extraction",
+    "|phase3_apex|phase3_finalize|phase3_scored",
+);
+const SUPERVISED: &str =
+    "|phase4_deduplication|phase4_competition|phase5_rescore|phase6_qvalue_filter";
+
+fn assert_trace(sample: &Path, expected: [(&str, &str, &str, &str); 2]) {
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(b'\t')
+        .from_path(sample.join("precursor_trace.tsv"))
+        .unwrap();
+    let headers = reader.headers().unwrap().clone();
+    let column = |name| headers.iter().position(|column| column == name).unwrap();
+    let rows = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(rows.len(), expected.len());
+    for (row, (sequence, qvalue, dropped_stage, stages)) in rows.iter().zip(expected) {
+        assert_eq!(&row[column("modified")], sequence);
+        assert_eq!(&row[column("qvalue")], qvalue, "{sequence}");
+        assert_eq!(&row[column("dropped_stage")], dropped_stage, "{sequence}");
+        assert_eq!(
+            row[column("reached_stages")].strip_prefix(PHASE3),
+            Some(stages),
+            "{sequence}"
+        );
+    }
+}
+
+fn rescored_fixture() -> (String, String) {
+    let mut library = String::with_capacity(6_000);
+    library.push_str(LIBRARY.split_once("<Spectrum=").unwrap().0);
+    // The observed 300:350 peak ratio is 2:1. Within-class variation keeps
+    // the LDA fit usable, while reversing the ratio separates the labels.
+    for (offset, residue) in "ADEGNPSTCFHIKLMQ".chars().enumerate() {
+        let sequence = format!("PEPTID{residue}K");
+        let key = offset + 1;
+        let ratio = 40 + (key % 8) * 2;
+        let (origin, first, second) = if key <= 8 {
+            ("", 100, ratio)
+        } else {
+            (
+                "MS:1003072|spectrum origin type=MS:1003195|unnatural peptidoform decoy spectrum\n",
+                ratio,
+                100,
+            )
+        };
+        writeln!(
+            library,
+            "\
+<Spectrum={key}>
+MS:1003061|library spectrum name={sequence}
+{origin}MS:1000041|charge state=2
+MS:1000744|selected ion m/z=401.0
+MS:1003059|number of peaks=2
+<Analyte=1>
+MS:1003270|proforma peptidoform ion notation={sequence}/2
+<Peaks>
+300.0\t{first}\tb2/0.0
+350.0\t{second}\ty3/0.0
+"
+        )
+        .unwrap();
+    }
+    (
+        library,
+        "modified\tcharge\nPEPTIDAK\t2\nPEPTIDCK\t2\n".into(),
+    )
 }

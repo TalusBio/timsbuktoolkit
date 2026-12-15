@@ -8147,6 +8147,7 @@ dependencies = [
  "mimalloc",
  "msspeculator-core",
  "msspeculator-inference",
+ "parquet 59.3.3",
  "rayon",
  "regex",
  "rescore_dash",
