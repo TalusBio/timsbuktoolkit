@@ -37,10 +37,9 @@ use timsseek::scoring::{
 use crate::artifacts::SUMMARY_JSON;
 use crate::library_fingerprint::LibraryFingerprint;
 
-/// The library a run searched, stamped once per load: a reload under a wider
-/// precursor filter is a different library and gets its own stamp.
+/// The fingerprint and load policy for the library a run searched.
 #[derive(Debug, Serialize)]
-pub(crate) struct LibraryStamp {
+pub(crate) struct LibraryProvenance {
     /// `None` for a library predicted in memory, which has no file.
     library_uri: Option<String>,
     load_policy: timsseek::LoadPolicy,
@@ -51,7 +50,7 @@ pub(crate) struct LibraryStamp {
     fingerprint: LibraryFingerprint,
 }
 
-impl LibraryStamp {
+impl LibraryProvenance {
     /// # Errors
     /// A row that fails to serialize into the fingerprint.
     pub(crate) fn new(
@@ -77,7 +76,7 @@ pub(crate) struct RunInput<'a> {
     pub run_name: &'a str,
     pub input_uri: &'a str,
     pub input_checksum: &'a InputChecksum,
-    pub library: &'a LibraryStamp,
+    pub library_provenance: &'a LibraryProvenance,
     pub config_hash: &'a str,
 }
 
@@ -123,7 +122,7 @@ impl RunInput<'_> {
             timsseek_version: env!("CARGO_PKG_VERSION"),
             timsseek_git_sha: option_env!("TIMSSEEK_GIT_SHA"),
             config_hash: self.config_hash,
-            library: self.library,
+            library_provenance: self.library_provenance,
             outcome: Outcome::of(report),
         };
         let path = output_dir.join(SUMMARY_JSON);
@@ -155,7 +154,7 @@ struct RunSummary<'a> {
     timsseek_git_sha: Option<&'static str>,
     config_hash: &'a str,
     #[serde(flatten)]
-    library: &'a LibraryStamp,
+    library_provenance: &'a LibraryProvenance,
     #[serde(flatten)]
     outcome: Outcome<'a>,
 }
@@ -635,14 +634,14 @@ mod tests {
             ..timsseek::LoadPolicy::default()
         };
         let library = ReferenceLibrary::from_file(&path, policy).unwrap();
-        let stamp =
-            LibraryStamp::new(Some("library.mzspeclib.txt".into()), policy, &library).unwrap();
+        let library_provenance =
+            LibraryProvenance::new(Some("library.mzspeclib.txt".into()), policy, &library).unwrap();
         let input = RunInput {
             run_name: "fixture",
             input_uri: "fixture.idx",
             input_checksum: &InputChecksum::Index("index-digest".into()),
             config_hash: "config-digest",
-            library: &stamp,
+            library_provenance: &library_provenance,
         };
         let index = overlapping_dia([[true; 4]; 2]);
         let dir = tempfile::tempdir().unwrap();

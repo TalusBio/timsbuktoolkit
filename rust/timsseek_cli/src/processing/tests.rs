@@ -25,6 +25,10 @@ use timsquery::models::{
     TargetColumnsBuilder,
 };
 use timsquery::serde::TargetTable;
+use timsquery::{
+    IndexedTimstofPeaks,
+    Tolerance,
+};
 use timsseek::models::DecoyPolicy;
 
 fn scorer() -> Scorer<IndexedTimstofPeaks> {

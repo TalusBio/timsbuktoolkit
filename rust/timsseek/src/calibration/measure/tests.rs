@@ -140,7 +140,7 @@ fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
         frag_intens: Some(vec![1.0, 1.0]),
     })
     .unwrap();
-    let pipeline = Scorer {
+    let scorer = Scorer {
         index: TestIndex {
             rt: timscentroid::rt_mapping::CycleToRTMapping::new(
                 (0..=20).map(|cycle| cycle * 1000).collect(),
@@ -157,28 +157,28 @@ fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
         fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
         scoring: crate::scoring::params::ScoringParams::default(),
     };
-    (library, pipeline)
+    (library, scorer)
 }
 
-fn broad_bounds(pipeline: &Scorer<TestIndex>) -> QueryBounds {
+fn broad_bounds(scorer: &Scorer<TestIndex>) -> QueryBounds {
     use crate::traits::MappableRTCycles;
     QueryBounds::broad(
         &timsquery::Tolerance::default(),
-        pipeline.index.ms1_cycle_mapping(),
+        scorer.index.ms1_cycle_mapping(),
     )
 }
 
 #[test]
 fn calibrant_top_n_prefers_higher_lazyscore_over_higher_apex_profile() {
-    let (library, pipeline) = flat_and_spike_candidates();
+    let (library, scorer) = flat_and_spike_candidates();
     let mut flats = library.geometry().flats();
     let broad = flats.next().unwrap();
     let narrow = flats.next().unwrap();
-    let bounds = broad_bounds(&pipeline);
+    let bounds = broad_bounds(&scorer);
     let mut worker = CalibrantWorker::new(21, false);
     let mut timings = PrescoreTimings::default();
     let mut pick = |flat| {
-        pipeline
+        scorer
             .prescore_within(
                 &library.item_at(flat),
                 &bounds,
@@ -191,7 +191,7 @@ fn calibrant_top_n_prefers_higher_lazyscore_over_higher_apex_profile() {
     };
     assert!(pick(broad).profile_value() > pick(narrow).profile_value());
 
-    let candidates = score_slots(&pipeline, &library, &bounds, vec![broad, narrow], None);
+    let candidates = score_slots(&scorer, &library, &bounds, vec![broad, narrow], None);
     assert_eq!(candidates.len(), 2);
     let mut heap = CalibrantTopN::new(1);
     for candidate in candidates {
@@ -215,10 +215,10 @@ fn calibrant_dump_writes_one_row_per_candidate() {
         Phase1Dump::create(&path).is_err(),
         "an existing dump is not overwritten"
     );
-    let (library, pipeline) = flat_and_spike_candidates();
+    let (library, scorer) = flat_and_spike_candidates();
     let flats: Vec<_> = library.geometry().flats().collect();
-    let bounds = broad_bounds(&pipeline);
-    let kept = score_slots(&pipeline, &library, &bounds, flats, Some(&dump));
+    let bounds = broad_bounds(&scorer);
+    let kept = score_slots(&scorer, &library, &bounds, flats, Some(&dump));
     dump.finish().unwrap();
 
     let text = std::fs::read_to_string(&path).unwrap();
@@ -288,7 +288,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             mobility: MobilityTolerance::Pct((6.0, 7.0)),
             ..Default::default()
         };
-        let pipeline = Scorer {
+        let scorer = Scorer {
             index: TestIndex {
                 rt: timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 30_000, 60_000]),
                 queries: Default::default(),
@@ -308,7 +308,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         let config = CalibrationConfig::default();
         let broad = {
             use crate::traits::MappableRTCycles;
-            QueryBounds::broad(&configured, pipeline.index.ms1_cycle_mapping())
+            QueryBounds::broad(&configured, scorer.index.ms1_cycle_mapping())
         };
         let identity = RtLink::identity();
         let inputs = CalibrantInputs {
@@ -319,7 +319,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             batch_size: 10,
         };
         let calibration = calibrate(
-            &pipeline,
+            &scorer,
             &inputs,
             &[pick(library_rt.map(f64::from))],
             &configured,
@@ -336,7 +336,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         } else {
             assert_eq!(&calibration.peak_tolerance().mobility, &configured.mobility);
         }
-        let queries = pipeline.index.queries.lock().unwrap();
+        let queries = scorer.index.queries.lock().unwrap();
         assert_eq!(queries.len(), 1);
         assert_eq!(queries[0].0, 30.0);
         assert_eq!(queries[0].1, configured.peak_tolerance());
@@ -345,7 +345,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         // calibration; its calibrants link to nothing.
         let empty = empty_main_link();
         let calibration = calibrate(
-            &pipeline,
+            &scorer,
             &CalibrantInputs {
                 link: &empty,
                 ..inputs
@@ -358,11 +358,11 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         assert!(!calibration.has_rt_calibration());
         // Calibrant search actually visits RT-free rows rather than returning early.
         if library_rt.is_none() {
-            let calibrants = CalibrantSearch::new(&pipeline, &inputs, None)
+            let calibrants = CalibrantSearch::new(&scorer, &inputs, None)
                 .run(&mut |_, _| ControlFlow::Continue(()))
                 .unwrap();
             assert_eq!(calibrants.timings.n_passed_filter, 1);
-            assert_eq!(pipeline.index.queries.lock().unwrap().len(), 2);
+            assert_eq!(scorer.index.queries.lock().unwrap().len(), 2);
         }
     }
 }
@@ -372,8 +372,8 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
 /// after that batch's frame.
 #[test]
 fn the_observer_sees_every_batch_and_can_abort() {
-    let (library, pipeline) = flat_and_spike_candidates();
-    let bounds = broad_bounds(&pipeline);
+    let (library, scorer) = flat_and_spike_candidates();
+    let bounds = broad_bounds(&scorer);
     let config = CalibrationConfig::default();
     let link = RtLink::identity();
     let inputs = CalibrantInputs {
@@ -383,7 +383,7 @@ fn the_observer_sees_every_batch_and_can_abort() {
         bounds: &bounds,
         batch_size: 1,
     };
-    let search = CalibrantSearch::new(&pipeline, &inputs, None);
+    let search = CalibrantSearch::new(&scorer, &inputs, None);
     assert_eq!(search.n_batches(), 2);
     let mut frames = Vec::with_capacity(2);
     let calibrants = search
@@ -401,7 +401,7 @@ fn the_observer_sees_every_batch_and_can_abort() {
     assert_eq!(calibrants.timings.n_scored, 2);
 
     let mut seen = 0;
-    let aborted = CalibrantSearch::new(&pipeline, &inputs, None).run(&mut |_, _| {
+    let aborted = CalibrantSearch::new(&scorer, &inputs, None).run(&mut |_, _| {
         seen += 1;
         ControlFlow::Break(())
     });

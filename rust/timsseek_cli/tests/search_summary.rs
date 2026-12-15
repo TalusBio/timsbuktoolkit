@@ -5,10 +5,7 @@ use std::fs::{
     self,
     File,
 };
-use std::path::{
-    Path,
-    PathBuf,
-};
+use std::path::Path;
 use std::process::Command;
 
 use parquet::file::reader::{
@@ -66,7 +63,8 @@ fn a_search_writes_a_summary_per_run() {
     let library = dir.path().join("summary.mzspeclib.txt");
     let mzml = dir.path().join("synthetic.mzML");
     let output = dir.path().join("out");
-    let sample = run_search(dir.path(), &output, "0");
+    run_search(dir.path(), &output, "0", &["synthetic.mzML"]);
+    let sample = output.join("synthetic.mzML");
     assert!(!sample.join("performance_report.json").exists());
     assert!(!sample.join("calibration.json").exists());
     let summary = read_json(&sample.join("summary.json"));
@@ -129,12 +127,55 @@ fn a_search_writes_a_summary_per_run() {
 }
 
 #[test]
+fn wider_second_input_refreshes_library_fingerprints_and_trace_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = "modified\tcharge\nPEPTIDEK\t2\nPEPTIDER\t2\n";
+    let library = LIBRARY.replace("selected ion m/z=403.0", "selected ion m/z=503.0");
+    let mzml = write_search_inputs(dir.path(), &library, trace);
+    let wider = mzml.replace(
+        "name=\"isolation window target m/z\" value=\"403\"",
+        "name=\"isolation window target m/z\" value=\"503\"",
+    );
+    assert_ne!(wider, mzml);
+    fs::write(dir.path().join("wider.mzML"), wider).unwrap();
+
+    let output = dir.path().join("out");
+    run_search(dir.path(), &output, "0", &["synthetic.mzML", "wider.mzML"]);
+    let first = output.join("synthetic.mzML");
+    let second = output.join("wider.mzML");
+    let first_summary = read_json(&first.join("summary.json"));
+    let second_summary = read_json(&second.join("summary.json"));
+    assert_eq!(first_summary["counts"]["targets_written"], 1);
+    assert_eq!(second_summary["counts"]["targets_written"], 2);
+    for key in ["library_fingerprint", "entry_key_fingerprint"] {
+        let first_hash = first_summary[key].as_str().unwrap();
+        let second_hash = second_summary[key].as_str().unwrap();
+        assert_ne!(first_hash, second_hash, "{key}");
+    }
+    assert_trace(
+        &first,
+        [
+            ("PEPTIDEK", "", "", "|phase6_written"),
+            ("PEPTIDER", "", "library", "library"),
+        ],
+    );
+    assert_trace(
+        &second,
+        [
+            ("PEPTIDEK", "", "", "|phase6_written"),
+            ("PEPTIDER", "", "", "|phase6_written"),
+        ],
+    );
+}
+
+#[test]
 fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
     let dir = tempfile::tempdir().unwrap();
     let (library, trace) = rescored_fixture();
     write_search_inputs(dir.path(), &library, &trace);
     let output = dir.path().join("out");
-    let sample = run_search(dir.path(), &output, "0.125");
+    run_search(dir.path(), &output, "0.125", &["synthetic.mzML"]);
+    let sample = output.join("synthetic.mzML");
     let summary = read_json(&sample.join("summary.json"));
     let calibration_path = sample.join("calibration.json");
     let calibration_bytes = fs::read(&calibration_path).unwrap();
@@ -189,7 +230,7 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
             ("PEPTIDCK", "0.375", "phase6_qvalue_filter", SUPERVISED),
         ],
     );
-    let sample = run_search(dir.path(), &output, "0.1249");
+    run_search(dir.path(), &output, "0.1249", &["synthetic.mzML"]);
     let filtered = read_json(&sample.join("summary.json"));
     assert_rescored_counts(&summary, 8);
     assert_rescored_counts(&filtered, 0);
@@ -241,12 +282,13 @@ fn write_search_inputs(root: &Path, library: &str, trace: &str) -> String {
     mzml
 }
 
-fn run_search(root: &Path, output: &Path, cutoff: &str) -> PathBuf {
-    let run = Command::new(env!("CARGO_BIN_EXE_timsseek"))
-        .current_dir(root)
-        .env("RAYON_NUM_THREADS", "2")
-        .arg("--raw-inputs")
-        .arg(root.join("synthetic.mzML"))
+fn run_search(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_timsseek"));
+    command.current_dir(root).env("RAYON_NUM_THREADS", "2");
+    for input in inputs {
+        command.arg("--raw-inputs").arg(root.join(input));
+    }
+    let run = command
         .arg("--speclib-uri")
         .arg(root.join("summary.mzspeclib.txt"))
         .arg("--output-uri")
@@ -268,7 +310,6 @@ fn run_search(root: &Path, output: &Path, cutoff: &str) -> PathBuf {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    output.join("synthetic.mzML")
 }
 
 fn read_json(path: &Path) -> Value {
@@ -327,9 +368,10 @@ fn assert_trace(sample: &Path, expected: [(&str, &str, &str, &str); 2]) {
         assert_eq!(&row[column("modified")], sequence);
         assert_eq!(&row[column("qvalue")], qvalue, "{sequence}");
         assert_eq!(&row[column("dropped_stage")], dropped_stage, "{sequence}");
+        let reached = &row[column("reached_stages")];
         assert_eq!(
-            row[column("reached_stages")].strip_prefix(PHASE3),
-            Some(stages),
+            reached.strip_prefix(PHASE3).unwrap_or(reached),
+            stages,
             "{sequence}"
         );
     }
