@@ -31,8 +31,8 @@ use timsseek::ml::{
 use timsseek::rt_calibration::ScoringCalibration;
 use timsseek::scoring::parquet_writer::ResultParquetWriter;
 use timsseek::scoring::pipeline::{
+    BatchScorer,
     Scorer,
-    ShadowRun,
 };
 use timsseek::scoring::timings::{
     TimedStep,
@@ -44,7 +44,6 @@ use timsseek::scoring::{
     RunPlan,
     ScoreTimings,
     ScoredCandidate,
-    SkipCounts,
     TargetDecoyCounts,
 };
 use timsseek::{
@@ -124,140 +123,6 @@ fn write_feature_stats_sidecar(
     Ok(())
 }
 
-/// A library without decoys: full-RT scoring and a schema without FDR fields;
-/// no calibration, competition, rescoring or q-values.
-///
-/// Rows stream to the writer batch by batch, so memory stays bounded by one
-/// batch and one row group, unless shadows need the run's rows together: then
-/// they are retained, shadow-scored and written.
-fn score_raw<I: ScorerQueriable>(
-    plan: &RunPlan<'_>,
-    pipeline: &Scorer<I>,
-    calibration: &ScoringCalibration,
-    options: &PipelineOptions<'_>,
-    mut trace: Option<PrecursorTrace<'_>>,
-) -> Result<PipelineReport, TimsSeekError> {
-    info!(
-        "No decoys: raw spectrum scoring over full acquisition RT; calibration, competition, rescoring and q-value filtering disabled"
-    );
-    let library = plan.library();
-    let path = std::path::Path::new(&options.output.uri).join(RESULTS_PARQUET);
-    let io_error = |source| TimsSeekError::Io {
-        source,
-        path: Some(path.clone()),
-    };
-    let mut writer = ResultParquetWriter::new(&path, 20_000, plan).map_err(io_error)?;
-    let shadow = pipeline.prepare_shadows(calibration.bounds())?;
-    let run = ScoreRun {
-        library,
-        pipeline,
-        calibration,
-        chunk_size: options.chunk_size,
-        trace: trace.as_ref(),
-        shadow: shadow.as_ref(),
-    };
-    let scores = if let Some(shadow) = &shadow {
-        let mut rows = Vec::new();
-        let scores = run.score(|batch| {
-            rows.reserve(batch.len());
-            rows.extend(batch);
-            Ok(())
-        })?;
-        let step = TimedStep::begin("Phase 3.5: Shadow scores");
-        shadow.score(&mut rows, library)?;
-        step.finish();
-        write_rows(&mut writer, rows).map_err(io_error)?;
-        scores
-    } else {
-        run.score(|batch| write_rows(&mut writer, batch).map_err(io_error))?
-    };
-    writer.close().map_err(io_error)?;
-    if let Some(trace) = &mut trace {
-        trace.write(library, &path, plan.mode())?;
-    }
-    let mut report = PipelineReport {
-        raw_scores: true,
-        total_scored: scores.scored.total(),
-        scored: scores.scored,
-        // Raw scoring writes every scored row.
-        written: scores.scored,
-        phase3_skips: scores.skips,
-        ..Default::default()
-    };
-    set_phase3_timers(&mut report, &scores.timings);
-    println!(
-        "{} raw scored candidates; no FDR estimates",
-        report.total_scored
-    );
-    Ok(report)
-}
-
-/// The Phase-3 thread timers, one key per counter, on both paths.
-fn set_phase3_timers(report: &mut PipelineReport, timings: &ScoreTimings) {
-    report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
-    report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
-    report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
-    report.phase3_assembly_thread_ms = timings.assembly.as_millis() as u64;
-}
-
-/// One Phase-3 pass over the whole library: where it looks, with what, and
-/// what it records on the way.
-struct ScoreRun<'a, 'index, I: ScorerQueriable> {
-    library: &'a ReferenceLibrary,
-    pipeline: &'a Scorer<I>,
-    calibration: &'a ScoringCalibration,
-    chunk_size: usize,
-    trace: Option<&'a PrecursorTrace<'a>>,
-    shadow: Option<&'a ShadowRun<'index>>,
-}
-
-/// What a scoring pass adds up to, whichever way its rows were kept.
-struct RunScores {
-    timings: ScoreTimings,
-    skips: SkipCounts,
-    scored: TargetDecoyCounts,
-}
-
-impl<I: ScorerQueriable> ScoreRun<'_, '_, I> {
-    /// The one batch loop. Each batch's rows go to `keep`, which owns the
-    /// retention policy: stream them out, or retain them for the run-wide
-    /// passes. The loop itself holds at most one batch.
-    fn score(
-        &self,
-        mut keep: impl FnMut(Vec<ScoredCandidate>) -> Result<(), TimsSeekError>,
-    ) -> Result<RunScores, TimsSeekError> {
-        let n_chunks = self.library.len().div_ceil(self.chunk_size);
-        let progress = make_progress_bar(n_chunks as u64, "Phase 3");
-        let mut batch_scorer = self.pipeline.batch_scorer(
-            self.library,
-            self.calibration,
-            self.trace.map(|trace| &trace.phase3),
-            self.shadow,
-        );
-        let mut scores = RunScores {
-            timings: ScoreTimings::default(),
-            skips: SkipCounts::default(),
-            scored: TargetDecoyCounts::default(),
-        };
-        for batch in self.library.chunks(self.chunk_size).progress_with(progress) {
-            let (rows, timings, skips) = batch_scorer.score(&batch);
-            assert!(
-                rows.len() <= batch.len(),
-                "rows={} batch={}",
-                rows.len(),
-                batch.len()
-            );
-            scores.timings += timings;
-            scores.skips += skips;
-            for row in &rows {
-                scores.scored.add(row.scoring.identity.is_target);
-            }
-            keep(rows)?;
-        }
-        Ok(scores)
-    }
-}
-
 pub struct PipelineOptions<'a> {
     pub chunk_size: usize,
     pub output: &'a OutputConfig,
@@ -288,57 +153,165 @@ where
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
     let broad = ScoringCalibration::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
     let plan = RunPlan::new(speclib);
-    if plan.mode() == ResultMode::Raw {
-        return score_raw(&plan, pipeline, &broad, options, trace);
-    }
-    let PipelineOptions {
-        chunk_size,
-        output: out_path,
-        max_qvalue,
-        no_feature_stats,
-        rescore_model,
-        rescore_seed_salt,
-        ..
-    } = *options;
-    let mut report = PipelineReport::default();
-    let calibration = calibrate_sample(
-        speclib,
-        calib_lib,
-        pipeline,
-        broad.bounds(),
-        options,
-        &mut report,
-    )?;
+    let mode = plan.mode();
+    let mut report = PipelineReport {
+        raw_scores: mode == ResultMode::Raw,
+        ..Default::default()
+    };
+    let calibration = match mode {
+        ResultMode::Raw => {
+            info!(
+                "No decoys: raw spectrum scoring over full acquisition RT; calibration, competition, rescoring and q-value filtering disabled"
+            );
+            broad
+        }
+        ResultMode::Rescored => calibrate_sample(
+            speclib,
+            calib_lib,
+            pipeline,
+            broad.bounds(),
+            options,
+            &mut report,
+        )?,
+    };
+    let path = std::path::Path::new(&options.output.uri).join(RESULTS_PARQUET);
+    let io_error = |source| TimsSeekError::Io {
+        source,
+        path: Some(path.clone()),
+    };
+    let open_writer = || ResultParquetWriter::new(&path, 20_000, &plan).map_err(io_error);
+    let mut raw_writer = match mode {
+        ResultMode::Raw => Some(open_writer()?),
+        ResultMode::Rescored => None,
+    };
     let shadow = pipeline.prepare_shadows(calibration.bounds())?;
 
-    info!("Phase 3: Scoring with calibrated extraction...");
-    timscentroid::indexing::reset_for_each_peak_funnel();
-    let step = TimedStep::begin("Phase 3: Score");
-    let (mut results, phase3) = phase3_score(
+    let step = (mode == ResultMode::Rescored).then(|| {
+        info!("Phase 3: Scoring with calibrated extraction...");
+        timscentroid::indexing::reset_for_each_peak_funnel();
+        TimedStep::begin("Phase 3: Score")
+    });
+    // Raw rows stream out unless shadows need the whole run; rescored rows
+    // are retained in a buffer sized to the admitted entries.
+    let rows = match (raw_writer.as_mut(), shadow.is_some()) {
+        (Some(writer), false) => RowSink::Stream(writer),
+        (Some(_), true) => RowSink::Grow,
+        (None, _) => RowSink::Bounded(
+            debug_span!("phase3::count_in_fragmented_range")
+                .in_scope(|| pipeline.count_in_fragmented_range(speclib)),
+        ),
+    };
+    let batches = pipeline.batch_scorer(
         speclib,
-        pipeline,
         &calibration,
-        chunk_size,
-        trace.as_ref(),
+        trace.as_ref().map(|trace| &trace.phase3),
         shadow.as_ref(),
-    )?;
-    step.finish_with(format_args!("{} peptides", results.len()));
-    alloc_track::snap!("Phase 3: Score");
-    mem_log::log_phase(
-        "score",
-        speclib,
-        &pipeline.index,
-        Candidates::Scored(&results),
     );
-    timscentroid::indexing::dump_for_each_peak_funnel("Phase 3");
-    timscentroid::indexing::reset_for_each_peak_funnel();
+    let mut results =
+        score_library(batches, speclib, options.chunk_size, rows, &mut report).map_err(io_error)?;
+    if let Some(step) = step {
+        step.finish_with(format_args!("{} peptides", results.len()));
+        alloc_track::snap!("Phase 3: Score");
+        mem_log::log_phase(
+            "score",
+            speclib,
+            &pipeline.index,
+            Candidates::Scored(&results),
+        );
+        timscentroid::indexing::dump_for_each_peak_funnel("Phase 3");
+        timscentroid::indexing::reset_for_each_peak_funnel();
+    }
     if let Some(shadow) = shadow {
         let step = TimedStep::begin("Phase 3.5: Shadow scores");
         shadow.score(&mut results, speclib)?;
         step.finish();
-        timscentroid::indexing::reset_for_each_peak_funnel();
+        if mode == ResultMode::Rescored {
+            timscentroid::indexing::reset_for_each_peak_funnel();
+        }
     }
 
+    #[cfg(feature = "dashboard")]
+    let dashboard;
+    let (writer, rescored_output) = match raw_writer {
+        Some(mut writer) => {
+            #[cfg(feature = "dashboard")]
+            {
+                dashboard = None;
+            }
+            write_rows(&mut writer, results).map_err(io_error)?;
+            report.written = report.scored;
+            (writer, None)
+        }
+        None => {
+            let (data, feature_stats) = compete_and_rescore(
+                results,
+                &plan,
+                pipeline,
+                options,
+                trace.as_mut(),
+                &mut report,
+            )?;
+            let _thresholds = record_qvalues(&mut report, &data);
+
+            // The dashboard needs the full population before the writer consumes it.
+            #[cfg(feature = "dashboard")]
+            {
+                dashboard = crate::dashboard::build(&plan, &data, &feature_stats, &_thresholds);
+            }
+
+            let step = TimedStep::begin("Phase 6: Write output");
+            let mut writer = open_writer()?;
+            report.written =
+                write_passing_rows(&mut writer, data, options.max_qvalue, trace.as_mut())
+                    .map_err(io_error)?;
+            (writer, Some((step, feature_stats)))
+        }
+    };
+    writer.close().map_err(io_error)?;
+    if let Some(trace) = &mut trace {
+        trace.write(speclib, &path, mode)?;
+    }
+    if let Some((step, feature_stats)) = rescored_output {
+        report.phase6_output_ms = step.finish().as_millis() as u64;
+        alloc_track::snap!("Phase 6: Write output");
+        mem_log::log_phase("write", speclib, &pipeline.index, Candidates::None);
+        info!("Wrote final results to {:?}", path);
+
+        if !options.no_feature_stats
+            && let Err(e) = write_feature_stats_sidecar(&feature_stats, &path)
+        {
+            warn!("Failed to write feature_stats sidecar: {e}");
+        }
+
+        #[cfg(feature = "dashboard")]
+        if let Some(dash) = dashboard
+            && let Err(e) = rescore_dash::run(dash)
+        {
+            warn!("rescore dashboard exited with an error: {e}");
+        }
+
+        println!();
+        println!("{} targets at 1% FDR", report.targets_at_1pct_qval);
+    } else {
+        println!(
+            "{} raw scored candidates; no FDR estimates",
+            report.total_scored
+        );
+    }
+    Ok(report)
+}
+
+fn compete_and_rescore<I: ScorerQueriable + alloc_track::HeapSize>(
+    results: Vec<ScoredCandidate>,
+    plan: &RunPlan<'_>,
+    pipeline: &Scorer<I>,
+    options: &PipelineOptions<'_>,
+    trace: Option<&mut PrecursorTrace<'_>>,
+    report: &mut PipelineReport,
+) -> Result<(Vec<ScoredCandidate>, RescoreFeatureStats), TimsSeekError> {
+    let speclib = plan.library();
+    let rescore_model = options.rescore_model;
+    let rescore_seed_salt = options.rescore_seed_salt;
     mem_log::log_phase(
         "compete_start",
         speclib,
@@ -346,7 +319,7 @@ where
         Candidates::Scored(&results),
     );
     let step = TimedStep::begin("Phase 4: Compete");
-    let competed = timsseek::scoring::competition::compete(results, speclib, trace.as_mut());
+    let competed = timsseek::scoring::competition::compete(results, speclib, trace);
     let competed_count = competed.len();
     report.total_after_competition = competed_count;
     report.competed =
@@ -367,55 +340,12 @@ where
         "Phase 5 rescore model: {rescore_model:?}, seed salt: {}",
         rescore_seed_salt.0
     );
-    let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, &plan)?;
+    let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, plan)?;
     report.phase5_rescore_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
     mem_log::log_phase("rescore", speclib, &pipeline.index, Candidates::None);
 
-    let _qval_report = record_qvalues(&mut report, &data);
-
-    // The dashboard needs the full population before the writer consumes it.
-    #[cfg(feature = "dashboard")]
-    let dashboard = crate::dashboard::build(&plan, &data, &feature_stats, &_qval_report);
-
-    let step = TimedStep::begin("Phase 6: Write output");
-    let out_path_pq = std::path::Path::new(&out_path.uri).join(RESULTS_PARQUET);
-    let io_error = |source| TimsSeekError::Io {
-        source,
-        path: Some(out_path_pq.clone()),
-    };
-    let mut writer = ResultParquetWriter::new(&out_path_pq, 20_000, &plan).map_err(io_error)?;
-    report.written =
-        write_passing_rows(&mut writer, data, max_qvalue, trace.as_mut()).map_err(io_error)?;
-    writer.close().map_err(io_error)?;
-    if let Some(trace) = &mut trace {
-        trace.write(speclib, &out_path_pq, plan.mode())?;
-    }
-    report.phase6_output_ms = step.finish().as_millis() as u64;
-    alloc_track::snap!("Phase 6: Write output");
-    mem_log::log_phase("write", speclib, &pipeline.index, Candidates::None);
-    info!("Wrote final results to {:?}", out_path_pq);
-
-    if !no_feature_stats && let Err(e) = write_feature_stats_sidecar(&feature_stats, &out_path_pq) {
-        tracing::warn!("Failed to write feature_stats sidecar: {}", e);
-    }
-
-    // Display after the results are on disk and output timing has stopped.
-    #[cfg(feature = "dashboard")]
-    if let Some(dash) = dashboard
-        && let Err(e) = rescore_dash::run(dash)
-    {
-        tracing::warn!("rescore dashboard exited with an error: {e}");
-    }
-
-    println!();
-    println!("{} targets at 1% FDR", report.targets_at_1pct_qval);
-
-    report.total_scored = phase3.scored.total();
-    report.scored = phase3.scored;
-    report.phase3_skips = phase3.skips;
-    set_phase3_timers(&mut report, &phase3.timings);
-    Ok(report)
+    Ok((data, feature_stats))
 }
 
 fn record_qvalues(report: &mut PipelineReport, rows: &[ScoredCandidate]) -> Vec<ThresholdCounts> {
@@ -464,70 +394,104 @@ fn write_passing_rows(
     Ok(written)
 }
 
+/// Where [`score_library`] puts each batch's rows.
+enum RowSink<'w, 'p> {
+    /// Write them out as they come; nothing is retained.
+    Stream(&'w mut ResultParquetWriter<'p>),
+    /// Retain them, growing per batch (raw rows a run-wide pass still needs).
+    Grow,
+    /// Retain them in a buffer reserved once for this many rows: each
+    /// admitted entry yields at most one, so it never grows while the
+    /// workers are live.
+    Bounded(usize),
+}
+
 #[cfg_attr(
     feature = "instrumentation",
-    tracing::instrument(skip_all, level = "trace")
+    tracing::instrument(name = "phase3_score", skip_all, level = "trace")
 )]
-/// Phase 3 on the supervised path: every row is retained for the run-wide
-/// passes, in a buffer sized up front to the admitted rows.
-fn phase3_score<I: ScorerQueriable>(
-    speclib: &ReferenceLibrary,
-    pipeline: &Scorer<I>,
-    calibration: &ScoringCalibration,
+fn score_library<I: ScorerQueriable>(
+    mut batches: BatchScorer<'_, '_, I>,
+    library: &ReferenceLibrary,
     chunk_size: usize,
-    trace: Option<&PrecursorTrace<'_>>,
-    shadow: Option<&ShadowRun<'_>>,
-) -> Result<(Vec<ScoredCandidate>, RunScores), TimsSeekError> {
-    let total_peptides = speclib.len();
-    // Each library entry yields at most one result, and an entry outside the
-    // fragmented range yields none: Phase 3 skips it through the same gate
-    // counted here. So the bound is known before scoring. Growing by doubling
-    // instead would leave up to 2x the rows in capacity, live through Phase 4.
-    let results_bound = debug_span!("phase3::count_in_fragmented_range")
-        .in_scope(|| pipeline.count_in_fragmented_range(speclib));
-    debug!(
-        results_bound,
-        total_peptides, "Phase 3 results bound: library entries in the fragmented range"
-    );
-    let mut results = Vec::with_capacity(results_bound);
-    let run = ScoreRun {
-        library: speclib,
-        pipeline,
-        calibration,
-        chunk_size,
-        trace,
-        shadow,
+    mut rows_to: RowSink<'_, '_>,
+    report: &mut PipelineReport,
+) -> std::io::Result<Vec<ScoredCandidate>> {
+    let total_peptides = library.len();
+    let mut results = match rows_to {
+        RowSink::Bounded(bound) => {
+            debug!(
+                results_bound = bound,
+                total_peptides, "Phase 3 results bound: library entries in the fragmented range"
+            );
+            Vec::with_capacity(bound)
+        }
+        RowSink::Stream(_) | RowSink::Grow => Vec::new(),
     };
-    let scores = run.score(|batch| {
-        // The bound comes from the same gate Phase 3 skips on, so it cannot
-        // undercount; if it does, the two have diverged and that is a bug.
+    let mut timings = ScoreTimings::default();
+    let progress = make_progress_bar(total_peptides.div_ceil(chunk_size) as u64, "Phase 3");
+    for batch in library.chunks(chunk_size).progress_with(progress) {
+        let (rows, batch_timings, skips) = batches.score(&batch);
         assert!(
-            results.capacity() - results.len() >= batch.len(),
-            "Phase 3 results bound too small: bound={results_bound} len={} batch={}",
-            results.len(),
+            rows.len() <= batch.len(),
+            "rows={} batch={}",
+            rows.len(),
             batch.len()
         );
-        results.extend(batch);
-        Ok(())
-    })?;
-    assert_eq!(results.len(), scores.scored.total());
-    // Return the skipped rows' slack. glibc shrinks a large block in place (mremap).
-    results.shrink_to_fit();
+        timings += batch_timings;
+        report.phase3_skips += skips;
+        for row in &rows {
+            report.scored.add(row.scoring.identity.is_target);
+        }
 
-    let skipped = total_peptides - results.len();
-    if skipped > total_peptides / 20 {
-        warn!(
-            "{}/{} peptides ({:.1}%) produced no Phase 3 result: {}. \
-             Check library/acquisition m/z coverage for range skips; check RT calibration only \
-             for retention-time skips.",
-            skipped,
-            total_peptides,
-            (skipped as f64 / total_peptides as f64) * 100.0,
-            scores.skips.percentage_summary(total_peptides),
-        );
+        match &mut rows_to {
+            RowSink::Stream(writer) => write_rows(writer, rows)?,
+            RowSink::Grow => {
+                results.reserve(rows.len());
+                results.extend(rows);
+            }
+            RowSink::Bounded(bound) => {
+                // The bound comes from the gate scoring skips on, so it cannot
+                // undercount; if it does, the two have diverged.
+                assert!(
+                    results.capacity() - results.len() >= rows.len(),
+                    "Phase 3 results bound too small: bound={bound} len={} batch={}",
+                    results.len(),
+                    rows.len()
+                );
+                results.extend(rows);
+            }
+        }
     }
+    drop(batches);
 
-    Ok((results, scores))
+    report.total_scored = report.scored.total();
+    report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
+    report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
+    report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
+    report.phase3_assembly_thread_ms = timings.assembly.as_millis() as u64;
+    match rows_to {
+        RowSink::Stream(_) => assert!(results.is_empty()),
+        RowSink::Grow => assert_eq!(results.len(), report.total_scored),
+        RowSink::Bounded(_) => {
+            assert_eq!(results.len(), report.total_scored);
+            // Release the skipped rows' slack before the run-wide passes.
+            results.shrink_to_fit();
+            let skipped = total_peptides - results.len();
+            if skipped > total_peptides / 20 {
+                warn!(
+                    "{}/{} peptides ({:.1}%) produced no Phase 3 result: {}. \
+                     Check library/acquisition m/z coverage for range skips; check RT calibration \
+                     only for retention-time skips.",
+                    skipped,
+                    total_peptides,
+                    (skipped as f64 / total_peptides as f64) * 100.0,
+                    report.phase3_skips.percentage_summary(total_peptides),
+                );
+            }
+        }
+    }
+    Ok(results)
 }
 
 /// Search one run and write its `summary.json` next to the results.
@@ -549,3 +513,6 @@ pub fn run_pipeline(
     )?;
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests;
