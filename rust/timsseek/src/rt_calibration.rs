@@ -409,7 +409,7 @@ pub struct CalibrationResult {
     mz_fits: Option<MzFits>,
     derivation: Option<DerivationParams>,
     library_rt_axis: timsquery::RtAxis,
-    poisson_gain: Option<f64>,
+    ms2_intensity_per_count: Option<f64>,
 }
 
 /// The RT record of a calibration whose grid holds no curve, kept only to be
@@ -484,7 +484,7 @@ impl CalibrationResult {
             mz_fits: None,
             derivation: None,
             library_rt_axis: timsquery::RtAxis::Unspecified,
-            poisson_gain: None,
+            ms2_intensity_per_count: None,
         })
     }
 
@@ -494,13 +494,14 @@ impl CalibrationResult {
         self
     }
 
-    pub fn with_poisson_gain(mut self, gain: Option<f64>) -> Self {
-        self.poisson_gain = gain.filter(|&g| g.is_finite() && g > 0.0);
+    pub fn with_poisson_gain(mut self, ms2_intensity_per_count: Option<f64>) -> Self {
+        self.ms2_intensity_per_count =
+            ms2_intensity_per_count.filter(|&scale| scale.is_finite() && scale > 0.0);
         self
     }
 
     pub fn poisson_gain(&self) -> Option<f64> {
-        self.poisson_gain
+        self.ms2_intensity_per_count
     }
 
     pub fn has_rt_calibration(&self) -> bool {
@@ -560,7 +561,7 @@ impl CalibrationResult {
             }),
             derivation: Some(derivation),
             library_rt_axis: timsquery::RtAxis::Unspecified,
-            poisson_gain: None,
+            ms2_intensity_per_count: None,
         }
     }
 
@@ -632,7 +633,7 @@ impl CalibrationResult {
             errors: self.errors.clone(),
             mz_error_histograms: self.mz_error_histograms.clone(),
             mz_fits: self.mz_fits,
-            poisson_gain: self.poisson_gain,
+            poisson_gain: self.ms2_intensity_per_count,
             derivation: self.derivation.clone().unwrap_or_default(),
             tolerance: Tolerance {
                 ms1: peak.ms1,

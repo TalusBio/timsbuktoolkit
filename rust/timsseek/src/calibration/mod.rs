@@ -15,10 +15,11 @@
 //! abort; then the convergence stop is checked. Selection is decoy-blind.
 //!
 //! [`calibrate`] fits the RT curve on the linked RTs and measures m/z and
-//! mobility errors and the Poisson gain at the calibrant apexes, giving a
-//! [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
+//! mobility errors and MS2 intensity per count at the calibrant apexes,
+//! returning a [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
 
 mod convergence;
+mod intensity_scale;
 mod link;
 mod measure;
 mod selection;

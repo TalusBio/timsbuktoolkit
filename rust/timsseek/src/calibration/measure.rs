@@ -1,20 +1,13 @@
 //! Calibration from the selected calibrants: the RT fit, m/z and mobility
-//! errors measured at each calibrant's apex, and the Poisson intensity gain.
+//! errors measured at each calibrant's apex, and the MS2 intensity per count.
 
-use timscentroid::rt_mapping::{
-    CycleToRTMapping,
-    MS1CycleIndex,
-    RTIndex,
-};
 use timsquery::models::FlatIdx;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
 use timsquery::models::tolerance::RtTolerance;
 use timsquery::traits::Target;
 use timsquery::{
-    ChromatogramCollector,
     ExtractionQuery,
     MzMobilityStatsCollector,
-    PeakTolerance,
     ResolvedRt,
     RtSelection,
     SpectralCollector,
@@ -25,14 +18,11 @@ use tracing::{
     warn,
 };
 
+use super::intensity_scale::measure_ms2_intensity_per_count;
 use super::link::MIN_SHARED_FRAGMENTS;
 use super::selection::CalibrantInputs;
 use super::top_n::CalibrantPick;
-use crate::data_sources::reference_library::{
-    MAX_FRAGMENTS,
-    MAX_PRECURSORS,
-    ReferenceLibrary,
-};
+use crate::data_sources::reference_library::ReferenceLibrary;
 use crate::rt_calibration::{
     CalibRtError,
     CalibratedGrid,
@@ -44,13 +34,8 @@ use crate::rt_calibration::{
     RidgeSummary,
     ridge_placement,
 };
-use crate::scoring::blocks::poisson::{
-    CalibrantGainScratch,
-    GAIN_STENCIL_HALF_CYCLES,
-};
 use crate::scoring::offsets::MzMobilityOffsets;
 use crate::scoring::pipeline::Scorer;
-use crate::scoring::timings::TimedStep;
 use crate::{
     IonAnnot,
     ScorerQueriable,
@@ -58,10 +43,10 @@ use crate::{
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
 /// RTs: fits the RT curve on the linked RTs, measures m/z and mobility errors
-/// at each apex the ridge keeps (every apex without a fit), and the Poisson
-/// gain. A failed RT fit keeps the m/z and mobility measurements; a grid that
-/// cannot be built (`grid_size = 0`) gives [`CalibrationResult::fallback`]
-/// over `configured`.
+/// at each apex the ridge keeps (every apex without a fit), and the MS2
+/// intensity per count. A failed RT fit keeps the m/z and mobility measurements.
+/// A grid that cannot be built (`grid_size = 0`) gives
+/// [`CalibrationResult::fallback`] over `configured`.
 pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
@@ -131,7 +116,7 @@ where
 
     let peak_tolerance = query_tolerance.peak_tolerance();
     let [ms1_samples, ms2_samples] = measured.mz_samples.samples();
-    let poisson_gain = measure_poisson_gain(
+    let ms2_intensity_per_count = measure_ms2_intensity_per_count(
         &scorer.index,
         inputs.library,
         &measured.accepted,
@@ -154,7 +139,7 @@ where
         ErrorStats::from_slice(&measured.rt_residuals_seconds),
         derivation,
     )
-    .with_poisson_gain(poisson_gain))
+    .with_poisson_gain(ms2_intensity_per_count))
 }
 
 fn report_match_rate(matched: usize, total: usize) {
@@ -275,136 +260,5 @@ where
     out
 }
 
-fn measure_poisson_gain<I: ScorerQueriable>(
-    index: &I,
-    library: &ReferenceLibrary,
-    accepted: &[(FlatIdx, ResolvedRt)],
-    tolerance: &PeakTolerance,
-) -> Option<f64> {
-    let &(first_row, _) = accepted.first()?;
-    let step = TimedStep::begin_deferred("  Poisson gain");
-    let mapping = index.ms1_cycle_mapping();
-    assert!(u32::try_from(mapping.len()).is_ok());
-    let mut windows: Vec<GainWindow> = Vec::with_capacity(accepted.len());
-    windows.extend(accepted.iter().map(|&(_, rt)| gain_window(mapping, rt)));
-    let max_cycles = windows
-        .iter()
-        .map(|window| ChromatogramCollector::<IonAnnot, f32>::query_cycles(window.rt, mapping).1)
-        .max()
-        .expect("accepted calibrants are nonempty");
-    assert!((1..=mapping.len()).contains(&max_cycles));
-
-    let first_item = library.item_at(first_row);
-    let mut chromatograms = ChromatogramCollector::<IonAnnot, f32>::new_with_capacity(
-        &ExtractionQuery::new(&first_item, windows[0].rt),
-        mapping,
-        MAX_PRECURSORS,
-        MAX_FRAGMENTS,
-        max_cycles,
-    )
-    .expect("validated calibrant geometry");
-    let mut scratch = CalibrantGainScratch::new();
-    let mut samples = Vec::with_capacity(accepted.len());
-    for (&(row, _), window) in accepted.iter().zip(&windows) {
-        let item = library.item_at(row);
-        let query = ExtractionQuery::new(&item, window.rt);
-        chromatograms
-            .try_reset_with(&query, mapping)
-            .expect("validated calibrant geometry");
-        assert!(chromatograms.num_cycles() <= max_cycles);
-        index.add_query(&mut chromatograms, tolerance);
-        let apex_local = window
-            .apex_cycle
-            .checked_sub(chromatograms.cycle_offset())
-            .expect("gain window starts at or before the apex");
-        if let Some(gain) = scratch.measure(&chromatograms.fragments, apex_local) {
-            samples.push(gain);
-        }
-    }
-    assert!(samples.len() <= accepted.len());
-    let n_samples = samples.len();
-    let gain = median_poisson_gain(&mut samples);
-    step.finish_with(format_args!("{n_samples} gain samples"));
-    match gain {
-        Some(gain) => info!(gain, n = n_samples, "Poisson intensity gain"),
-        None => warn!(
-            n = n_samples,
-            calibrants = accepted.len(),
-            "Poisson intensity gain unmeasured; ms2_poisson_* features will be NaN"
-        ),
-    }
-    gain
-}
-
-/// A calibrant's extraction window for the gain measurement.
-#[derive(Debug, Clone, Copy)]
-struct GainWindow {
-    /// RT window to extract. Holds `apex_cycle +- GAIN_STENCIL_HALF_CYCLES`
-    /// unless the acquisition edge clips it.
-    rt: ResolvedRt,
-    /// Absolute MS1 cycle nearest the calibrant's observed apex. Subtract the
-    /// extraction's `cycle_offset()` to index into the chromatogram.
-    apex_cycle: usize,
-}
-
-/// The calibrant RT window for the gain, and the apex cycle. A window in
-/// seconds can hold fewer cycles than the gain stencil reads (+-5 s is three
-/// 3.64 s cycles), which leaves every calibrant without a sample. Widen it to
-/// `apex +- GAIN_STENCIL_HALF_CYCLES` cycles, clipped to the acquisition, when
-/// it falls short; a window that already holds the stencil is kept as is.
-fn gain_window(mapping: &CycleToRTMapping<MS1CycleIndex>, rt: ResolvedRt) -> GainWindow {
-    assert!(mapping.len() > 0);
-    let apex_rt = rt.center().expect("calibrant query has an observed center");
-    let apex = mapping
-        .ms_to_closest_index((apex_rt.0 * 1000.0).round() as u32)
-        .index();
-    let first = apex.saturating_sub(GAIN_STENCIL_HALF_CYCLES);
-    let last = (apex + GAIN_STENCIL_HALF_CYCLES).min(mapping.len() - 1);
-    let holds_stencil = |window: ResolvedRt| {
-        let (start, cycles) = ChromatogramCollector::<IonAnnot, f32>::query_cycles(window, mapping);
-        start <= first && last < start + cycles
-    };
-    if holds_stencil(rt) {
-        return GainWindow {
-            rt,
-            apex_cycle: apex,
-        };
-    }
-    let seconds = |cycle: usize| {
-        let cycle = u32::try_from(cycle).expect("cycle index fits u32");
-        let millis = mapping
-            .rt_milis_for_index(&MS1CycleIndex::new(cycle))
-            .expect("cycle inside the mapping");
-        millis as f32 / 1000.0
-    };
-    let bounds = rt.bounds();
-    let left_seconds = (apex_rt.0 - bounds.start().0).max(apex_rt.0 - seconds(first));
-    let right_seconds = (bounds.end().0 - apex_rt.0).max(seconds(last) - apex_rt.0);
-    let widened = ResolvedRt::from_mapping(
-        RtSelection::Centered(apex_rt),
-        &RtTolerance::Minutes((left_seconds.max(0.0) / 60.0, right_seconds.max(0.0) / 60.0)),
-        mapping,
-    )
-    .expect("calibrant apex inside acquisition");
-    assert!(
-        holds_stencil(widened),
-        "apex={apex} first={first} last={last}"
-    );
-    GainWindow {
-        rt: widened,
-        apex_cycle: apex,
-    }
-}
-
-fn median_poisson_gain(samples: &mut [f64]) -> Option<f64> {
-    const MIN_GAIN_CALIBRANTS: usize = 16;
-    if samples.len() < MIN_GAIN_CALIBRANTS {
-        return None;
-    }
-    debug_assert!(samples.iter().all(|&gain| gain.is_finite() && gain >= 0.0));
-    let (_, &mut median, _) = samples.select_nth_unstable_by(samples.len() / 2, f64::total_cmp);
-    (median > 0.0).then_some(median)
-}
-
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

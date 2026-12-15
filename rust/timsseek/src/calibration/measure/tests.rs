@@ -19,23 +19,13 @@ use crate::scoring::QueryBounds;
 use crate::scoring::pipeline::CalibrantWorker;
 use crate::scoring::timings::PrescoreTimings;
 
-#[test]
-fn gain_requires_sixteen_samples_and_uses_positive_upper_median() {
-    let mut gains = [0.0; 16];
-    gains[..8].fill(2.0);
-    assert_eq!(median_poisson_gain(&mut gains[..15]), None);
-    assert_eq!(median_poisson_gain(&mut gains), Some(2.0));
-    gains.fill(0.0);
-    gains[..7].fill(2.0);
-    assert_eq!(median_poisson_gain(&mut gains), None);
-}
-
-struct TestIndex {
-    rt: timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex>,
-    queries: std::sync::Mutex<Vec<(f32, timsquery::PeakTolerance)>>,
-    mobility_kind: timscentroid::MobilityKind,
+pub(in crate::calibration) struct TestIndex {
+    pub(in crate::calibration) rt:
+        timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex>,
+    pub(in crate::calibration) queries: std::sync::Mutex<Vec<(f32, timsquery::PeakTolerance)>>,
+    pub(in crate::calibration) mobility_kind: timscentroid::MobilityKind,
     /// Intensity by fragment m/z and global MS1 cycle. `None` adds nothing.
-    fragment_trace: Option<fn(f64, usize) -> f32>,
+    pub(in crate::calibration) fragment_trace: Option<fn(f64, usize) -> f32>,
 }
 
 impl crate::traits::MappableRTCycles for TestIndex {
@@ -375,133 +365,6 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             assert_eq!(pipeline.index.queries.lock().unwrap().len(), 2);
         }
     }
-}
-
-/// A spike at cycle 10 on a flat background. The 5-cycle stencil centred
-/// on it reads [100, 100, 200, 100, 100]: fourth difference 600, weight
-/// 10600. A window off by one cycle gives 160000 / 8600 instead.
-const SPIKE_CYCLE: usize = 10;
-const SPIKE_GAIN: f64 = 600.0 * 600.0 / 10600.0;
-
-fn spike_index(cycle_ms: u32) -> TestIndex {
-    TestIndex {
-        rt: timscentroid::rt_mapping::CycleToRTMapping::new(
-            (0..20).map(|cycle| cycle * cycle_ms).collect(),
-        ),
-        queries: Default::default(),
-        mobility_kind: timscentroid::MobilityKind::Ook0,
-        fragment_trace: Some(|_, cycle| if cycle == SPIKE_CYCLE { 200.0 } else { 100.0 }),
-    }
-}
-
-/// The calibration query window: +-5 s around `apex_seconds`.
-fn five_second_window(index: &TestIndex, apex_seconds: f32) -> ResolvedRt {
-    ResolvedRt::from_mapping(
-        RtSelection::Centered(crate::rt_calibration::ObservedRTSeconds(apex_seconds)),
-        &RtTolerance::Minutes((5.0 / 60.0, 5.0 / 60.0)),
-        &index.rt,
-    )
-    .unwrap()
-}
-
-#[test]
-fn poisson_gain_reads_the_window_centred_on_the_calibrant_apex() {
-    let index = spike_index(1000);
-    let lib = single_fragment_library();
-    let row = lib.geometry().flats().next().unwrap();
-    // +-5 s around the apex: the extraction starts at cycle 5, so the
-    // apex must be shifted into collector-local coordinates.
-    let rt = five_second_window(&index, 10.0);
-    let tolerance = PeakTolerance::default();
-
-    let accepted = vec![(row, rt); 16];
-    let gain = measure_poisson_gain(&index, &lib, &accepted, &tolerance).unwrap();
-    assert!((gain - SPIKE_GAIN).abs() < 1e-9, "{gain}");
-    // One calibrant short of the minimum: no gain.
-    assert_eq!(
-        measure_poisson_gain(&index, &lib, &accepted[..15], &tolerance),
-        None
-    );
-}
-
-#[test]
-fn poisson_gain_survives_a_slow_cycle() {
-    // 3.64 s cycles, as on an Orbitrap DIA method. The +-5 s calibration
-    // window holds three cycles, short of the five-cycle stencil.
-    const CYCLE_MS: u32 = 3640;
-    let index = spike_index(CYCLE_MS);
-    let apex_seconds = 10.0 * CYCLE_MS as f32 / 1000.0;
-    let rt = five_second_window(&index, apex_seconds);
-    assert_eq!(
-        ChromatogramCollector::<IonAnnot, f32>::query_cycles(rt, &index.rt),
-        (9, 3)
-    );
-    let lib = single_fragment_library();
-    let row = lib.geometry().flats().next().unwrap();
-    let tolerance = PeakTolerance::default();
-
-    let accepted = vec![(row, rt); 16];
-    let gain = measure_poisson_gain(&index, &lib, &accepted, &tolerance).unwrap();
-    assert!((gain - SPIKE_GAIN).abs() < 1e-9, "{gain}");
-}
-
-#[test]
-fn gain_window_is_floored_at_the_stencil() {
-    let cycles = |index: &TestIndex, window: ResolvedRt| {
-        ChromatogramCollector::<IonAnnot, f32>::query_cycles(window, &index.rt)
-    };
-    // Slow cycle: widened to exactly apex +- 2 cycles.
-    let slow = spike_index(3640);
-    let GainWindow {
-        rt: window,
-        apex_cycle: apex,
-    } = gain_window(&slow.rt, five_second_window(&slow, 36.4));
-    assert_eq!(apex, SPIKE_CYCLE);
-    assert_eq!(cycles(&slow, window), (8, 5));
-
-    // Fast cycle: +-5 s already holds the stencil and is kept unchanged.
-    let fast = spike_index(1000);
-    let rt = five_second_window(&fast, 10.0);
-    let GainWindow {
-        rt: window,
-        apex_cycle: apex,
-    } = gain_window(&fast.rt, rt);
-    assert_eq!(apex, SPIKE_CYCLE);
-    assert_eq!(window.bounds(), rt.bounds());
-    assert_eq!(cycles(&fast, window), (5, 11));
-
-    // Near the acquisition start the window is clipped, never shifted, so
-    // the apex keeps its own cycle and the stencil reports no sample.
-    let GainWindow {
-        rt: window,
-        apex_cycle: apex,
-    } = gain_window(&slow.rt, five_second_window(&slow, 3.64));
-    assert_eq!(apex, 1);
-    assert_eq!(cycles(&slow, window), (0, 4));
-}
-
-fn single_fragment_library() -> ReferenceLibrary {
-    use timsquery::models::{
-        Row,
-        TargetCapabilities,
-        TargetColumnsBuilder,
-    };
-    let mut builder = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
-    let fragments = [(IonAnnot::try_from("y1").unwrap(), 300.0)];
-    builder.push_row(Row {
-        precursor_mz: 500.0,
-        charge: 2,
-        mobility: 1.0,
-        frags: &fragments,
-        ..Default::default()
-    });
-    ReferenceLibrary::try_from(timsquery::serde::TargetTable::Mzpaf {
-        geom: builder
-            .seal(timsquery::models::capabilities::DecoyPolicy::Never)
-            .unwrap(),
-        frag_intens: Some(vec![1.0]),
-    })
-    .unwrap()
 }
 
 /// The observer sees the merged calibrants after every batch, and the
