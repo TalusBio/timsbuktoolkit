@@ -157,7 +157,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
                 })
                 .ok()
         });
-        let mut batches = BatchScorer {
+        let mut batches = CalibrantBatchScorer {
             scorer,
             library,
             bounds: inputs.bounds,
@@ -222,7 +222,7 @@ fn gate<I: ScorerQueriable>(
 }
 
 /// Scratch and run inputs shared by successive batches.
-struct BatchScorer<'a, I: ScorerQueriable> {
+struct CalibrantBatchScorer<'a, I: ScorerQueriable> {
     scorer: &'a Scorer<I>,
     library: &'a ReferenceLibrary,
     bounds: &'a QueryBounds,
@@ -232,7 +232,7 @@ struct BatchScorer<'a, I: ScorerQueriable> {
     dump: Option<&'a Phase1Dump>,
 }
 
-impl<I: ScorerQueriable> BatchScorer<'_, I> {
+impl<I: ScorerQueriable> CalibrantBatchScorer<'_, I> {
     /// Score gated slots into bounded fold- and band-stratified sets, not yet
     /// linked.
     #[cfg_attr(
@@ -314,7 +314,7 @@ pub(crate) mod tests {
     ) -> Vec<CalibrantPick<()>> {
         let mut timings = PrescoreTimings::default();
         let gated = gate(scorer, library, flats, &mut timings);
-        let mut batches = BatchScorer {
+        let mut batches = CalibrantBatchScorer {
             scorer,
             library,
             bounds,

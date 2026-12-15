@@ -180,22 +180,69 @@ pub struct BatchScorer<'a, 'index, I: ScorerQueriable> {
 impl<I: ScorerQueriable> BatchScorer<'_, '_, I> {
     pub fn score(&mut self, flats: &[FlatIdx]) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
         if self.traces.is_some() {
-            self.scorer.score_batch::<true>(
-                self.library,
-                flats,
-                self.batch,
-                self.traces,
-                &mut self.workers,
-            )
+            self.score_batch::<true>(flats)
         } else {
-            self.scorer.score_batch::<false>(
-                self.library,
-                flats,
-                self.batch,
-                None,
-                &mut self.workers,
-            )
+            self.score_batch::<false>(flats)
         }
+    }
+
+    fn score_batch<const TRACE: bool>(
+        &mut self,
+        flats: &[FlatIdx],
+    ) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
+        let Self {
+            scorer,
+            library,
+            batch,
+            traces,
+            ref mut workers,
+        } = *self;
+        let num_cycles = scorer.num_cycles();
+        let results = workers.fold_reduce(
+            flats,
+            || {
+                tracing::debug!(
+                    target: "alloc_track",
+                    phase = "phase3_score",
+                    num_cycles,
+                    max_frags = TOP_N_FRAGMENTS,
+                    "worker init: MainWorker"
+                );
+                MainWorker::new(num_cycles, scorer.scoring.main)
+            },
+            |worker, chunk| {
+                let mut acc = IonSearchAccumulator::default();
+                for &flat in chunk {
+                    let query = library.item_at(flat);
+                    let mut trace = if TRACE {
+                        traces
+                            .expect("traced batch has trace slots")
+                            .get(&flat)
+                            .map(|entry| entry.lock().expect("trace slot poisoned"))
+                    } else {
+                        None
+                    };
+                    let _span =
+                        tracing::span!(tracing::Level::TRACE, "score_calibrated_item").entered();
+                    let mut timings = ScoreTimings::default();
+                    let result = scorer.score_main::<TRACE>(
+                        &query,
+                        flat,
+                        batch,
+                        worker,
+                        &mut timings,
+                        trace.as_deref_mut(),
+                    );
+                    if TRACE && let Some(mut trace) = trace {
+                        trace.record(&result);
+                    }
+                    acc.fold((result.map_err(|rejected| rejected.reason), timings));
+                }
+                acc
+            },
+            IonSearchAccumulator::merge,
+        );
+        (results.res, results.timings, results.skips)
     }
 }
 
@@ -508,76 +555,6 @@ impl<I: ScorerQueriable> Scorer<I> {
             traces,
             workers: BlockWorkers::new(),
         }
-    }
-
-    fn score_batch<const TRACE: bool>(
-        &self,
-        lib: &ReferenceLibrary,
-        flats: &[FlatIdx],
-        batch: BatchScoring<'_, '_>,
-        traces: Option<&TraceSlots>,
-        workers: &mut BlockWorkers<MainWorker>,
-    ) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
-        let get_item = |f| lib.item_at(f);
-        let num_cycles = self.num_cycles();
-        // `fold_reduce` scores contiguous blocks, driving the flyweight by
-        // index; the flyweight itself is never stored.
-        // All Phase 3 extractions retain at most this many fragment rows.
-        let max_frags = TOP_N_FRAGMENTS;
-
-        // Range rejects, also folded by the kernel.
-        let precursor_oofr_count = flats
-            .iter()
-            .filter(|&&f| !self.admits(&get_item(f)))
-            .count() as u32;
-
-        let mut results = workers.fold_reduce(
-            flats,
-            || {
-                tracing::debug!(
-                    target: "alloc_track",
-                    phase = "phase3_score",
-                    num_cycles,
-                    max_frags,
-                    "worker init: MainWorker"
-                );
-                MainWorker::new(num_cycles, self.scoring.main)
-            },
-            |worker, chunk| {
-                let mut acc = IonSearchAccumulator::default();
-                for &flat in chunk {
-                    let q = get_item(flat);
-                    let mut trace = if TRACE {
-                        traces
-                            .expect("traced batch has trace slots")
-                            .get(&flat)
-                            .map(|entry| entry.lock().expect("trace slot poisoned"))
-                    } else {
-                        None
-                    };
-                    let _span =
-                        tracing::span!(tracing::Level::TRACE, "score_calibrated_item").entered();
-                    let mut t = ScoreTimings::default();
-                    let result = self.score_main::<TRACE>(
-                        &q,
-                        flat,
-                        batch,
-                        worker,
-                        &mut t,
-                        trace.as_deref_mut(),
-                    );
-                    if TRACE && let Some(mut trace) = trace {
-                        trace.record(&result);
-                    }
-                    acc.fold((result.map_err(|rejected| rejected.reason), t));
-                }
-                acc
-            },
-            IonSearchAccumulator::merge,
-        );
-
-        results.skips.precursor_out_of_fragmented_range = precursor_oofr_count;
-        (results.res, results.timings, results.skips)
     }
 
     /// Calibrant search for one query: the pick and the calibrant rank at
