@@ -27,7 +27,10 @@ use crate::data_sources::reference_library::{
     RefQuery,
     ReferenceLibrary,
 };
-use crate::rt_calibration::ObservedRTSeconds;
+use crate::rt_calibration::{
+    ObservedRTSeconds,
+    ScoringCalibration,
+};
 use crate::scoring::query_bounds::QueryBounds;
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
@@ -159,9 +162,7 @@ impl Rejected {
 
 #[derive(Clone, Copy)]
 struct BatchScoring<'a, 'index> {
-    bounds: &'a QueryBounds,
-    /// The calibration's Poisson gain; `None` leaves Poisson evidence missing.
-    poisson_gain: Option<f64>,
+    calibration: &'a ScoringCalibration,
     shadow: Option<&'a ShadowRun<'index>>,
 }
 
@@ -365,7 +366,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         (lo as f64 / 1000.0, hi as f64 / 1000.0)
     }
 
-    /// Main scoring of one query within `batch.bounds`: the range gate, the
+    /// Main scoring of one query within the calibrated bounds: the range gate, the
     /// primary extraction, the pick and its apex blocks, Poisson evidence,
     /// the at-apex spectrum and the row. A traced candidate gets its
     /// extraction window written here; the caller records the outcome.
@@ -389,7 +390,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             });
         }
         gate_expected_fragments(query).map_err(Rejected::at(Phase3Stage::ExpectedFragments))?;
-        let bounds = batch.bounds;
+        let bounds = batch.calibration.bounds();
         let MainWorker {
             extraction,
             traces,
@@ -440,7 +441,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                     let poisson = measure_poisson(
                         &located,
                         query.iter_expected_fragments(),
-                        batch.poisson_gain,
+                        batch.calibration,
                     );
                     Ok::<_, crate::errors::DataProcessingError>((located, apex, poisson))
                 },
@@ -489,14 +490,11 @@ impl<I: ScorerQueriable> Scorer<I> {
         })
     }
 
-    /// Create a scorer that keeps its scratch across Phase 3 batches. Queries
-    /// look within `bounds`; `poisson_gain` (the calibration's) enables Poisson
-    /// evidence.
+    /// Create a scorer that keeps its scratch across Phase 3 batches.
     pub fn batch_scorer<'a, 'index>(
         &'a self,
         library: &'a ReferenceLibrary,
-        bounds: &'a QueryBounds,
-        poisson_gain: Option<f64>,
+        calibration: &'a ScoringCalibration,
         traces: Option<&'a TraceSlots>,
         shadow: Option<&'a ShadowRun<'index>>,
     ) -> BatchScorer<'a, 'index, I> {
@@ -504,8 +502,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             scorer: self,
             library,
             batch: BatchScoring {
-                bounds,
-                poisson_gain,
+                calibration,
                 shadow,
             },
             traces,
@@ -900,7 +897,7 @@ mod tests {
         assert_eq!(in_range, 4);
 
         let flats: Vec<_> = lib.geometry().flats().collect();
-        let bounds = QueryBounds::broad(
+        let calibration = ScoringCalibration::broad(
             &timsquery::Tolerance::default(),
             scorer.index.ms1_cycle_mapping(),
         );
@@ -909,7 +906,7 @@ mod tests {
             .map(|&flat| (flat, Mutex::new(Phase3Trace::default())))
             .collect::<TraceSlots>();
         for trace in [None, Some(&trace)] {
-            let mut scorer = scorer.batch_scorer(&lib, &bounds, None, trace, None);
+            let mut scorer = scorer.batch_scorer(&lib, &calibration, trace, None);
             let mut skips = SkipCounts::default();
             let results = flats
                 .chunks(2)

@@ -334,7 +334,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         if expected_mobility_count > 0 {
             assert!((calibration.errors().mobility_pct.mean - 1.0).abs() < 0.01);
         } else {
-            assert_eq!(calibration.mobility_tolerance(), &configured.mobility);
+            assert_eq!(&calibration.peak_tolerance().mobility, &configured.mobility);
         }
         let queries = pipeline.index.queries.lock().unwrap();
         assert_eq!(queries.len(), 1);

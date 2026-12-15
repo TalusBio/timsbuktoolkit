@@ -702,12 +702,12 @@ mod tests {
             scoring: timsseek::scoring::params::ScoringParams::default(),
         };
         let batch: Vec<_> = library.geometry().flats().collect();
-        let broad = timsseek::scoring::QueryBounds::broad(
+        let calibration = timsseek::rt_calibration::ScoringCalibration::broad(
             &timsquery::Tolerance::default(),
             scorer.index.ms1_cycle_mapping(),
         );
         let (scored, _, skips) = scorer
-            .batch_scorer(&library, &broad, None, Some(&trace.phase3), None)
+            .batch_scorer(&library, &calibration, Some(&trace.phase3), None)
             .score(&batch);
         assert!(scored.is_empty());
         assert_eq!(skips.fragments_outside_scan_range, 3);

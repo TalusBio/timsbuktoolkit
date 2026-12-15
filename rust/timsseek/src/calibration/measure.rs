@@ -138,8 +138,8 @@ where
         ErrorStats::from_slice(&measured.mobility_errors_pct),
         ErrorStats::from_slice(&measured.rt_residuals_seconds),
         derivation,
-    )
-    .with_poisson_gain(ms2_intensity_per_count))
+        ms2_intensity_per_count,
+    ))
 }
 
 fn report_match_rate(matched: usize, total: usize) {

@@ -200,15 +200,12 @@ pub(super) mod calib_dash_hook {
             let Some(d) = dash.inner.as_mut() else {
                 return;
             };
+            let peak = calibration.peak_tolerance();
             let (
                 timsquery::models::tolerance::MzTolerance::Ppm(ms1_mz),
                 timsquery::models::tolerance::MzTolerance::Ppm(ms2_mz),
                 timsquery::models::tolerance::MobilityTolerance::Pct(mobility),
-            ) = (
-                calibration.ms1_mz_tolerance(),
-                calibration.ms2_mz_tolerance(),
-                calibration.mobility_tolerance(),
-            )
+            ) = (&peak.ms1, &peak.ms2, &peak.mobility)
             else {
                 return;
             };

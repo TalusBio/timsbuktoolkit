@@ -133,8 +133,6 @@ mod tests {
     use timsseek::rt_calibration::{
         CalibrationRecord,
         CalibrationResult,
-        DerivationParams,
-        ErrorStats,
     };
 
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -142,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_mass_only_calibration_clears_previous_rt_fit() {
+    fn loading_calibration_without_rt_fit_clears_previous_rt_fit() {
         let mut grid = CalibrationState::deferred(10, 3).unwrap();
         grid.refit(10, [(0.0, 30.0), (100.0, 180.0)].into_iter())
             .unwrap();
@@ -151,17 +149,12 @@ mod tests {
             library_rt_axis: timsquery::RtAxis::Unspecified,
             calibration_state: Some(grid),
         };
-        let calibration = CalibrationResult::from_measurements(
-            CalibrationState::deferred(10, 3).unwrap(),
+        let calibration = CalibrationResult::fallback(
             &Tolerance::default(),
             &timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 600_000]),
-            [&[2.0, 3.0], &[-4.0, -2.0]],
-            ErrorStats::default(),
-            ErrorStats::default(),
-            DerivationParams::default(),
         )
         .with_rt_axis(&timsquery::RtAxis::Absent);
-        let path = temp_path("mass-calibration");
+        let path = temp_path("no-rt-calibration");
         calibration.save_json([0.0, 600.0], 2, &path).unwrap();
         let loaded = viewer.load_from_file(&path, None);
         std::fs::remove_file(&path).unwrap();

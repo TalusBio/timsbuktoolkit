@@ -393,15 +393,32 @@ impl Default for DerivationParams {
     }
 }
 
-/// Independently calibrated dimensions, with an optional RT fit.
-///
-/// The measured [`QueryBounds`] plus the diagnostics `calibration.json`
-/// records. With a curve the bounds own the grid (the source of truth for the
-/// curve, the ridge widths and the points they came from) and the uniform RT
-/// width; without one both are kept here only to be written. Taken by `&` on
-/// every scoring thread; nothing here refits.
-pub struct CalibrationResult {
+/// Effective extraction bounds and the intensity scale for those bounds.
+pub struct ScoringCalibration {
     bounds: QueryBounds,
+    ms2_intensity_per_count: Option<f64>,
+}
+
+impl ScoringCalibration {
+    pub fn broad(tolerance: &Tolerance, cycles: &CycleToRTMapping<MS1CycleIndex>) -> Self {
+        Self {
+            bounds: QueryBounds::broad(tolerance, cycles),
+            ms2_intensity_per_count: None,
+        }
+    }
+
+    pub fn bounds(&self) -> &QueryBounds {
+        &self.bounds
+    }
+
+    pub(crate) fn ms2_intensity_per_count(&self) -> Option<f64> {
+        self.ms2_intensity_per_count
+    }
+}
+
+/// Scoring calibration and the diagnostics recorded in `calibration.json`.
+pub struct CalibrationResult {
+    scoring: ScoringCalibration,
     /// `Some` exactly when the bounds hold no curve.
     unfit: Option<UnfitRt>,
     errors: DimensionErrors,
@@ -409,7 +426,6 @@ pub struct CalibrationResult {
     mz_fits: Option<MzFits>,
     derivation: Option<DerivationParams>,
     library_rt_axis: timsquery::RtAxis,
-    ms2_intensity_per_count: Option<f64>,
 }
 
 /// The RT record of a calibration whose grid holds no curve, kept only to be
@@ -419,32 +435,37 @@ struct UnfitRt {
     uniform_minutes: f32,
 }
 
-/// The bounds over `grid`: its curve when it holds one, else the full run and
-/// the grid reset, to be written in their place.
-fn bounds_over(
+/// Build scoring inputs and keep an unfitted grid only for diagnostics.
+fn scoring_over(
     mut grid: CalibratedGrid,
     rt_tolerance_minutes: f32,
     rt_floor_minutes: f32,
     peak: PeakTolerance,
     mobility_measured: bool,
     cycles: &CycleToRTMapping<MS1CycleIndex>,
-) -> (QueryBounds, Option<UnfitRt>) {
-    if grid.curve().is_none() {
+    ms2_intensity_per_count: Option<f64>,
+) -> (ScoringCalibration, Option<UnfitRt>) {
+    let (curve, unfit) = if grid.curve().is_some() {
+        let curve = RtCurve {
+            grid,
+            uniform_minutes: rt_tolerance_minutes,
+            floor_minutes: rt_floor_minutes,
+        };
+        (Some(curve), None)
+    } else {
         grid.reset();
-        let bounds = QueryBounds::measured(None, peak, mobility_measured, cycles);
         let unfit = UnfitRt {
             grid,
             uniform_minutes: rt_tolerance_minutes,
         };
-        return (bounds, Some(unfit));
-    }
-    let curve = RtCurve {
-        grid,
-        uniform_minutes: rt_tolerance_minutes,
-        floor_minutes: rt_floor_minutes,
+        (None, Some(unfit))
     };
-    let bounds = QueryBounds::measured(Some(curve), peak, mobility_measured, cycles);
-    (bounds, None)
+    let scoring = ScoringCalibration {
+        bounds: QueryBounds::measured(curve, peak, mobility_measured, cycles),
+        ms2_intensity_per_count: ms2_intensity_per_count
+            .filter(|&scale| scale.is_finite() && scale > 0.0),
+    };
+    (scoring, unfit)
 }
 
 impl CalibrationResult {
@@ -467,24 +488,24 @@ impl CalibrationResult {
             quad: QuadTolerance::Absolute((0.1, 0.1)),
         };
         let mobility_measured = errors.mobility_pct.n > 0;
-        let (bounds, unfit) = bounds_over(
+        let (scoring, unfit) = scoring_over(
             state,
             rt_tolerance_minutes,
             DEFAULT_RT_FLOOR_MINUTES,
             peak,
             mobility_measured,
             cycles,
+            None,
         );
         assert!(unfit.is_none());
         Ok(Self {
-            bounds,
+            scoring,
             unfit,
             errors,
             mz_error_histograms: None,
             mz_fits: None,
             derivation: None,
             library_rt_axis: timsquery::RtAxis::Unspecified,
-            ms2_intensity_per_count: None,
         })
     }
 
@@ -494,22 +515,13 @@ impl CalibrationResult {
         self
     }
 
-    pub fn with_poisson_gain(mut self, ms2_intensity_per_count: Option<f64>) -> Self {
-        self.ms2_intensity_per_count =
-            ms2_intensity_per_count.filter(|&scale| scale.is_finite() && scale > 0.0);
-        self
-    }
-
-    pub fn poisson_gain(&self) -> Option<f64> {
-        self.ms2_intensity_per_count
-    }
-
     pub fn has_rt_calibration(&self) -> bool {
-        self.bounds.rt_curve().is_some()
+        self.scoring.bounds.rt_curve().is_some()
     }
 
     /// Each axis with no measurements retains its configured extraction window.
-    pub fn from_measurements(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn from_measurements(
         state: CalibratedGrid,
         configured: &Tolerance,
         cycles: &CycleToRTMapping<MS1CycleIndex>,
@@ -517,6 +529,7 @@ impl CalibrationResult {
         mobility_pct: ErrorStats,
         rt_seconds: ErrorStats,
         derivation: DerivationParams,
+        ms2_intensity_per_count: Option<f64>,
     ) -> Self {
         let [ms1_samples, ms2_samples] = mz_samples;
         let ms1_mz_ppm = ErrorStats::from_slice(ms1_samples);
@@ -539,16 +552,17 @@ impl CalibrationResult {
         if mobility_measured {
             peak.mobility = MobilityTolerance::Pct(windows.mobility_pct);
         }
-        let (bounds, unfit) = bounds_over(
+        let (scoring, unfit) = scoring_over(
             state,
             windows.rt_minutes,
             derivation.floors.rt_minutes,
             peak,
             mobility_measured,
             cycles,
+            ms2_intensity_per_count,
         );
         Self {
-            bounds,
+            scoring,
             unfit,
             errors,
             mz_error_histograms: Some(MzErrorHistograms {
@@ -561,13 +575,11 @@ impl CalibrationResult {
             }),
             derivation: Some(derivation),
             library_rt_axis: timsquery::RtAxis::Unspecified,
-            ms2_intensity_per_count: None,
         }
     }
 
-    /// Where scoring looks under this calibration.
-    pub fn bounds(&self) -> &QueryBounds {
-        &self.bounds
+    pub fn into_scoring(self) -> ScoringCalibration {
+        self.scoring
     }
 
     /// The grid this was fit on -- the source for the curve, the ridge widths and
@@ -579,7 +591,7 @@ impl CalibrationResult {
     /// The grid and the uniform RT width, from whichever of the bounds and
     /// the result holds them.
     fn rt_record(&self) -> (&CalibratedGrid, f32) {
-        match (self.bounds.rt_curve(), &self.unfit) {
+        match (self.scoring.bounds.rt_curve(), &self.unfit) {
             (Some(curve), None) => (&curve.grid, curve.uniform_minutes),
             (None, Some(unfit)) => (&unfit.grid, unfit.uniform_minutes),
             _ => unreachable!("exactly one of the bounds and the result holds the RT record"),
@@ -600,16 +612,8 @@ impl CalibrationResult {
         self.rt_record().1
     }
 
-    pub fn ms1_mz_tolerance(&self) -> &MzTolerance {
-        &self.bounds.peak().ms1
-    }
-
-    pub fn ms2_mz_tolerance(&self) -> &MzTolerance {
-        &self.bounds.peak().ms2
-    }
-
-    pub fn mobility_tolerance(&self) -> &MobilityTolerance {
-        &self.bounds.peak().mobility
+    pub fn peak_tolerance(&self) -> &PeakTolerance {
+        self.scoring.bounds.peak()
     }
 
     /// Summary of ridge width measurements for reporting.
@@ -628,12 +632,12 @@ impl CalibrationResult {
         n_scored: usize,
         path: &std::path::Path,
     ) -> Result<(), String> {
-        let peak = self.bounds.peak().clone();
+        let peak = self.peak_tolerance().clone();
         let residuals = ResidualBlock {
             errors: self.errors.clone(),
             mz_error_histograms: self.mz_error_histograms.clone(),
             mz_fits: self.mz_fits,
-            poisson_gain: self.ms2_intensity_per_count,
+            poisson_gain: self.scoring.ms2_intensity_per_count(),
             derivation: self.derivation.clone().unwrap_or_default(),
             tolerance: Tolerance {
                 ms1: peak.ms1,
@@ -665,6 +669,7 @@ impl CalibrationResult {
             ErrorStats::default(),
             ErrorStats::default(),
             DerivationParams::default(),
+            None,
         )
     }
 }
@@ -723,9 +728,12 @@ mod tests {
                 ErrorStats::from_slice(if mob { &[0.2, 0.3, 0.4] } else { &[] }),
                 ErrorStats::default(),
                 DerivationParams::default(),
+                Some(2.5),
             );
             assert!(!result.has_rt_calibration());
-            let bounds = result.bounds();
+            let scoring = &result.scoring;
+            assert_eq!(scoring.ms2_intensity_per_count(), Some(2.5));
+            let bounds = scoring.bounds();
             assert!(
                 bounds
                     .primary(Some(LibraryRT(20.0)))
@@ -753,6 +761,7 @@ mod tests {
             let (saved, _) = SavedCalibration::read(&path, None).unwrap();
             assert!(saved.calibration().points.is_empty());
             let residuals = saved.residuals.unwrap();
+            assert_eq!(residuals.poisson_gain, Some(2.5));
             assert_eq!(residuals.tolerance.ms1, primary.ms1);
             assert_eq!(residuals.tolerance.ms2, primary.ms2);
             assert_eq!(residuals.tolerance.mobility, primary.mobility);
@@ -876,7 +885,7 @@ mod tests {
         CycleToRTMapping::new(vec![0, 600_000, 1_200_000])
     }
 
-    fn no_curve_calibration() -> CalibrationResult {
+    fn no_curve_calibration(ms2_intensity_per_count: Option<f64>) -> CalibrationResult {
         CalibrationResult::from_measurements(
             CalibratedGrid::deferred(10, 3).unwrap(),
             &Tolerance::default(),
@@ -885,6 +894,7 @@ mod tests {
             ErrorStats::default(),
             ErrorStats::default(),
             DerivationParams::default(),
+            ms2_intensity_per_count,
         )
     }
 
@@ -901,11 +911,19 @@ mod tests {
     /// `read` -> `from_snapshot` -> `new`.
     #[test]
     fn unavailable_calibration_never_reinterprets_the_input_as_seconds() {
-        let calibration = no_curve_calibration();
+        let calibration = no_curve_calibration(None).into_scoring();
         let bounds = calibration.bounds();
         for library_rt in [LibraryRT(-20.0), LibraryRT(0.0)] {
             let rt = bounds.primary(Some(library_rt)).unwrap();
             assert!(rt.center().is_none(), "{library_rt:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_intensity_scales_are_unmeasured() {
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let scoring = no_curve_calibration(Some(scale)).into_scoring();
+            assert_eq!(scoring.ms2_intensity_per_count(), None, "{scale}");
         }
     }
 
@@ -967,7 +985,7 @@ mod tests {
 
     #[test]
     fn a_calibration_without_a_curve_records_no_curve() {
-        let dir = save_fixture(&no_curve_calibration());
+        let dir = save_fixture(&no_curve_calibration(None));
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("calibration.json")).unwrap())
                 .unwrap();
@@ -1085,7 +1103,9 @@ mod tests {
 
         // The primary window folds the curve, the ridge widths and the floors
         // together, so matching it across the library RT range covers all three.
-        let window = |calibration: &CalibrationResult, rt| {
+        let original = original.into_scoring();
+        let reloaded = reloaded.into_scoring();
+        let window = |calibration: &ScoringCalibration, rt| {
             let window = calibration.bounds().primary(Some(rt)).unwrap();
             let bounds = window.bounds();
             (

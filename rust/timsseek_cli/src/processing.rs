@@ -37,8 +37,8 @@ use timsseek::ml::{
     rescore_with,
 };
 use timsseek::rt_calibration::{
-    CalibrationResult,
     MzFitOutcome,
+    ScoringCalibration,
 };
 use timsseek::scoring::phase1_dump::Phase1Dump;
 use timsseek::scoring::pipeline::{
@@ -51,7 +51,6 @@ use timsseek::scoring::timings::{
 };
 use timsseek::scoring::{
     PipelineReport,
-    QueryBounds,
     ResultMode,
     RunPlan,
     ScoreTimings,
@@ -149,7 +148,7 @@ fn write_feature_stats_sidecar(
 fn score_raw<I: ScorerQueriable>(
     plan: &RunPlan<'_>,
     pipeline: &Scorer<I>,
-    broad: &QueryBounds,
+    calibration: &ScoringCalibration,
     options: &PipelineOptions<'_>,
     mut trace: Option<PrecursorTrace<'_>>,
 ) -> Result<PipelineReport, TimsSeekError> {
@@ -165,12 +164,11 @@ fn score_raw<I: ScorerQueriable>(
     let mut writer =
         timsseek::scoring::parquet_writer::ResultParquetWriter::new(&path, 20_000, plan)
             .map_err(io_error)?;
-    let shadow = pipeline.prepare_shadows(broad)?;
+    let shadow = pipeline.prepare_shadows(calibration.bounds())?;
     let run = ScoreRun {
         library,
         pipeline,
-        bounds: broad,
-        poisson_gain: None,
+        calibration,
         chunk_size: options.chunk_size,
         trace: trace.as_ref(),
         shadow: shadow.as_ref(),
@@ -231,8 +229,7 @@ fn set_phase3_timers(report: &mut PipelineReport, timings: &ScoreTimings) {
 struct ScoreRun<'a, 'index, I: ScorerQueriable> {
     library: &'a ReferenceLibrary,
     pipeline: &'a Scorer<I>,
-    bounds: &'a QueryBounds,
-    poisson_gain: Option<f64>,
+    calibration: &'a ScoringCalibration,
     chunk_size: usize,
     trace: Option<&'a PrecursorTrace<'a>>,
     shadow: Option<&'a ShadowRun<'index>>,
@@ -257,8 +254,7 @@ impl<I: ScorerQueriable> ScoreRun<'_, '_, I> {
         let progress = make_progress_bar(n_chunks as u64, "Phase 3");
         let mut batch_scorer = self.pipeline.batch_scorer(
             self.library,
-            self.bounds,
-            self.poisson_gain,
+            self.calibration,
             self.trace.map(|trace| &trace.phase3),
             self.shadow,
         );
@@ -329,7 +325,7 @@ where
         + alloc_track::HeapSize,
 {
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
-    let broad = QueryBounds::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
+    let broad = ScoringCalibration::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
     // One column/lane selection for the run: the writer, the rescorer and the
     // dashboard read it. Built before scoring, since raw output streams.
     let plan = RunPlan::new(speclib);
@@ -377,7 +373,7 @@ where
         library: phase1_lib,
         link: &link,
         config: calib_config,
-        bounds: &broad,
+        bounds: broad.bounds(),
         batch_size: chunk_size,
     };
     let step = TimedStep::begin("Phase 1: Prescore");
@@ -439,12 +435,13 @@ where
         );
     }
     let fits = calibration.mz_fits();
+    let peak = calibration.peak_tolerance();
     println!(
         "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}   RT fit: {}",
-        mz_fit_summary(calibration.ms1_mz_tolerance(), fits.map(|f| f.ms1)),
-        mz_fit_summary(calibration.ms2_mz_tolerance(), fits.map(|f| f.ms2)),
+        mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
+        mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
         if pipeline.index.mobility_kind().is_scoreable() {
-            format!("{:?}", calibration.mobility_tolerance())
+            format!("{:?}", peak.mobility)
         } else {
             "disabled (no searchable axis)".to_owned()
         },
@@ -465,6 +462,7 @@ where
     }
 
     calib_dash_hook::show_final(&mut calib_dash_state, &calibration);
+    let calibration = calibration.into_scoring();
 
     let shadow = pipeline.prepare_shadows(calibration.bounds())?;
 
@@ -653,7 +651,7 @@ where
 fn phase3_score<I: ScorerQueriable>(
     speclib: &ReferenceLibrary,
     pipeline: &Scorer<I>,
-    calibration: &CalibrationResult,
+    calibration: &ScoringCalibration,
     chunk_size: usize,
     trace: Option<&PrecursorTrace<'_>>,
     shadow: Option<&ShadowRun<'_>>,
@@ -673,8 +671,7 @@ fn phase3_score<I: ScorerQueriable>(
     let run = ScoreRun {
         library: speclib,
         pipeline,
-        bounds: calibration.bounds(),
-        poisson_gain: calibration.poisson_gain(),
+        calibration,
         chunk_size,
         trace,
         shadow,

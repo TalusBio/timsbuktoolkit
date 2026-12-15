@@ -5,6 +5,7 @@ use timsquery::models::MzMajorIntensityArray;
 use timsseek_macros::ScoreBlock;
 
 use crate::data_sources::reference_library::MAX_FRAGMENTS;
+use crate::rt_calibration::ScoringCalibration;
 use crate::scoring::apex_finding::Located;
 use crate::scoring::pipeline::TOP_N_FRAGMENTS;
 
@@ -41,13 +42,13 @@ struct Fragment<'a> {
 
 /// Poisson evidence at `located`'s pick, on its raw extraction and apex
 /// profile, against the unpruned `predicted` fragments.
-/// [`PoissonEvidence::MISSING`] without a calibration gain.
+/// [`PoissonEvidence::MISSING`] without a measured intensity scale.
 pub(crate) fn measure_poisson(
     located: &Located<'_, IonAnnot>,
     predicted: impl Iterator<Item = (IonAnnot, f32)>,
-    gain: Option<f64>,
+    calibration: &ScoringCalibration,
 ) -> PoissonEvidence {
-    let Some(gain) = gain else {
+    let Some(gain) = calibration.ms2_intensity_per_count() else {
         return PoissonEvidence::MISSING;
     };
     let pick = located.pick();
