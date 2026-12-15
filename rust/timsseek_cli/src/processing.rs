@@ -203,10 +203,6 @@ fn execute_raw_pipeline<I: ScorerQueriable>(
     Ok(report)
 }
 
-#[cfg_attr(
-    feature = "instrumentation",
-    tracing::instrument(skip_all, level = "trace")
-)]
 pub struct PipelineOptions<'a> {
     pub chunk_size: usize,
     pub output: &'a OutputConfig,
