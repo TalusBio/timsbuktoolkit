@@ -2,7 +2,6 @@ use super::config::OutputConfig;
 use crate::artifacts::{
     FEATURE_IMPORTANCE_TSV,
     FEATURE_STATS_TSV,
-    PHASE1_CANDIDATES_TSV,
     RESULTS_PARQUET,
 };
 use crate::mem_log::{
@@ -12,18 +11,11 @@ use crate::mem_log::{
 use crate::run_summary::RunInput;
 use indicatif::ProgressIterator;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
-use timsquery::models::tolerance::MzTolerance;
 use timsquery::{
     IndexedTimstofPeaks,
     Tolerance,
 };
-use timsseek::calibration::{
-    CalibrantInputs,
-    Calibrants,
-    CalibrationConfig,
-    RtLink,
-    calibrate,
-};
+use timsseek::calibration::CalibrationConfig;
 use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::errors::TimsSeekError;
 use timsseek::ml::qvalues::{
@@ -36,11 +28,8 @@ use timsseek::ml::{
     RescoreSeedSalt,
     rescore_with,
 };
-use timsseek::rt_calibration::{
-    MzFitOutcome,
-    ScoringCalibration,
-};
-use timsseek::scoring::phase1_dump::Phase1Dump;
+use timsseek::rt_calibration::ScoringCalibration;
+use timsseek::scoring::parquet_writer::ResultParquetWriter;
 use timsseek::scoring::pipeline::{
     Scorer,
     ShadowRun,
@@ -77,11 +66,7 @@ use precursor_trace::{
     TraceSelection,
 };
 
-use calibration::{
-    calib_dash_hook,
-    check_rt_scale_compatibility,
-    search_calibrants,
-};
+use calibration::calibrate_sample;
 
 fn write_tsv(
     path: &std::path::Path,
@@ -161,9 +146,7 @@ fn score_raw<I: ScorerQueriable>(
         source,
         path: Some(path.clone()),
     };
-    let mut writer =
-        timsseek::scoring::parquet_writer::ResultParquetWriter::new(&path, 20_000, plan)
-            .map_err(io_error)?;
+    let mut writer = ResultParquetWriter::new(&path, 20_000, plan).map_err(io_error)?;
     let shadow = pipeline.prepare_shadows(calibration.bounds())?;
     let run = ScoreRun {
         library,
@@ -183,21 +166,14 @@ fn score_raw<I: ScorerQueriable>(
         let step = TimedStep::begin("Phase 3.5: Shadow scores");
         shadow.score(&mut rows, library)?;
         step.finish();
-        for row in rows {
-            writer.add(row).map_err(io_error)?;
-        }
+        write_rows(&mut writer, rows).map_err(io_error)?;
         scores
     } else {
-        run.score(|batch| {
-            for row in batch {
-                writer.add(row).map_err(io_error)?;
-            }
-            Ok(())
-        })?
+        run.score(|batch| write_rows(&mut writer, batch).map_err(io_error))?
     };
     writer.close().map_err(io_error)?;
     if let Some(trace) = &mut trace {
-        trace.write(library, &path, true)?;
+        trace.write(library, &path, plan.mode())?;
     }
     let mut report = PipelineReport {
         raw_scores: true,
@@ -298,21 +274,6 @@ pub struct PipelineOptions<'a> {
     pub phase1_candidates: bool,
 }
 
-fn mz_fit_summary(tolerance: &MzTolerance, outcome: Option<MzFitOutcome>) -> String {
-    let (estimate, status) = match outcome {
-        Some(MzFitOutcome::Fitted(fit)) => (Some(fit), ""),
-        Some(MzFitOutcome::Fallback { estimate, .. }) => (estimate, ", fallback"),
-        None => (None, ""),
-    };
-    match estimate {
-        Some(fit) => format!(
-            "{tolerance:?} (mu={:+.3} ppm, sigma={:.3} ppm, bg={:.3}{status})",
-            fit.mu, fit.sigma, fit.background_fraction,
-        ),
-        None => format!("{tolerance:?} (mu=n/a, sigma=n/a, bg=n/a{status})"),
-    }
-}
-
 pub fn execute_pipeline<I>(
     speclib: &ReferenceLibrary,
     calib_lib: Option<&ReferenceLibrary>,
@@ -326,8 +287,6 @@ where
 {
     let mut trace = options.trace_selection.map(PrecursorTrace::new);
     let broad = ScoringCalibration::broad(options.tolerance, pipeline.index.ms1_cycle_mapping());
-    // One column/lane selection for the run: the writer, the rescorer and the
-    // dashboard read it. Built before scoring, since raw output streams.
     let plan = RunPlan::new(speclib);
     if plan.mode() == ResultMode::Raw {
         return score_raw(&plan, pipeline, &broad, options, trace);
@@ -336,137 +295,22 @@ where
         chunk_size,
         output: out_path,
         max_qvalue,
-        tolerance,
-        calibration: calib_config,
         no_feature_stats,
         rescore_model,
         rescore_seed_salt,
-        phase1_candidates,
         ..
     } = *options;
-    // === PHASE 1: Broad prescore -> collect top calibrants ===
-    // Use calibration library if provided, otherwise fall back to main speclib
-    let phase1_lib = calib_lib.unwrap_or(speclib);
-    if let Some(clib) = calib_lib {
-        info!(
-            "Phase 1: Broad prescore using calibration library ({} entries)...",
-            clib.len()
-        );
-        check_rt_scale_compatibility(speclib, clib);
-    } else {
-        info!("Phase 1: Broad prescore (unrestricted RT)...");
-    }
-    let link = calib_lib.map_or_else(RtLink::identity, |_| RtLink::to_main(speclib));
-    // Reset the `for_each_peak` filter-funnel counters so the per-phase
-    // dump reflects just this phase's work. Both calls no-op when the
-    // `query-instr` feature is disabled.
-    timscentroid::indexing::reset_for_each_peak_funnel();
-    let dump_path = std::path::Path::new(&out_path.uri).join(PHASE1_CANDIDATES_TSV);
-    let dump = phase1_candidates
-        .then(|| Phase1Dump::create(&dump_path))
-        .transpose()
-        .map_err(|source| TimsSeekError::Io {
-            source,
-            path: Some(dump_path.clone()),
-        })?;
-    let inputs = CalibrantInputs {
-        library: phase1_lib,
-        link: &link,
-        config: calib_config,
-        bounds: broad.bounds(),
-        batch_size: chunk_size,
-    };
-    let step = TimedStep::begin("Phase 1: Prescore");
-    let (
-        Calibrants {
-            picks: calibrants,
-            timings: phase1_timings,
-        },
-        mut calib_dash_state,
-    ) = search_calibrants(pipeline, &inputs, dump.as_ref());
-    if let Some(dump) = dump {
-        dump.finish().map_err(|source| TimsSeekError::Io {
-            source,
-            path: Some(dump_path),
-        })?;
-    }
-    let phase1_ms = step
-        .finish_with(format_args!(
-            "{} calibrants/ {} candidates",
-            calibrants.len(),
-            phase1_timings.n_scored
-        ))
-        .as_millis() as u64;
-    alloc_track::snap!("Phase 1: Prescore");
-    mem_log::log_phase("prescore", speclib, &pipeline.index, Candidates::None);
-    timscentroid::indexing::dump_for_each_peak_funnel("Phase 1");
-    timscentroid::indexing::reset_for_each_peak_funnel();
-    info!(
-        "Phase 1 detail: extraction {:?}, scoring {:?}, {} passed filter, {} scored",
-        phase1_timings.extraction,
-        phase1_timings.scoring,
-        phase1_timings.n_passed_filter,
-        phase1_timings.n_scored,
-    );
-
-    // === PHASE 2: Calibration (fit RT + measure errors + derive tolerances) ===
-    info!("Phase 2: Calibration...");
-    let step = TimedStep::begin_deferred("Phase 2: Calibrate");
-    let calibration = calibrate(pipeline, &inputs, &calibrants, tolerance)
-        .with_rt_axis(speclib.geometry().rt_axis());
-    let phase2_ms = step
-        .finish_with(format_args!(
-            "{} fit points → {} path nodes",
-            calibration.state().fit_points().len(),
-            calibration.ridge_width_summary().map_or(0, |s| s.n_columns),
-        ))
-        .as_millis() as u64;
-    alloc_track::snap!("Phase 2: Calibrate");
-    mem_log::log_phase("calibrate", speclib, &pipeline.index, Candidates::None);
-    // Print tolerance summary
-    if let Some(summary) = calibration.ridge_width_summary() {
-        println!(
-            "  RT tolerance (ridge): avg {:.0}s, min {:.0}s, max {:.0}s ({} cols, {:.0}% in-ridge)",
-            summary.weighted_half_width,
-            summary.min_half_width,
-            summary.max_half_width,
-            summary.n_columns,
-            summary.in_ridge_ratio * 100.0,
-        );
-    }
-    let fits = calibration.mz_fits();
-    let peak = calibration.peak_tolerance();
-    println!(
-        "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}   RT fit: {}",
-        mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
-        mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
-        if pipeline.index.mobility_kind().is_scoreable() {
-            format!("{:?}", peak.mobility)
-        } else {
-            "disabled (no searchable axis)".to_owned()
-        },
-        calibration.has_rt_calibration()
-    );
-
-    // Save the calibration for the viewer to load.
-    {
-        let (rt_lo_ms, rt_hi_ms) = pipeline.index.ms1_cycle_mapping().range_milis();
-        let rt_lo = rt_lo_ms as f64 / 1000.0;
-        let rt_hi = rt_hi_ms as f64 / 1000.0;
-        let cal_json_path = std::path::Path::new(&out_path.uri).join("calibration.json");
-        if let Err(e) = calibration.save_json([rt_lo, rt_hi], phase1_lib.len(), &cal_json_path) {
-            tracing::warn!("Failed to save calibration: {}", e);
-        } else {
-            info!("Saved calibration to {:?}", cal_json_path);
-        }
-    }
-
-    calib_dash_hook::show_final(&mut calib_dash_state, &calibration);
-    let calibration = calibration.into_scoring();
-
+    let mut report = PipelineReport::default();
+    let calibration = calibrate_sample(
+        speclib,
+        calib_lib,
+        pipeline,
+        broad.bounds(),
+        options,
+        &mut report,
+    )?;
     let shadow = pipeline.prepare_shadows(calibration.bounds())?;
 
-    // === PHASE 3: Narrow scoring with calibrated tolerances ===
     info!("Phase 3: Scoring with calibrated extraction...");
     timscentroid::indexing::reset_for_each_peak_funnel();
     let step = TimedStep::begin("Phase 3: Score");
@@ -495,7 +339,6 @@ where
         timscentroid::indexing::reset_for_each_peak_funnel();
     }
 
-    // === PHASE 4: Target-decoy competition ===
     mem_log::log_phase(
         "compete_start",
         speclib,
@@ -504,11 +347,12 @@ where
     );
     let step = TimedStep::begin("Phase 4: Compete");
     let competed = timsseek::scoring::competition::compete(results, speclib, trace.as_mut());
-    let total_after_competition = competed.len();
-    let competed_counts =
+    let competed_count = competed.len();
+    report.total_after_competition = competed_count;
+    report.competed =
         TargetDecoyCounts::of(competed.iter().map(|row| row.scoring.identity.is_target));
-    let phase4_ms = step
-        .finish_with(format_args!("{} candidates", total_after_competition))
+    report.phase4_competition_ms = step
+        .finish_with(format_args!("{competed_count} candidates"))
         .as_millis() as u64;
     alloc_track::snap!("Phase 4: Compete");
     mem_log::log_phase(
@@ -518,92 +362,45 @@ where
         Candidates::Competed(&competed),
     );
 
-    // === PHASE 5: Rescore ===
     let step = TimedStep::begin("Phase 5: Rescore");
-    // The CLI flag overrides the configured model; MLP is the default.
     info!(
         "Phase 5 rescore model: {rescore_model:?}, seed salt: {}",
         rescore_seed_salt.0
     );
     let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, &plan)?;
-    let phase5_ms = step.finish().as_millis() as u64;
+    report.phase5_rescore_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
     mem_log::log_phase("rescore", speclib, &pipeline.index, Candidates::None);
 
-    // Collect q-value threshold counts -- full report to log, key result to stdout
-    let qval_report = report_qvalues_at_thresholds(&data, &[0.01, 0.05, 0.1, 0.5, 1.0]);
-    let mut targets_at_1pct_qval = 0usize;
-    let mut targets_at_5pct_qval = 0usize;
-    let mut targets_at_10pct_qval = 0usize;
-    for &ThresholdCounts { q, targets, decoys } in &qval_report {
-        info!(
-            "q-value threshold {:.2}: {} targets, {} decoys ({} total)",
-            q,
-            targets,
-            decoys,
-            targets + decoys
-        );
-        if (q - 0.01).abs() < 1e-6 {
-            targets_at_1pct_qval = targets;
-        } else if (q - 0.05).abs() < 1e-6 {
-            targets_at_5pct_qval = targets;
-        } else if (q - 0.10).abs() < 1e-6 {
-            targets_at_10pct_qval = targets;
-        }
-    }
+    let _qval_report = record_qvalues(&mut report, &data);
 
-    // Built BEFORE Phase 6, because the writer below consumes `data`. So the
-    // precompute -- including its ~1 GB feature matrix -- runs while nothing is
-    // on disk yet; only the blocking TUI is after the write.
+    // The dashboard needs the full population before the writer consumes it.
     #[cfg(feature = "dashboard")]
-    let dashboard = crate::dashboard::build(&plan, &data, &feature_stats, &qval_report);
+    let dashboard = crate::dashboard::build(&plan, &data, &feature_stats, &_qval_report);
 
-    // === PHASE 6: Write Parquet output ===
     let step = TimedStep::begin("Phase 6: Write output");
     let out_path_pq = std::path::Path::new(&out_path.uri).join(RESULTS_PARQUET);
-    let mut pq_writer =
-        timsseek::scoring::parquet_writer::ResultParquetWriter::new(&out_path_pq, 20_000, &plan)
-            .map_err(|e| TimsSeekError::Io {
-                path: out_path_pq.clone().into(),
-                source: e,
-            })?;
+    let io_error = |source| TimsSeekError::Io {
+        source,
+        path: Some(out_path_pq.clone()),
+    };
+    let mut writer = ResultParquetWriter::new(&out_path_pq, 20_000, &plan).map_err(io_error)?;
+    report.written =
+        write_passing_rows(&mut writer, data, max_qvalue, trace.as_mut()).map_err(io_error)?;
+    writer.close().map_err(io_error)?;
     if let Some(trace) = &mut trace {
-        for res in &data {
-            let qvalue = res.rescored().qvalue;
-            trace.final_q(&res.scoring, qvalue, qvalue <= max_qvalue);
-        }
+        trace.write(speclib, &out_path_pq, plan.mode())?;
     }
-    let mut written = TargetDecoyCounts::default();
-    for res in data {
-        if res.rescored().qvalue <= max_qvalue {
-            written.add(res.scoring.identity.is_target);
-            pq_writer.add(res).map_err(|e| TimsSeekError::Io {
-                path: out_path_pq.clone().into(),
-                source: e,
-            })?;
-        }
-    }
-    pq_writer.close().map_err(|e| TimsSeekError::Io {
-        path: out_path_pq.clone().into(),
-        source: e,
-    })?;
-    if let Some(trace) = &mut trace {
-        trace.write(speclib, &out_path_pq, false)?;
-    }
-    let phase6_ms = step.finish().as_millis() as u64;
+    report.phase6_output_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 6: Write output");
     mem_log::log_phase("write", speclib, &pipeline.index, Candidates::None);
     info!("Wrote final results to {:?}", out_path_pq);
 
     if !no_feature_stats && let Err(e) = write_feature_stats_sidecar(&feature_stats, &out_path_pq) {
-        // Non-fatal: log and continue.
         tracing::warn!("Failed to write feature_stats sidecar: {}", e);
     }
 
-    // After Phase 6, so a dashboard left open overnight -- or killed -- still has
-    // its results written.
-    // No `snap!` around this: it blocks until the user quits, so any measurement
-    // taken across it reports how long they looked at the screen.
+    // Display after the results are on disk and output timing has stopped.
     #[cfg(feature = "dashboard")]
     if let Some(dash) = dashboard
         && let Err(e) = rescore_dash::run(dash)
@@ -611,35 +408,60 @@ where
         tracing::warn!("rescore dashboard exited with an error: {e}");
     }
 
-    // Key result to stdout. The final output URI is printed by main.rs
-    // per-file footer -- out_path_pq here is the local working path (which
-    // is a tempdir for remote destinations), not the eventual location.
     println!();
-    println!("{} targets at 1% FDR", targets_at_1pct_qval);
+    println!("{} targets at 1% FDR", report.targets_at_1pct_qval);
 
-    let mut report = PipelineReport {
-        raw_scores: false,
-        load_index_ms: 0,           // set by caller after return
-        dropped_cycles: Vec::new(), // set by caller after return
-        phase1_prescore_ms: phase1_ms,
-        phase1_detail: phase1_timings,
-        phase2_calibration_ms: phase2_ms,
-        phase4_competition_ms: phase4_ms,
-        phase5_rescore_ms: phase5_ms,
-        phase6_output_ms: phase6_ms,
-        total_scored: phase3.scored.total(),
-        total_after_competition,
-        scored: phase3.scored,
-        competed: competed_counts,
-        written,
-        targets_at_1pct_qval,
-        targets_at_5pct_qval,
-        targets_at_10pct_qval,
-        phase3_skips: phase3.skips,
-        ..Default::default()
-    };
+    report.total_scored = phase3.scored.total();
+    report.scored = phase3.scored;
+    report.phase3_skips = phase3.skips;
     set_phase3_timers(&mut report, &phase3.timings);
     Ok(report)
+}
+
+fn record_qvalues(report: &mut PipelineReport, rows: &[ScoredCandidate]) -> Vec<ThresholdCounts> {
+    let thresholds = report_qvalues_at_thresholds(rows, &[0.01, 0.05, 0.1, 0.5, 1.0]);
+    let [one_pct, five_pct, ten_pct, _, _] = thresholds.as_slice() else {
+        unreachable!("expected one count per q-value threshold");
+    };
+    report.targets_at_1pct_qval = one_pct.targets;
+    report.targets_at_5pct_qval = five_pct.targets;
+    report.targets_at_10pct_qval = ten_pct.targets;
+    for &ThresholdCounts { q, targets, decoys } in &thresholds {
+        let total = targets + decoys;
+        info!("q-value threshold {q:.2}: {targets} targets, {decoys} decoys ({total} total)");
+    }
+    thresholds
+}
+
+fn write_rows(
+    writer: &mut ResultParquetWriter<'_>,
+    rows: Vec<ScoredCandidate>,
+) -> std::io::Result<()> {
+    for row in rows {
+        writer.add(row)?;
+    }
+    Ok(())
+}
+
+fn write_passing_rows(
+    writer: &mut ResultParquetWriter<'_>,
+    rows: Vec<ScoredCandidate>,
+    max_qvalue: f32,
+    mut trace: Option<&mut PrecursorTrace<'_>>,
+) -> std::io::Result<TargetDecoyCounts> {
+    let mut written = TargetDecoyCounts::default();
+    for row in rows {
+        let qvalue = row.rescored().qvalue;
+        let passes = qvalue <= max_qvalue;
+        if let Some(trace) = &mut trace {
+            trace.final_q(&row.scoring, qvalue, passes);
+        }
+        if passes {
+            written.add(row.scoring.identity.is_target);
+            writer.add(row)?;
+        }
+    }
+    Ok(written)
 }
 
 #[cfg_attr(

@@ -1,8 +1,15 @@
-//! The CLI side of calibrant search: the progress bar and the dev-only
-//! calibration dashboard, fed by the selection driver's per-batch observer
-//! (`timsseek::calibration`), and the RT-scale check of a `--calib-lib`.
+//! Sample calibration, diagnostics and the dev-only calibration dashboard.
 
-use timsseek::ScorerQueriable;
+use super::PipelineOptions;
+use crate::artifacts::PHASE1_CANDIDATES_TSV;
+use crate::mem_log::{
+    self,
+    Candidates,
+};
+use std::path::Path;
+use timsquery::QueriableData;
+use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
+use timsquery::models::tolerance::MzTolerance;
 use timsseek::calibration::{
     Aborted,
     CalibrantInputs,
@@ -10,16 +17,180 @@ use timsseek::calibration::{
     CalibrantSearch,
     Calibrants,
     CalibrationConfig,
+    RtLink,
+    calibrate,
 };
 use timsseek::data_sources::reference_library::ReferenceLibrary;
-use timsseek::rt_calibration::CalibrationResult;
+use timsseek::errors::TimsSeekError;
+use timsseek::rt_calibration::{
+    CalibrationResult,
+    MzFitOutcome,
+    ScoringCalibration,
+};
 use timsseek::scoring::phase1_dump::Phase1Dump;
 use timsseek::scoring::pipeline::Scorer;
-use timsseek::scoring::timings::make_progress_bar;
+use timsseek::scoring::timings::{
+    TimedStep,
+    make_progress_bar,
+};
+use timsseek::scoring::{
+    PipelineReport,
+    QueryBounds,
+};
+use timsseek::{
+    IonAnnot,
+    ScorerQueriable,
+};
 use tracing::{
     info,
     warn,
 };
+
+pub(super) fn calibrate_sample<I>(
+    library: &ReferenceLibrary,
+    calibration_library: Option<&ReferenceLibrary>,
+    scorer: &Scorer<I>,
+    broad: &QueryBounds,
+    options: &PipelineOptions<'_>,
+    report: &mut PipelineReport,
+) -> Result<ScoringCalibration, TimsSeekError>
+where
+    I: ScorerQueriable
+        + for<'a> QueriableData<ObservedSpectrum<'a, IonAnnot>>
+        + alloc_track::HeapSize,
+{
+    let (calibration_library, link) = match calibration_library {
+        Some(calibration_library) => {
+            info!(
+                "Phase 1: Broad prescore using calibration library ({} entries)...",
+                calibration_library.len()
+            );
+            check_rt_scale_compatibility(library, calibration_library);
+            (calibration_library, RtLink::to_main(library))
+        }
+        None => {
+            info!("Phase 1: Broad prescore (unrestricted RT)...");
+            (library, RtLink::identity())
+        }
+    };
+    timscentroid::indexing::reset_for_each_peak_funnel();
+    let output_dir = Path::new(&options.output.uri);
+    let dump_path = output_dir.join(PHASE1_CANDIDATES_TSV);
+    let dump = options
+        .phase1_candidates
+        .then(|| Phase1Dump::create(&dump_path))
+        .transpose()
+        .map_err(|source| TimsSeekError::Io {
+            source,
+            path: Some(dump_path.clone()),
+        })?;
+    let inputs = CalibrantInputs {
+        library: calibration_library,
+        link: &link,
+        config: options.calibration,
+        bounds: broad,
+        batch_size: options.chunk_size,
+    };
+    let step = TimedStep::begin("Phase 1: Prescore");
+    let (
+        Calibrants {
+            picks: calibrants,
+            timings: phase1_timings,
+        },
+        mut calib_dash_state,
+    ) = search_calibrants(scorer, &inputs, dump.as_ref());
+    if let Some(dump) = dump {
+        dump.finish().map_err(|source| TimsSeekError::Io {
+            source,
+            path: Some(dump_path),
+        })?;
+    }
+    report.phase1_prescore_ms = step
+        .finish_with(format_args!(
+            "{} calibrants/ {} candidates",
+            calibrants.len(),
+            phase1_timings.n_scored
+        ))
+        .as_millis() as u64;
+    alloc_track::snap!("Phase 1: Prescore");
+    mem_log::log_phase("prescore", library, &scorer.index, Candidates::None);
+    timscentroid::indexing::dump_for_each_peak_funnel("Phase 1");
+    timscentroid::indexing::reset_for_each_peak_funnel();
+    info!(
+        "Phase 1 detail: extraction {:?}, scoring {:?}, {} passed filter, {} scored",
+        phase1_timings.extraction,
+        phase1_timings.scoring,
+        phase1_timings.n_passed_filter,
+        phase1_timings.n_scored,
+    );
+
+    report.phase1_detail = phase1_timings;
+
+    info!("Phase 2: Calibration...");
+    let step = TimedStep::begin_deferred("Phase 2: Calibrate");
+    let calibration = calibrate(scorer, &inputs, &calibrants, options.tolerance)
+        .with_rt_axis(library.geometry().rt_axis());
+    report.phase2_calibration_ms = step
+        .finish_with(format_args!(
+            "{} fit points → {} path nodes",
+            calibration.state().fit_points().len(),
+            calibration.ridge_width_summary().map_or(0, |s| s.n_columns),
+        ))
+        .as_millis() as u64;
+    alloc_track::snap!("Phase 2: Calibrate");
+    mem_log::log_phase("calibrate", library, &scorer.index, Candidates::None);
+    if let Some(summary) = calibration.ridge_width_summary() {
+        println!(
+            "  RT tolerance (ridge): avg {:.0}s, min {:.0}s, max {:.0}s ({} cols, {:.0}% in-ridge)",
+            summary.weighted_half_width,
+            summary.min_half_width,
+            summary.max_half_width,
+            summary.n_columns,
+            summary.in_ridge_ratio * 100.0,
+        );
+    }
+    let fits = calibration.mz_fits();
+    let peak = calibration.peak_tolerance();
+    println!(
+        "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}   RT fit: {}",
+        mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
+        mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
+        if scorer.index.mobility_kind().is_scoreable() {
+            format!("{:?}", peak.mobility)
+        } else {
+            "disabled (no searchable axis)".to_owned()
+        },
+        calibration.has_rt_calibration()
+    );
+
+    let calibration_path = output_dir.join("calibration.json");
+    let (rt_min_seconds, rt_max_seconds) = scorer.acquisition_rt_range_seconds();
+    match calibration.save_json(
+        [rt_min_seconds, rt_max_seconds],
+        calibration_library.len(),
+        &calibration_path,
+    ) {
+        Ok(()) => info!("Saved calibration to {:?}", calibration_path),
+        Err(error) => warn!("Failed to save calibration: {}", error),
+    }
+    calib_dash_hook::show_final(&mut calib_dash_state, &calibration);
+    Ok(calibration.into_scoring())
+}
+
+fn mz_fit_summary(tolerance: &MzTolerance, outcome: Option<MzFitOutcome>) -> String {
+    let (estimate, status) = match outcome {
+        Some(MzFitOutcome::Fitted(fit)) => (Some(fit), ""),
+        Some(MzFitOutcome::Fallback { estimate, .. }) => (estimate, ", fallback"),
+        None => (None, ""),
+    };
+    match estimate {
+        Some(fit) => format!(
+            "{tolerance:?} (mu={:+.3} ppm, sigma={:.3} ppm, bg={:.3}{status})",
+            fit.mu, fit.sigma, fit.background_fraction,
+        ),
+        None => format!("{tolerance:?} (mu=n/a, sigma=n/a, bg=n/a{status})"),
+    }
+}
 
 /// Calibrant search with a progress bar and the calibration dashboard, which
 /// sees the merged calibrants after every batch and may abort the run there
@@ -28,7 +199,7 @@ use tracing::{
     feature = "instrumentation",
     tracing::instrument(skip_all, level = "trace")
 )]
-pub(super) fn search_calibrants<I: ScorerQueriable>(
+fn search_calibrants<I: ScorerQueriable>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     dump: Option<&Phase1Dump>,
@@ -56,11 +227,8 @@ pub(super) fn search_calibrants<I: ScorerQueriable>(
     (calibrants, dash)
 }
 
-/// Everything the pipeline below needs from the dev-only calibration fit
-/// dashboard. `arm` is the only `#[cfg]`ed part: it has a real and a no-op
-/// version, exposing the same items with the same signatures. Every call site
-/// therefore calls unconditionally and `#[cfg]` stays off the search path.
-pub(super) mod calib_dash_hook {
+/// Feature-gated dashboard hooks with no-op defaults.
+mod calib_dash_hook {
     use super::{
         CalibrantPick,
         CalibrationConfig,
@@ -258,10 +426,7 @@ pub(super) mod calib_dash_hook {
 
 /// Check that two speclibs are on a compatible RT scale.
 /// Warns loudly if the RT ranges don't overlap, which would produce a useless calibration.
-pub(super) fn check_rt_scale_compatibility(
-    main_lib: &ReferenceLibrary,
-    calib_lib: &ReferenceLibrary,
-) {
+fn check_rt_scale_compatibility(main_lib: &ReferenceLibrary, calib_lib: &ReferenceLibrary) {
     // Matching re-anchors the calibration library onto the main library axis.
     // Numeric range overlap across unrelated coordinate systems proves nothing.
     if main_lib.geometry().rt_axis() != calib_lib.geometry().rt_axis()

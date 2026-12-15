@@ -15,6 +15,7 @@ use timsquery::models::{
 use timsquery::serde::ElutionGroupInput;
 use timsseek::ReferenceLibrary;
 use timsseek::data_sources::reference_library::RefQuery;
+use timsseek::scoring::ResultMode;
 use timsseek::scoring::pipeline::{
     Phase3Stage,
     Phase3Trace,
@@ -312,7 +313,7 @@ impl<'a> PrecursorTrace<'a> {
         &mut self,
         library: &ReferenceLibrary,
         parquet_path: &Path,
-        raw: bool,
+        mode: ResultMode,
     ) -> Result<(), timsseek::errors::TimsSeekError> {
         let io_error = |path: PathBuf| {
             move |source| timsseek::errors::TimsSeekError::Io {
@@ -323,7 +324,7 @@ impl<'a> PrecursorTrace<'a> {
         let path = parquet_path.with_file_name(PRECURSOR_TRACE_TSV);
         let mut groups = Vec::with_capacity(self.selection.keys.len());
         std::fs::File::create_new(&path)
-            .and_then(|file| self.write_tsv(library, file, raw, &mut groups))
+            .and_then(|file| self.write_tsv(library, file, mode, &mut groups))
             .map_err(io_error(path))?;
         assert!(
             groups.len() <= self.selection.keys.len(),
@@ -348,7 +349,7 @@ impl<'a> PrecursorTrace<'a> {
         &mut self,
         library: &ReferenceLibrary,
         output: impl std::io::Write,
-        raw: bool,
+        mode: ResultMode,
         groups: &mut Vec<ElutionGroupInput<String>>,
     ) -> std::io::Result<()> {
         let geom = library.geometry();
@@ -407,7 +408,7 @@ impl<'a> PrecursorTrace<'a> {
                     .expect("trace slot poisoned");
                 let end = &self.downstream[&key];
                 let (last_stage, dropped_stage, reason, lost_competition, winner) =
-                    fate(phase3, end, raw);
+                    fate(phase3, end, mode);
                 let rt = phase3.rt_window;
                 // A stored decoy requested on its own and paired with its target is
                 // written twice; it keeps one group.
@@ -428,7 +429,7 @@ impl<'a> PrecursorTrace<'a> {
                     is_target: Some(if is_target { "y" } else { "n" }),
                     variant: Some(variant),
                     precursor_mz: Some(f64::from_bits(mz_bits)),
-                    reached_stages: reached_stages(phase3.stage, last_stage, raw),
+                    reached_stages: reached_stages(phase3.stage, last_stage, mode),
                     dropped_stage,
                     reason,
                     main_score: phase3.main_score,
@@ -512,14 +513,17 @@ const SUPERVISED_STAGES: [&str; 4] = [
     "phase6_qvalue_filter",
 ];
 
-fn reached_stages(phase3: Phase3Stage, last_stage: &str, raw: bool) -> String {
+fn reached_stages(phase3: Phase3Stage, last_stage: &str, mode: ResultMode) -> String {
     let mut stages = String::from("library");
-    let later = (!raw).then_some(SUPERVISED_STAGES).into_iter().flatten();
+    let later: &[&str] = match mode {
+        ResultMode::Raw => &[],
+        ResultMode::Rescored => &SUPERVISED_STAGES,
+    };
     for stage in PHASE3_STAGES
         .iter()
         .take_while(|&&(stage, _)| stage <= phase3)
         .map(|&(_, name)| name)
-        .chain(later)
+        .chain(later.iter().copied())
         .chain(["phase6_written"])
     {
         stages.push('|');
@@ -531,7 +535,7 @@ fn reached_stages(phase3: Phase3Stage, last_stage: &str, raw: bool) -> String {
     stages
 }
 
-fn fate(phase3: &Phase3Trace, end: &Downstream, raw: bool) -> Fate {
+fn fate(phase3: &Phase3Trace, end: &Downstream, mode: ResultMode) -> Fate {
     let stage = PHASE3_STAGES
         .iter()
         .find(|&&(stage, _)| stage == phase3.stage)
@@ -570,8 +574,10 @@ fn fate(phase3: &Phase3Trace, end: &Downstream, raw: bool) -> Fate {
             Some("n"),
             None,
         ),
-        Phase4::NotReached if raw => ("phase6_written", None, None, None, None),
-        Phase4::NotReached => (stage, None, None, None, None),
+        Phase4::NotReached => match mode {
+            ResultMode::Raw => ("phase6_written", None, None, None, None),
+            ResultMode::Rescored => (stage, None, None, None, None),
+        },
     }
 }
 
@@ -715,7 +721,7 @@ mod tests {
         let mut tsv = Vec::new();
         let mut groups = Vec::new();
         trace
-            .write_tsv(&library, &mut tsv, false, &mut groups)
+            .write_tsv(&library, &mut tsv, ResultMode::Rescored, &mut groups)
             .unwrap();
         let mut output = csv::ReaderBuilder::new()
             .delimiter(b'\t')
@@ -817,7 +823,7 @@ mod tests {
 
         let mut tsv = Vec::new();
         trace
-            .write_tsv(&library, &mut tsv, false, &mut Vec::new())
+            .write_tsv(&library, &mut tsv, ResultMode::Rescored, &mut Vec::new())
             .unwrap();
         let mut output = csv::ReaderBuilder::new()
             .delimiter(b'\t')
