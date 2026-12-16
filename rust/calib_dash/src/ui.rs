@@ -1370,8 +1370,13 @@ fn tolerance_lines(
                 fmt_interval(t.ms2_mz_ppm)
             )));
             lines.push(Line::raw(match &t.mobility {
-                crate::MobilityWindow::PerCharge(widths) => {
-                    format!("mobility (1/K0): {widths}")
+                crate::MobilityWindow::Fitted(widths) => {
+                    let values = widths
+                        .iter()
+                        .map(|(z, half)| format!("{z}+ ±{half:.5}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("mobility (1/K0): {values}")
                 }
                 crate::MobilityWindow::Percent(pct) => {
                     format!("mobility tolerance: {} %", fmt_interval(*pct))

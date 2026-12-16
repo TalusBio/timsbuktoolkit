@@ -1,7 +1,9 @@
 //! Predict absolute 1/K0 from precursor m/z and continuous charge.
 //! Coefficients multiply [1, x, x², q, xq] for x = (m/z − 600)/200 and
 //! q = charge − 2. The window reflects the scatter of calibrant centers.
-//! Sparse and unseen charges borrow a width while retaining their own prediction.
+//! Fit log(half-width) = a + b / charge to the log of the scaled residual
+//! MADs, weighted by their sample counts. Two supported charges determine
+//! the curve exactly. Sparse and unseen charges use the same curve.
 
 use std::collections::BTreeMap;
 
@@ -44,8 +46,50 @@ pub(crate) struct Sample {
 pub(crate) struct Fit {
     coefficients: [f64; 5],
     counts: BTreeMap<u8, usize>,
-    half_widths: BTreeMap<u8, f32>,
-    shared_half_width: f32,
+    width: Width,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct Width {
+    log_intercept: f64,
+    inverse_charge_slope: f64,
+}
+
+impl Width {
+    fn learn(anchors: impl Iterator<Item = (u8, usize, f64)>) -> Option<Self> {
+        let mut gram = [0.; 4];
+        let mut rhs = [0.; 2];
+        for (charge, count, half) in anchors {
+            if !half.is_finite() {
+                return None;
+            }
+            let x = 1. / f64::from(charge);
+            let y = half.max(MIN_SCALE).ln();
+            let n = count as f64;
+            gram[0] += n;
+            gram[1] += n * x;
+            gram[2] += n * x;
+            gram[3] += n * x * x;
+            rhs[0] += n * y;
+            rhs[1] += n * x * y;
+        }
+        let beta = crate::utils::math::solve_gauss(gram.to_vec(), rhs.to_vec(), 2)?;
+        if !beta.iter().all(|x| x.is_finite()) {
+            return None;
+        }
+        let width = Self {
+            log_intercept: beta[0],
+            inverse_charge_slope: beta[1],
+        };
+        // Monotone in charge. Check both endpoints before accepting the fit.
+        (width.at(1).is_finite() && width.at(u8::MAX).is_finite()).then_some(width)
+    }
+
+    fn at(&self, charge: u8) -> f32 {
+        debug_assert_ne!(charge, 0);
+        let log_half = self.log_intercept + self.inverse_charge_slope / f64::from(charge);
+        log_half.exp().max(MIN_SCALE) as f32
+    }
 }
 
 // Center both axes before forming the normal equations. Charge changes
@@ -120,40 +164,31 @@ impl Fit {
             errors.extend(rows.iter().map(|&(x, y, _)| y - predict(coefficients, x)));
             cutoff = 1.345 * scatter(&mut errors).max(MIN_SCALE);
         }
-        let mut half_widths = BTreeMap::new();
-        for (&charge, &n) in &counts {
-            if n < MIN_PER_CHARGE {
-                continue;
-            }
-            errors.clear();
-            errors.extend(
-                rows.iter()
-                    .filter(|r| r.2 == charge)
-                    .map(|&(x, y, _)| y - predict(coefficients, x)),
-            );
-            let width = sigma * scatter(&mut errors) as f32;
-            if !width.is_finite() {
-                return None;
-            }
-            half_widths.insert(charge, width.max(MIN_SCALE as f32));
-        }
-        let shared_half_width = half_widths.values().copied().reduce(f32::max)?;
+        let anchors = counts
+            .iter()
+            .filter(|&(_, &n)| n >= MIN_PER_CHARGE)
+            .map(|(&charge, &n)| {
+                errors.clear();
+                errors.extend(
+                    rows.iter()
+                        .filter(|r| r.2 == charge)
+                        .map(|&(x, y, _)| y - predict(coefficients, x)),
+                );
+                (charge, n, f64::from(sigma) * scatter(&mut errors))
+            });
+        let width = Width::learn(anchors)?;
         Some(Self {
             coefficients,
             counts,
-            half_widths,
-            shared_half_width,
+            width,
         })
     }
 
-    pub(crate) fn summary(&self) -> String {
-        let mut widths = self
-            .half_widths
+    pub(crate) fn summary(&self) -> Vec<(u8, f32, usize)> {
+        self.counts
             .iter()
-            .map(|(z, width)| format!("{z}+ ±{width:.5} (n={})", self.counts[z]))
-            .collect::<Vec<_>>();
-        widths.push(format!("other charges ±{:.5}", self.shared_half_width));
-        widths.join(", ")
+            .map(|(&z, &n)| (z, self.width.at(z), n))
+            .collect()
     }
 
     pub(crate) fn window(&self, mz: f64, charge: u8) -> Option<(f32, f32)> {
@@ -161,12 +196,7 @@ impl Fit {
             return None;
         }
         let center = predict(self.coefficients, features(mz, charge)) as f32;
-        let half = self
-            .half_widths
-            .get(&charge)
-            .copied()
-            .unwrap_or(self.shared_half_width);
-        (center.is_finite() && center > 0.).then_some((center, half))
+        (center.is_finite() && center > 0.).then_some((center, self.width.at(charge)))
     }
 }
 
@@ -240,11 +270,10 @@ mod tests {
         let (center, half) = model.window(600., 4).unwrap();
         assert!((center - 0.85).abs() < 0.001);
         assert!(half > 0. && half < 0.05);
-        assert_eq!(half, model.half_widths[&2].max(model.half_widths[&3]));
         for (z, expected) in [(1, 1.0), (5, 0.8), (6, 0.75)] {
-            let (predicted, borrowed) = model.window(600., z).unwrap();
+            let (predicted, width) = model.window(600., z).unwrap();
             assert!((predicted - expected).abs() < 0.001);
-            assert_eq!(borrowed, half);
+            assert!(width >= MIN_SCALE as f32 && width.is_finite());
         }
         assert!(model.window(600., 0).is_none());
         assert!(model.window(f64::NAN, 2).is_none());
@@ -253,6 +282,35 @@ mod tests {
             sample.mz = 600.;
         }
         assert!(Fit::learn(&samples, 3.).is_none());
+    }
+
+    #[test]
+    fn width_extrapolates_in_inverse_charge_from_measured_scatter() {
+        let mut samples = Vec::new();
+        for (charge, scale) in [(2, 0.01), (3, 0.02), (4, 0.06)] {
+            // Replicate symmetric residuals at each m/z. The sparse group
+            // contributes to the center, but cannot anchor the width.
+            let n = if charge == 4 { 4 } else { 24 };
+            for i in 0..n {
+                for residual in [-scale, 0., scale] {
+                    samples.push(Sample {
+                        charge,
+                        mz: 400. + 10. * f64::from(i),
+                        ms1: None,
+                        ms2: Some(1. + residual),
+                    });
+                }
+            }
+        }
+        let fit = Fit::learn(&samples, 3.).unwrap();
+        for z in [1, 2, 3, 4, 5, 8, 255] {
+            let expected = 3. * 1.4826 * 0.01 * 2_f64.powf(3. - 6. / f64::from(z));
+            let half = fit.window(600., z).unwrap().1;
+            assert!(
+                (f64::from(half) - expected).abs() < 1e-6,
+                "z={z}, half={half}"
+            );
+        }
     }
 
     #[test]
@@ -275,11 +333,11 @@ mod tests {
             }
         }
         let model = Fit::learn(&samples, 3.).unwrap();
-        let (center, borrowed) = model.window(600., 4).unwrap();
+        let (center, interpolated) = model.window(600., 4).unwrap();
         assert!((center - 1.06).abs() < 0.001);
         let narrow = model.window(600., 3).unwrap().1;
         let wide = model.window(600., 5).unwrap().1;
-        assert!(wide > narrow);
-        assert_eq!(borrowed, wide);
+        assert!(narrow < interpolated && interpolated < wide);
+        assert_eq!(model.window(600., 1).unwrap().1, MIN_SCALE as f32);
     }
 }

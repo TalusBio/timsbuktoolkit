@@ -164,7 +164,12 @@ impl SearchSetup<'_> {
             mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
             mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
             if let Some(widths) = calibration.mobility_summary() {
-                format!("MS2 1/K0 ({widths})")
+                let values = widths
+                    .iter()
+                    .map(|(z, half, n)| format!("{z}+ ±{half:.5} (n={n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("MS2 1/K0 (inverse-charge log width, {values})")
             } else if scorer.index.mobility_kind().is_scoreable() {
                 format!("run-wide fallback {:?}", peak.mobility)
             } else {
@@ -388,7 +393,9 @@ mod calib_dash_hook {
                 return;
             };
             let mobility = if let Some(widths) = calibration.mobility_summary() {
-                calib_dash::MobilityWindow::PerCharge(widths)
+                calib_dash::MobilityWindow::Fitted(
+                    widths.into_iter().map(|(z, half, _)| (z, half)).collect(),
+                )
             } else if let timsquery::models::tolerance::MobilityTolerance::Pct((lo, hi)) =
                 &peak.mobility
             {

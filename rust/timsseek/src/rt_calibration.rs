@@ -638,8 +638,9 @@ impl CalibrationResult {
         self.scoring.bounds.peak()
     }
 
-    /// Fitted and shared absolute 1/K0 half-widths when MS2 calibration succeeded.
-    pub fn mobility_summary(&self) -> Option<String> {
+    /// Charge, predicted absolute 1/K0 half-width and observation count
+    /// for each charge seen during successful MS2 calibration.
+    pub fn mobility_summary(&self) -> Option<Vec<(u8, f32, usize)>> {
         self.scoring
             .bounds
             .mobility_fit()
@@ -969,11 +970,10 @@ mod tests {
             .collect();
         let calibration = no_curve_calibration(None).with_ms2_mobility(samples, 3.);
         let summary = calibration.mobility_summary().unwrap();
-        assert!(summary.contains("2+ ±") && summary.contains("other charges ±"));
         let fit = calibration.scoring.bounds.mobility_fit().unwrap();
         let half = |charge| fit.window(600., charge).unwrap().1;
         assert!(half(2) > 0.02);
-        assert_eq!(half(5), half(2).max(half(3)));
+        assert_eq!(summary, [(2, half(2), 64), (3, half(3), 64)]);
         let dir = save_fixture(&calibration);
         let path = dir.path().join("calibration.json");
         let (saved, _) = SavedCalibration::read(&path, None).unwrap();
@@ -985,10 +985,10 @@ mod tests {
         let model: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(model["fit"]["counts"], serde_json::json!({"2":64, "3":64}));
         assert_eq!(model["samples"].as_array().unwrap().len(), 128);
-        assert_eq!(
-            model["fit"]["shared_half_width"].as_f64().unwrap() as f32,
-            half(5)
-        );
+        let width = &model["fit"]["width"];
+        let a = width["log_intercept"].as_f64().unwrap();
+        let b = width["inverse_charge_slope"].as_f64().unwrap();
+        assert_eq!((a + b / 5.).exp() as f32, half(5));
     }
 
     #[test]

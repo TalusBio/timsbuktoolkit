@@ -504,8 +504,8 @@ fn as_calibrt_tuple(p: &CalibrantPoint) -> (LibraryRT<f64>, ObservedRTSeconds<f6
 pub enum MobilityWindow {
     /// Signed lower and upper bounds relative to the library prediction.
     Percent((f64, f64)),
-    /// Absolute 1/K0 half-widths and the shared width for sparse charges.
-    PerCharge(String),
+    /// Observed charges and their predicted absolute 1/K0 half-widths.
+    Fitted(Vec<(u8, f32)>),
 }
 
 /// Summary the Tolerances tab renders once Step B has run: the derived m/z, mobility
