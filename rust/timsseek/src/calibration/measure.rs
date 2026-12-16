@@ -23,6 +23,7 @@ use super::link::MIN_SHARED_FRAGMENTS;
 use super::selection::CalibrantInputs;
 use super::top_n::CalibrantPick;
 use crate::data_sources::reference_library::ReferenceLibrary;
+use crate::mobility_fit::FragmentConsensus;
 use crate::rt_calibration::{
     CalibRtError,
     CalibratedGrid,
@@ -204,6 +205,7 @@ where
     let cycle_mapping = scorer.index.ms1_cycle_mapping();
     let peak_tolerance = query_tolerance.peak_tolerance();
     let mobility_scoreable = scorer.index.mobility_kind().is_scoreable();
+    let mut fragments = FragmentConsensus::new();
     let mut out = ApexMeasurements {
         mz_samples: MzErrorSamples::default(),
         mobility_errors_pct: Vec::with_capacity(picks.len()),
@@ -265,7 +267,7 @@ where
                 out.mobility_errors_pct.push(pct);
             }
             // MS2 is measured independently of precursor visibility.
-            let ms2 = crate::mobility_fit::consensus(
+            let ms2 = fragments.consensus(
                 spectrum
                     .iter_fragments()
                     .filter_map(|(_, v)| Some((v.mean_mobility().ok()?, v.weight()))),

@@ -10,27 +10,41 @@ use std::collections::BTreeMap;
 const MIN_PER_CHARGE: usize = 32;
 const MIN_SCALE: f64 = 0.001;
 
-/// Weighted median of fragment centroids. Cap at the lower median intensity
-/// to limit the influence of a single intense contaminant.
-pub(crate) fn consensus(ions: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
-    let mut ions: Vec<_> = ions
-        .filter(|&(m, w)| m.is_finite() && m > 0. && w.is_finite() && w > 0.)
-        .collect();
-    if ions.len() < 3 {
-        return None;
-    }
-    ions.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-    let cap = ions[(ions.len() - 1) / 2].1;
-    ions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let half = ions.iter().map(|i| i.1.min(cap)).sum::<f64>() / 2.;
-    let mut cumulative = 0.;
-    for (m, w) in ions {
-        cumulative += w.min(cap);
-        if cumulative >= half {
-            return Some(m);
+/// Reuse one fragment buffer across all calibrants in a sample.
+pub(crate) struct FragmentConsensus {
+    ions: Vec<(f64, f64)>,
+}
+
+impl FragmentConsensus {
+    pub(crate) fn new() -> Self {
+        Self {
+            ions: Vec::with_capacity(crate::data_sources::reference_library::MAX_FRAGMENTS),
         }
     }
-    None
+
+    /// Weighted median of fragment centroids. Cap at the lower median intensity
+    /// to limit the influence of a single intense contaminant.
+    pub(crate) fn consensus(&mut self, ions: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+        self.ions.clear();
+        self.ions
+            .extend(ions.filter(|&(m, w)| m.is_finite() && m > 0. && w.is_finite() && w > 0.));
+        let ions = &mut self.ions;
+        if ions.len() < 3 {
+            return None;
+        }
+        ions.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let cap = ions[(ions.len() - 1) / 2].1;
+        ions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let half = ions.iter().map(|i| i.1.min(cap)).sum::<f64>() / 2.;
+        let mut cumulative = 0.;
+        for &(m, w) in ions.iter() {
+            cumulative += w.min(cap);
+            if cumulative >= half {
+                return Some(m);
+            }
+        }
+        None
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -244,9 +258,19 @@ mod tests {
     #[test]
     fn consensus_resists_one_dominant_interfering_fragment() {
         let ions = [(0.91, 11.), (0.92, 22.), (0.93, 13.), (1.4, 1e6)];
-        let center = consensus(ions.into_iter()).unwrap();
+        let mut fragments = FragmentConsensus::new();
+        let center = fragments.consensus(ions.into_iter()).unwrap();
         assert!((0.91..=0.93).contains(&center));
-        assert_eq!(consensus(ions[..2].iter().copied()), None);
+    }
+
+    #[test]
+    fn consensus_starts_fresh_even_after_insufficient_support() {
+        let mut fragments = FragmentConsensus::new();
+        let first = [(0.8, 5.), (0.9, 5.), (1., 5.)];
+        assert_eq!(fragments.consensus(first.into_iter()), Some(0.9));
+        assert_eq!(fragments.consensus(first.into_iter().take(2)), None);
+        let next = [(1.2, 3.), (1.3, 3.), (1.4, 3.), (f64::NAN, 5.)];
+        assert_eq!(fragments.consensus(next.into_iter()), Some(1.3));
     }
 
     #[test]
