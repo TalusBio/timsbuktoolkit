@@ -281,6 +281,10 @@ pub struct CalibrationState {
     /// Kept because the grid bins them on the way in: a fitted grid cannot say
     /// what it was fit on, and that is what [`Self::snapshot`] has to persist.
     fit_points: Vec<Point>,
+    /// A retry replaces grid weights. Restore the original votes before
+    /// the next incremental update or fit, without changing the snapshot.
+    /// While the grid is capped, holds the input indices in cycle order.
+    cycle_order: Vec<usize>,
     lookback: usize,
 }
 
@@ -300,6 +304,7 @@ impl CalibrationState {
             curve: None,
             ridge_widths: Vec::new(),
             fit_points: Vec::new(),
+            cycle_order: Vec::with_capacity(0),
             lookback,
         })
     }
@@ -342,6 +347,7 @@ impl CalibrationState {
         &mut self,
         points: impl Iterator<Item = (LibraryRT<f64>, ObservedRTSeconds<f64>, f64)>,
     ) -> Result<(), CalibRtError> {
+        self.restore_votes();
         for (lib_rt, obs_rt, w) in points {
             let point = Point {
                 library: lib_rt.0,
@@ -354,23 +360,97 @@ impl CalibrationState {
         Ok(())
     }
 
+    fn restore_votes(&mut self) {
+        if !self.cycle_order.is_empty() {
+            self.grid.reset();
+            for point in &self.fit_points {
+                self.grid.accumulate(point);
+            }
+            self.cycle_order.clear();
+        }
+    }
+
+    /// The larger tail outside the observed span. An exact cycle can
+    /// account for many picks, so endpoints count as covered.
+    fn missed_tail(&self, path: &[Point]) -> usize {
+        let [first, .., last] = path else {
+            return self.fit_points.len();
+        };
+        let mut before = 0;
+        let mut after = 0;
+        for point in &self.fit_points {
+            before += usize::from(point.observed < first.observed);
+            after += usize::from(point.observed > last.observed);
+        }
+        before.max(after)
+    }
+
+    /// Each exact apex may contribute up to twice the mean number of
+    /// calibrants per occupied cycle. Keep original points in input order.
+    fn cap_cycles(&mut self) {
+        let points = &self.fit_points;
+        let order = &mut self.cycle_order;
+        debug_assert!(order.is_empty() && !points.is_empty());
+        order.reserve(points.len());
+        order.extend(0..points.len());
+        order.sort_unstable_by(|&a, &b| {
+            points[a]
+                .observed
+                .total_cmp(&points[b].observed)
+                .then_with(|| points[a].library.total_cmp(&points[b].library))
+        });
+        let cycles = order.chunk_by(|&a, &b| points[a].observed == points[b].observed);
+        let budget = 2.0 * points.len() as f64 / cycles.clone().count() as f64;
+        self.grid.reset();
+        for cycle in cycles {
+            let weight = (budget / cycle.len() as f64).min(1.0);
+            for &i in cycle {
+                self.grid.accumulate(&Point {
+                    weight,
+                    ..points[i]
+                });
+            }
+        }
+    }
+
+    /// Fit the usual mutual maxima first. A path that misses over 5% of
+    /// the observations at either end gets one retry with capped cycles
+    /// and row-first top-two suppression. Retain the retry only if it
+    /// reduces the larger tail. The winning grid also sets ridge widths.
     pub fn fit(&mut self) {
+        self.restore_votes();
         if self.grid.suppress_nonmax().is_err() {
             self.clear_fit();
             return;
         }
 
-        self.filtered.clear();
-        self.filtered.extend(
-            self.grid
-                .grid_cells()
-                .iter()
-                .filter(|n| !n.suppressed && n.center.weight > 0.0)
-                .copied(),
-        );
-
-        let (path_points, dp_range) =
-            pathfinding::find_optimal_path(&mut self.filtered, self.lookback, &mut self.scratch);
+        let (mut path_points, mut dp_range) = self.find_path();
+        let missed = self.missed_tail(&path_points);
+        // Retry once if either tail exceeds 5%. Explicit caller weights
+        // have their own meaning, so only rebalance unit-weight inputs.
+        if missed > self.fit_points.len() / 20
+            && self.fit_points.iter().all(|p| p.weight == CALIBRANT_WEIGHT)
+        {
+            self.cap_cycles();
+            self.grid.suppress_below_second();
+            let retry = self.find_path();
+            let remaining = self.missed_tail(&retry.0);
+            tracing::info!(
+                missed,
+                remaining,
+                calibrants = self.fit_points.len(),
+                accepted = remaining < missed,
+                "RT calibration cycle cap and row-first suppression"
+            );
+            if remaining < missed {
+                (path_points, dp_range) = retry;
+            } else {
+                self.restore_votes();
+                self.grid
+                    .suppress_nonmax()
+                    .expect("same votes already produced a path");
+            }
+        }
 
         // The accessors read the path, the curve and the ridge afterwards: the
         // per-query RT tolerance on every scoring thread, and an overlay drawing
@@ -391,8 +471,21 @@ impl CalibrationState {
         self.ridge_widths = self.measure_ridge_width();
     }
 
+    fn find_path(&mut self) -> (Vec<Point>, std::ops::Range<usize>) {
+        self.filtered.clear();
+        self.filtered.extend(
+            self.grid
+                .grid_cells()
+                .iter()
+                .filter(|n| !n.suppressed && n.center.weight > 0.0)
+                .copied(),
+        );
+        pathfinding::find_optimal_path(&mut self.filtered, self.lookback, &mut self.scratch)
+    }
+
     /// Drop the previous fit's results, keeping the grid and the buffers.
     fn clear_fit(&mut self) {
+        self.cycle_order.clear();
         self.curve = None;
         self.path_indices.clear();
         self.dp_range = 0..0;
