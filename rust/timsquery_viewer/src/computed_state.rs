@@ -28,6 +28,7 @@ use crate::plot_renderer::{
     ChromatogramLines,
     MS2Spectrum,
     ScoreLines,
+    apex_rt_seconds,
 };
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
@@ -36,9 +37,17 @@ use timscentroid::rt_mapping::{
 use timscentroid::utils::OptionallyRestricted;
 use timsquery::serde::IndexedPeaksHandle;
 use timsseek::scoring::apex_finding::{
-    ApexBlocks,
+    ApexScratch,
     Extraction,
-    TraceScorer,
+    Located,
+    Pick,
+    measure_apex,
+    profile_argmax,
+};
+use timsseek::scoring::traces::{
+    Smoothing,
+    TraceBuffers,
+    TraceSpec,
 };
 
 /// Result bundle from background chromatogram computation
@@ -52,9 +61,8 @@ pub(crate) struct ChromatogramComputationResult {
 
 #[derive(Debug)]
 struct ScoringResult {
-    apex_score: ApexBlocks,
+    pick: Pick,
     score_lines: ScoreLines,
-    apex_rt_seconds: f64,
 }
 
 /// All state derived from a single chromatogram computation.
@@ -109,8 +117,13 @@ struct MobilityState {
 
 #[derive(Debug, Default)]
 struct ScratchBuffers {
-    trace_scorer: Option<TraceScorer>,
+    traces: Option<TraceBuffers>,
+    apex: Option<ApexScratch>,
 }
+
+/// Fragment rows the viewer's scratch is sized for; it scores unpruned
+/// extractions, and buffers grow past this on demand.
+const VIEWER_FRAGMENT_CAPACITY: usize = 16;
 
 /// State machine for chromatogram computation lifecycle.
 ///
@@ -172,10 +185,10 @@ impl ComputedState {
     /// Split out as a method so the borrow checker can see they are disjoint fields.
     pub fn chromatogram_render_context(
         &mut self,
-    ) -> Option<(&ChromatogramLines, Option<&ApexBlocks>, &mut u8)> {
+    ) -> Option<(&ChromatogramLines, Option<&Pick>, &mut u8)> {
         let result = self.result.as_ref()?;
         let lines = &result.lines;
-        let apex = result.scoring.as_ref().map(|s| &s.apex_score);
+        let apex = result.scoring.as_ref().map(|s| &s.pick);
         let counter = &mut self.auto_zoom_frame_counter;
         Some((lines, apex, counter))
     }
@@ -314,19 +327,48 @@ impl ComputedState {
         Ok(output)
     }
 
+    /// Fill, pick and measure `context`; the score lines read the same fill.
     #[instrument(skip_all, fields(eg_id = %source_id))]
     fn find_apex(
-        trace_scorer: &mut TraceScorer,
+        scratch: &mut ScratchBuffers,
+        num_cycles: usize,
         context: &Extraction<IonAnnot>,
         index: &IndexedPeaksHandle,
         source_id: timsquery::models::SourceId<'_>,
-    ) -> Result<ApexBlocks, ViewerError> {
-        trace_scorer.find_apex(context, &|idx| {
-            index
-                .ms1_cycle_mapping()
+    ) -> Result<(Pick, ScoreLines), ViewerError> {
+        // Viewer is interactive, not a hot path -- a conservative default
+        // capacity is fine; buffers grow on outliers.
+        let traces = scratch.traces.get_or_insert_with(|| {
+            TraceBuffers::new(
+                TraceSpec::new(Smoothing::Off),
+                num_cycles,
+                VIEWER_FRAGMENT_CAPACITY,
+            )
+        });
+        let apex_scratch = scratch
+            .apex
+            .get_or_insert_with(|| ApexScratch::new(VIEWER_FRAGMENT_CAPACITY));
+        let mapping = index.ms1_cycle_mapping();
+        let rt_mapper = |idx: usize| {
+            mapping
                 .rt_milis_for_index(&MS1CycleIndex::new(idx as u32))
                 .unwrap()
-        }).map_err(|x| {
+        };
+        Located::new(traces.fill(context), profile_argmax, &rt_mapper)
+            .and_then(|located| {
+                // Only the pick is drawn, but a candidate the search cannot
+                // measure gets no apex here either.
+                measure_apex(&located, apex_scratch)?;
+                let pick = *located.pick();
+                let lines = ScoreLines::from_scores(
+                    pick,
+                    located.traces(),
+                    mapping,
+                    context.chromatograms.cycle_offset(),
+                );
+                Ok((pick, lines))
+            })
+            .map_err(|x| {
             let user_msg = match &x {
                 DataProcessingError::ExpectedNonEmptyData { context: err_context } => {
                     tracing::warn!(
@@ -418,22 +460,16 @@ impl ComputedState {
             collector.fragments.mz_order.len(),
         );
 
-        let trace_scorer = scratch
-            .trace_scorer
-            // Viewer is interactive, not a hot path -- a conservative
-            // default capacity is fine; realloc on outliers is free.
-            .get_or_insert_with(|| TraceScorer::new(num_cycles, 16));
-
         let scoring_ctx = Extraction {
             expected_intensities: expected_intensities.clone(),
             chromatograms: collector.clone(),
         };
 
-        let apex_score =
-            match Self::find_apex(trace_scorer, &scoring_ctx, index, output.id.as_ref()) {
-                Ok(score) => {
-                    tracing::info!("Apex found at RT={:.2}ms", score.retention_time_ms);
-                    score
+        let (pick, score_lines) =
+            match Self::find_apex(scratch, num_cycles, &scoring_ctx, index, output.id.as_ref()) {
+                Ok((pick, lines)) => {
+                    tracing::info!("Apex found at RT={}ms", pick.retention_time_ms());
+                    (pick, lines)
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -444,20 +480,7 @@ impl ComputedState {
                 }
             };
 
-        let apex_rt_seconds = apex_score.retention_time_ms as f64 / 1000.0;
-
-        let score_lines = ScoreLines::from_scores(
-            apex_score,
-            &trace_scorer.traces,
-            index.ms1_cycle_mapping(),
-            collector.cycle_offset(),
-        );
-
-        Some(ScoringResult {
-            apex_score,
-            score_lines,
-            apex_rt_seconds,
-        })
+        Some(ScoringResult { pick, score_lines })
     }
 
     /// Finalize a background chromatogram computation: build plot lines,
@@ -496,7 +519,7 @@ impl ComputedState {
             &computation.collector,
         );
 
-        let apex_rt_seconds = scoring.as_ref().map(|s| s.apex_rt_seconds);
+        let apex_rt = scoring.as_ref().map(|s| apex_rt_seconds(&s.pick));
         self.result = Some(ChromatogramResult {
             lines,
             output: computation.output.clone(),
@@ -513,7 +536,7 @@ impl ComputedState {
             cache_key: (computation.selected_idx, tolerance.clone(), smoothing),
         };
 
-        if let Some(apex_rt) = apex_rt_seconds {
+        if let Some(apex_rt) = apex_rt {
             self.ms2.clicked_rt = Some(apex_rt);
             self.reference_lines
                 .insert("Apex RT".into(), (apex_rt, Color32::RED));

@@ -14,12 +14,12 @@ use crate::data_sources::reference_library::{
     ReferenceLibrary,
 };
 use crate::errors::TimsSeekError;
-use crate::rt_calibration::CalibrationResult;
 use crate::scoring::blocks::shadow::ShadowScores;
 use crate::scoring::pipeline::{
     Scorer,
     TOP_N_FRAGMENTS,
 };
+use crate::scoring::query_bounds::QueryBounds;
 use crate::scoring::results::ScoredCandidate;
 use crate::traits::ScorerQueriable;
 use crate::utils::maybe_par::BlockWorkers;
@@ -91,9 +91,11 @@ fn global_apex(offset: usize, local: usize) -> u32 {
 }
 
 impl<I: ScorerQueriable> Scorer<I> {
+    /// Shadow geometry for this run, matching rivals with `query_bounds`' effective
+    /// peak tolerance (the one the primary extraction used).
     pub fn prepare_shadows(
         &self,
-        calibration: Option<&CalibrationResult>,
+        query_bounds: &QueryBounds,
     ) -> Result<Option<ShadowRun<'_>>, TimsSeekError> {
         let Some(index) = self.index.eager_index() else {
             return Ok(None);
@@ -110,10 +112,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             .and_then(|n| n.checked_add(1))
             .filter(|&n| n < u32::MAX)
             .ok_or_else(|| bounds("too many group/cycle offsets"))?;
-        let tolerance = match calibration {
-            Some(calibration) => calibration.unrestricted_rt_tolerance().peak_tolerance(),
-            None => self.broad_tolerance.peak_tolerance(),
-        };
+        let tolerance = query_bounds.peak().clone();
         Ok(Some(ShadowRun {
             windows,
             overlap_tolerance: recentered(tolerance.ms2),
@@ -1464,14 +1463,15 @@ mod tests {
         let window = QuadrupoleIsolationScheme::from_xxyy([(490.0, 510.0, 0.0, 2.0)].into_iter());
         let scorer = Scorer {
             index: index(vec![(window, group)], MobilityKind::Absent),
-            broad_tolerance: timsquery::Tolerance {
-                ms2: ABS,
-                ..Default::default()
-            },
             fragmented_range: (490.0, 510.0).try_into().unwrap(),
-            denoise_traces: false,
+            scoring: crate::scoring::params::ScoringParams::default(),
         };
-        let run = scorer.prepare_shadows(None).unwrap().unwrap();
+        let tolerance = timsquery::Tolerance {
+            ms2: ABS,
+            ..Default::default()
+        };
+        let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
+        let run = scorer.prepare_shadows(&bounds).unwrap().unwrap();
         let make = |row: usize| {
             let flat = flats[row];
             let mut candidate = ScoredCandidate::new(ScoringFields::sample_default());
@@ -1598,15 +1598,31 @@ mod tests {
                 vec![(group_0, primary), (group_1, secondary)],
                 MobilityKind::Ook0,
             ),
-            broad_tolerance: timsquery::Tolerance {
-                ms2: ABS,
-                mobility: MobilityTolerance::Absolute((0.08, 0.08)),
-                ..Default::default()
-            },
             fragmented_range: (490.0, 510.0).try_into().unwrap(),
-            denoise_traces: false,
+            scoring: crate::scoring::params::ScoringParams::default(),
         };
-        let run = scorer.prepare_shadows(None).unwrap().unwrap();
+        let tolerance = timsquery::Tolerance {
+            ms2: ABS,
+            mobility: MobilityTolerance::Absolute((0.08, 0.08)),
+            ..Default::default()
+        };
+        let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
+        let run = scorer.prepare_shadows(&bounds).unwrap().unwrap();
+        assert_eq!(run.tolerance, *bounds.peak());
+        // A calibrated run matches rivals with its calibrated windows, the ones
+        // its primary extraction used.
+        let calibrated = QueryBounds::measured(
+            None,
+            PeakTolerance {
+                ms2: MzTolerance::Ppm((3.0, 4.0)),
+                ..tolerance.peak_tolerance()
+            },
+            true,
+            scorer.index.ms1_cycle_mapping(),
+        );
+        let calibrated_run = scorer.prepare_shadows(&calibrated).unwrap().unwrap();
+        assert_eq!(calibrated_run.tolerance, *calibrated.peak());
+        assert_ne!(calibrated_run.tolerance, run.tolerance);
         let mut rows: Vec<_> = library
             .geometry()
             .flats()

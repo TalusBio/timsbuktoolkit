@@ -11,12 +11,16 @@ use timsquery::{
     IndexingCentroidingConfig,
     Tolerance,
 };
+use timsseek::calibration::CalibrationConfig;
 use timsseek::ml::{
     RescoreModel,
     RescoreSeedSalt,
 };
-use timsseek::scoring::CalibrationConfig;
-use timsseek::scoring::apex_finding::DEFAULT_DENOISE_TRACES;
+use timsseek::scoring::params::ScoringParams;
+use timsseek::scoring::traces::{
+    MAIN_SMOOTHING,
+    Smoothing,
+};
 use timsseek::{
     DecoyPolicy,
     UnannotatedPeaks,
@@ -42,6 +46,9 @@ pub struct Config {
     pub analysis: AnalysisConfig,
     #[serde(default = "CalibrationConfig::default")]
     pub calibration: CalibrationConfig,
+    /// `[scoring]`: main-scoring parameters, validated as they are read.
+    #[serde(default)]
+    pub scoring: ScoringParams,
     pub output: Option<OutputConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<DiagnosticsConfig>,
@@ -268,12 +275,12 @@ pub struct AnalysisConfig {
     #[serde(default)]
     pub rescore_seed_salt: RescoreSeedSalt,
 
-    #[serde(default = "default_denoise_traces")]
-    pub denoise_traces: bool,
-}
-
-fn default_denoise_traces() -> bool {
-    DEFAULT_DENOISE_TRACES
+    /// Legacy spelling of `[scoring.main] smoothing`: `true` is `"savgol7"`,
+    /// `false` is `"off"`. Read only by [`Config::parse`], which merges it
+    /// into `scoring` and sets it back from the resolved value, so a
+    /// written configuration carries both spellings.
+    #[serde(default)]
+    pub denoise_traces: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -281,6 +288,31 @@ fn default_denoise_traces() -> bool {
 pub struct OutputConfig {
     #[serde(alias = "directory")]
     pub uri: String,
+}
+
+/// The two spellings a configuration file comes in, told apart by extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFormat {
+    Toml,
+    Json,
+}
+
+impl ConfigFormat {
+    /// TOML for a `.toml` extension (any case), JSON otherwise.
+    fn of(path: &std::path::Path) -> Self {
+        let is_toml = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        if is_toml { Self::Toml } else { Self::Json }
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(self, text: &str) -> Result<T, String> {
+        match self {
+            Self::Toml => toml::from_str(text).map_err(|e| e.to_string()),
+            Self::Json => serde_json::from_str(text).map_err(|e| e.to_string()),
+        }
+    }
 }
 
 impl Config {
@@ -292,7 +324,54 @@ impl Config {
     /// Panics only on a malformed template, which is a compile-time-embedded
     /// asset and is covered by `default_template_parses`.
     pub fn default_config() -> Self {
-        toml::from_str(DEFAULT_CONFIG_TOML).expect("embedded default template must parse")
+        Self::parse(DEFAULT_CONFIG_TOML, ConfigFormat::Toml)
+            .expect("embedded default template must parse")
+    }
+
+    /// A configuration from its text, with main smoothing resolved: every
+    /// load goes through here.
+    ///
+    /// `[scoring.main] smoothing` and its legacy spelling `[analysis]
+    /// denoise_traces` are each read as given; both given and disagreeing is
+    /// an error, and neither given is [`MAIN_SMOOTHING`]. Both fields then
+    /// hold the one resolved value.
+    pub fn parse(text: &str, format: ConfigFormat) -> Result<Self, String> {
+        let mut config: Self = format.parse(text)?;
+        // The typed parse fills an omitted `smoothing` with its default, so
+        // whether it was given is read from the untyped tree.
+        let tree: serde_json::Value = format.parse(text)?;
+        let explicit = tree.pointer("/scoring/main/smoothing").map(|value| {
+            Smoothing::deserialize(value).expect("the typed parse accepted this smoothing")
+        });
+        let smoothing = resolve_main_smoothing(config.analysis.denoise_traces, explicit)?;
+        config.scoring.main.smoothing = smoothing;
+        config.analysis.denoise_traces = Some(smoothing == Smoothing::SavGol7);
+        Ok(config)
+    }
+}
+
+/// Main smoothing from its legacy and current spellings, each `None` when not
+/// given.
+fn resolve_main_smoothing(
+    denoise_traces: Option<bool>,
+    smoothing: Option<Smoothing>,
+) -> Result<Smoothing, String> {
+    let legacy = denoise_traces.map(|on| {
+        if on {
+            Smoothing::SavGol7
+        } else {
+            Smoothing::Off
+        }
+    });
+    match (legacy, smoothing) {
+        (Some(legacy), Some(smoothing)) if legacy != smoothing => Err(format!(
+            "[analysis] denoise_traces = {} conflicts with [scoring.main] smoothing = {}; \
+             set only `[scoring.main] smoothing` (\"off\" or \"savgol7\")",
+            legacy == Smoothing::SavGol7,
+            serde_json::to_string(&smoothing).expect("a smoothing serializes"),
+        )),
+        (_, Some(smoothing)) | (Some(smoothing), None) => Ok(smoothing),
+        (None, None) => Ok(MAIN_SMOOTHING),
     }
 }
 
@@ -304,41 +383,41 @@ pub(crate) fn load_config(path: Option<&std::path::Path>) -> Result<Config, erro
         info!("No config file provided, using default configuration");
         return Ok(Config::default_config());
     };
-    parse_config_file(config_path)
+    let text = read_config_text(config_path)?;
+    Config::parse(&text, ConfigFormat::of(config_path)).map_err(|e| parse_error(config_path, &e))
 }
 
-/// Parse a configuration file into whichever view the caller needs.
+/// Parse a configuration file into a view that needs no resolution, such as
+/// [`BuildConfig`]; a search reads its [`Config`] through [`load_config`].
 ///
-/// TOML and JSON are both accepted, sniffed by extension. Generic over the
-/// target so a build reads only `[library]` while a search reads the whole
-/// thing; see [`BuildConfig`].
+/// TOML and JSON are both accepted, sniffed by extension.
 pub(crate) fn parse_config_file<T: serde::de::DeserializeOwned>(
     config_path: &std::path::Path,
 ) -> Result<T, errors::CliError> {
-    let text = std::fs::read_to_string(config_path).map_err(|e| errors::CliError::Io {
+    let text = read_config_text(config_path)?;
+    ConfigFormat::of(config_path)
+        .parse(&text)
+        .map_err(|e| parse_error(config_path, &e))
+}
+
+fn read_config_text(config_path: &std::path::Path) -> Result<String, errors::CliError> {
+    std::fs::read_to_string(config_path).map_err(|e| errors::CliError::Io {
         source: e.to_string(),
         path: Some(config_path.to_string_lossy().to_string()),
-    })?;
-    let is_toml = config_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("toml"))
-        .unwrap_or(false);
-    let parsed: Result<T, String> = if is_toml {
-        toml::from_str(&text).map_err(|e| e.to_string())
-    } else {
-        serde_json::from_str(&text).map_err(|e| e.to_string())
-    };
-    parsed.map_err(|e| errors::CliError::ParseError {
+    })
+}
+
+fn parse_error(config_path: &std::path::Path, error: &str) -> errors::CliError {
+    errors::CliError::ParseError {
         msg: format!(
-            "Failed to parse config file {}: {e}\n\n\
+            "Failed to parse config file {}: {error}\n\n\
              Run `timsseek --print-default-config` for a reference template, \
              or `--write-default-config <path>` to drop one to disk.\n\n\
              Reference default:\n```toml\n{}```\n",
             config_path.display(),
             DEFAULT_CONFIG_TOML,
         ),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -358,16 +437,9 @@ rt = "Unrestricted"
 
     #[test]
     fn parses_minimal_toml() {
-        let c: Config = toml::from_str(MINIMAL_TOML).unwrap();
+        let c = Config::parse(MINIMAL_TOML, ConfigFormat::Toml).unwrap();
         assert_eq!(c.analysis.chunk_size, 20000);
-        assert!(c.analysis.denoise_traces);
-        let disabled = MINIMAL_TOML.replace("[analysis]", "[analysis]\ndenoise_traces = false");
-        assert!(
-            !toml::from_str::<Config>(&disabled)
-                .unwrap()
-                .analysis
-                .denoise_traces
-        );
+        assert_eq!(c.scoring, ScoringParams::default());
         let tolerance = c.analysis.tolerance;
         assert_eq!(
             tolerance.ms1,
@@ -554,12 +626,173 @@ rt = "Unrestricted"
             "provenance is recorded by a run, so the template must not mention it"
         );
         assert!(c.analysis.raw_inputs.is_none());
-        assert_eq!(c.analysis.denoise_traces, DEFAULT_DENOISE_TRACES);
+        assert_eq!(
+            c.scoring,
+            ScoringParams::default(),
+            "[scoring] in default_config.toml drifted from ScoringParams::default()"
+        );
+        assert_eq!(c.analysis.denoise_traces, Some(true));
 
         assert_eq!(
             serde_json::to_string(&c.calibration).unwrap(),
             serde_json::to_string(&CalibrationConfig::default()).unwrap(),
             "[calibration] in default_config.toml drifted from CalibrationConfig::default()"
         );
+    }
+
+    /// `MINIMAL_TOML` with `analysis` appended to `[analysis]` and `scoring`
+    /// to the end of the file.
+    fn with_keys(analysis: &str, scoring: &str) -> String {
+        format!(
+            "{}\n{scoring}\n",
+            MINIMAL_TOML.replace("[analysis]", &format!("[analysis]\n{analysis}"))
+        )
+    }
+
+    /// `toml_text` through [`load_config`] from a `.toml` file and, converted,
+    /// from a `.json` file: the two load paths.
+    fn load_both(toml_text: &str) -> [Result<Config, String>; 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let toml_path = dir.path().join("config.toml");
+        std::fs::write(&toml_path, toml_text).unwrap();
+        let tree: serde_json::Value = toml::from_str(toml_text).unwrap();
+        let json_path = dir.path().join("config.json");
+        std::fs::write(&json_path, serde_json::to_string(&tree).unwrap()).unwrap();
+        [toml_path, json_path].map(|path| load_config(Some(&path)).map_err(|e| e.to_string()))
+    }
+
+    #[test]
+    fn main_smoothing_resolves_from_either_spelling_on_both_load_paths() {
+        let cases = [
+            ("", "", Smoothing::SavGol7),
+            ("denoise_traces = true", "", Smoothing::SavGol7),
+            ("denoise_traces = false", "", Smoothing::Off),
+            ("", "[scoring.main]\nsmoothing = \"off\"", Smoothing::Off),
+            (
+                "",
+                "[scoring.main]\nsmoothing = \"savgol7\"",
+                Smoothing::SavGol7,
+            ),
+            (
+                "denoise_traces = false",
+                "[scoring.main]\nsmoothing = \"off\"",
+                Smoothing::Off,
+            ),
+            (
+                "denoise_traces = true",
+                "[scoring.main]\nsmoothing = \"savgol7\"",
+                Smoothing::SavGol7,
+            ),
+        ];
+        for (analysis, scoring, expected) in cases {
+            for loaded in load_both(&with_keys(analysis, scoring)) {
+                let config =
+                    loaded.unwrap_or_else(|e| panic!("{analysis:?} {scoring:?} must load: {e}"));
+                assert_eq!(
+                    config.scoring.main.smoothing, expected,
+                    "{analysis:?} {scoring:?}"
+                );
+                assert_eq!(
+                    config.analysis.denoise_traces,
+                    Some(expected == Smoothing::SavGol7),
+                    "{analysis:?} {scoring:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disagreeing_smoothing_spellings_fail_on_both_load_paths() {
+        for (analysis, scoring) in [
+            (
+                "denoise_traces = true",
+                "[scoring.main]\nsmoothing = \"off\"",
+            ),
+            (
+                "denoise_traces = false",
+                "[scoring.main]\nsmoothing = \"savgol7\"",
+            ),
+        ] {
+            for loaded in load_both(&with_keys(analysis, scoring)) {
+                let err = loaded.expect_err("a conflicting pair must not load");
+                assert!(
+                    err.contains("conflicts with [scoring.main] smoothing"),
+                    "got: {err}"
+                );
+            }
+        }
+    }
+
+    /// Each exposed `[scoring.main]` field accepts its whole domain and
+    /// refuses the values just outside it; unknown keys fail.
+    #[test]
+    fn scoring_main_fields_are_validated_at_load() {
+        let parse = |scoring: &str| Config::parse(&with_keys("", scoring), ConfigFormat::Toml);
+        for field in ["cos_pow", "i_exp", "s_ratio"] {
+            for accepted in ["0.0", "0.5", "8.0"] {
+                let config = parse(&format!("[scoring.main.profile]\n{field} = {accepted}"))
+                    .unwrap_or_else(|e| panic!("{field} = {accepted} must load: {e}"));
+                assert_ne!(
+                    config.scoring,
+                    ScoringParams::default(),
+                    "{field} = {accepted}"
+                );
+            }
+            for refused in ["-0.001", "8.001", "50.0", "nan", "inf", "-inf"] {
+                assert!(
+                    parse(&format!("[scoring.main.profile]\n{field} = {refused}")).is_err(),
+                    "{field} = {refused} must not load"
+                );
+            }
+        }
+        for accepted in [0, 16] {
+            let config = parse(&format!("[scoring.main.profile]\nblur_passes = {accepted}"))
+                .unwrap_or_else(|e| panic!("blur_passes = {accepted} must load: {e}"));
+            assert_eq!(config.scoring.main.profile.blur_passes.get(), accepted);
+        }
+        for refused in ["17", "-1", "1.5"] {
+            assert!(
+                parse(&format!("[scoring.main.profile]\nblur_passes = {refused}")).is_err(),
+                "blur_passes = {refused} must not load"
+            );
+        }
+        for unknown in [
+            "[scoring.main]\nsmoothing = \"gauss\"",
+            "[scoring.main]\nsmothing = \"off\"",
+            "[scoring.main.profile]\ncos_power = 1.0",
+            "[scoring.calibrant]\nsmoothing = \"off\"",
+            "[scoring.blocks.fragcoel]",
+        ] {
+            assert!(parse(unknown).is_err(), "{unknown:?} must not load");
+        }
+    }
+
+    /// A normalized TOML configuration written as `config_used.json` and read
+    /// back is the same configuration, both smoothing spellings included.
+    #[test]
+    fn normalized_toml_round_trips_through_config_used_json() {
+        let toml_text = with_keys(
+            "denoise_traces = false",
+            "[scoring.main.profile]\ncos_pow = 0.5\ni_exp = 2.0\ns_ratio = 0.0\nblur_passes = 0",
+        );
+        let config = Config::parse(&toml_text, ConfigFormat::Toml).unwrap();
+        assert_eq!(config.scoring.main.smoothing, Smoothing::Off);
+
+        let written = serde_json::to_string_pretty(&config).unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            tree.pointer("/analysis/denoise_traces"),
+            Some(&false.into())
+        );
+        assert_eq!(tree.pointer("/scoring/main/smoothing"), Some(&"off".into()));
+        assert_eq!(
+            tree.pointer("/scoring/main/profile/blur_passes"),
+            Some(&0.into())
+        );
+
+        let reread = Config::parse(&written, ConfigFormat::Json).unwrap();
+        assert_eq!(reread.scoring, config.scoring);
+        assert_eq!(reread.analysis.denoise_traces, Some(false));
+        assert_eq!(serde_json::to_string_pretty(&reread).unwrap(), written);
     }
 }

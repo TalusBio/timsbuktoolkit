@@ -23,14 +23,14 @@ use crate::scoring::apex_dsp::{
     center_normalize,
 };
 
-/// Stage: apex. Computed by [`compute_apex_evidence`] while the chromatogram
+/// Stage: apex. Computed by `compute_apex_evidence` while the chromatogram
 /// buffers are live.
 ///
 /// `apex_evidence` is the product of all four per-lane terms and is NOT
 /// normalized: `_au` carries peak area, so it scales with intensity (roughly
 /// intensity^2 once both lanes multiply), and `_cg` is a `>= 1` multiplier that
 /// can only inflate. Read it as an evidence magnitude, not a quality in [0, 1].
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ApexEvidence {
     #[feat(ln1p)]
     pub apex_evidence: f32,
@@ -105,24 +105,7 @@ struct CoelutionGradientResult {
 /// Each profile finds its own argmax, computes area-uniqueness (hw=5) and
 /// coelution-gradient (coelution_hw=20, gradient_hw=10) at that apex.
 /// apex_evidence = cos_AU * cos_CG * scr_AU * scr_CG
-pub fn compute_apex_evidence<T: KeyLike>(
-    cosine_profile: &[f32],
-    scribe_profile: &[f32],
-    fragments: &MzMajorIntensityArray<T, f32>,
-    expected: &[(T, f32)],
-    scratch: &mut CoelutionScratch,
-) -> ApexEvidence {
-    compute_apex_evidence_with_traces(
-        cosine_profile,
-        scribe_profile,
-        fragments,
-        &fragments.arr,
-        expected,
-        scratch,
-    )
-}
-
-pub(crate) fn compute_apex_evidence_with_traces<T: KeyLike>(
+pub(crate) fn compute_apex_evidence<T: KeyLike>(
     cosine_profile: &[f32],
     scribe_profile: &[f32],
     fragments: &MzMajorIntensityArray<T, f32>,
@@ -564,6 +547,7 @@ mod tests {
             &cosine_profile,
             &scribe_profile,
             &fragments,
+            &fragments.arr,
             &expected,
             &mut scratch,
         );

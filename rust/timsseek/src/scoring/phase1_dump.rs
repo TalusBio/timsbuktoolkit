@@ -19,10 +19,7 @@ use std::sync::Mutex;
 
 use timsquery::Target;
 
-use super::apex_finding::ApexLocation;
 use super::phase1_record::Phase1Record;
-use super::pipeline::ScoringWorker;
-use super::stage::RankScore;
 use crate::data_sources::reference_library::{
     RefQuery,
     ReferenceLibrary,
@@ -100,41 +97,29 @@ impl Phase1Dump {
 }
 
 /// Rows of one batch, appended to the dump in one piece.
-pub(super) struct Rows<'a> {
+pub(crate) struct Rows<'a> {
     dump: &'a Phase1Dump,
+    library: &'a ReferenceLibrary,
     text: String,
 }
 
 impl<'a> Rows<'a> {
-    pub(super) fn new(dump: &'a Phase1Dump) -> Self {
+    pub(crate) fn new(dump: &'a Phase1Dump, library: &'a ReferenceLibrary) -> Self {
         Self {
             dump,
+            library,
             text: String::new(),
         }
     }
 
-    pub(super) fn push(
-        &mut self,
-        library: &ReferenceLibrary,
-        query: &RefQuery<'_>,
-        result: &Result<(ApexLocation, RankScore), SkipReason>,
-        worker: &mut ScoringWorker,
-        rt_mapper: &dyn Fn(usize) -> u32,
-    ) {
-        let (status, record) = match result {
-            Ok((location, rank)) => {
-                let extraction = worker
-                    .extraction
-                    .as_ref()
-                    .expect("a scored candidate has an extraction");
-                let record = worker
-                    .scorer
-                    .phase1_record(extraction, location, *rank, rt_mapper);
-                ("ok", record)
-            }
+    /// Appends one candidate: its record, or why it has no pick.
+    pub(super) fn push(&mut self, query: &RefQuery<'_>, record: Result<Phase1Record, SkipReason>) {
+        let (status, record) = match record {
+            Ok(record) => ("ok", record),
             Err(reason) => (reason.as_str(), Phase1Record::MISSING),
         };
-        let sequence = library
+        let sequence = self
+            .library
             .geometry()
             .analyte(query.handles().row)
             .peptide
@@ -157,7 +142,7 @@ impl<'a> Rows<'a> {
         out.push('\n');
     }
 
-    pub(super) fn write(self) {
+    pub(crate) fn write(self) {
         self.dump.append(&self.text);
     }
 }

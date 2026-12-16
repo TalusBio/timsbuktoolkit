@@ -1,11 +1,10 @@
+pub mod calibration;
 pub mod data_sources;
-pub mod digest;
 pub mod errors;
 pub mod fragment_mass;
 pub mod isotopes;
 pub mod ml;
 pub mod models;
-pub mod protein;
 pub mod rt_calibration;
 pub mod scoring;
 pub mod traits;
@@ -21,12 +20,9 @@ pub use models::{
     DecoyPolicy,
     ExpectedIntensities,
     LoadPolicy,
-    ProteinSlice,
     UnannotatedPeaks,
 };
 pub use scoring::{
-    CompetedCandidate,
-    FinalResult,
     ScoredCandidate,
     Scorer,
     ScoringFields,

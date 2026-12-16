@@ -12,6 +12,54 @@ Reference for working on timsbuktoolkit. All binaries ship `--help` for CLI flag
 
 Run any with `--help` for the full flag list.
 
+## Crates
+
+| Crate | Role |
+|-------|------|
+| `timscentroid` | Raw data: timsTOF `.d` and mzML reading, centroiding, the peak index, cloud reads |
+| `timsquery` | Library targets (the arena), tolerances, extraction queries and collectors over the index |
+| `calibrt` | RT calibration: grid, ridge path, curve, `CalibrationSnapshot` |
+| `micromzpaf` | Packed fragment-ion annotations |
+| `array2d` | Dense 2D arrays (chromatogram storage) |
+| `timsseek` | Search library: reference library, scoring, RT/m/z calibration, rescoring and q-values, Parquet writer |
+| `timsseek_macros` | `#[derive(ScoreBlock)]` for the score blocks' Parquet columns and ML lanes |
+| `timsseek_cli` | `timsseek` binary: config, inputs, phase orchestration, reports, `build-library` |
+| `tims_stage` | S3 input resolution and staging |
+| `timsquery_cli` | `timsquery_cli` binary: low-level queries |
+| `timsquery_viewer` | GUI viewer: extraction, traces and scores per precursor; loads a search's `calibration.json` to project library RT, fits nothing |
+| `apex_sim` | Synthetic extractions for apex-scoring experiments (GUI and bench) |
+| `calib_dash`, `rescore_dash` | Dev-only terminal dashboards for calibration and rescoring (CLI features below) |
+| `alloc_track` | Dev-only counting allocator |
+| `timsquery_pyo3` | Python bindings for `timsquery` |
+
+`timsseek` modules: `data_sources` (the scoring view of a loaded library),
+`models` (expected intensities, decoy marking, load policy), `scoring`
+(`query_bounds`: where a query looks, `QueryBounds` with its RT window and
+peak tolerances, calibrated or broad; `extraction`: query extraction and
+pruning; `traces`: the per-cycle trace fill into worker-owned buffers and its
+optional smoothed view; `apex_finding`: the finder, `Located` and
+`measure_apex`; `spectrum`: `measure_spectrum`, the at-apex recenter, refine
+and isotope re-queries and their blocks; `rank`: the calibrant rank; score
+`blocks`; `pipeline`: the calibrant and main workers, the main kernel with
+its row assembly, and batch scorers; `competition`: structural dedup and
+one winner per competition group, reporting each outcome to the caller;
+`params`: `ScoringParams`, the
+`[scoring]` section (main smoothing and apex-profile knobs, validated as they
+are deserialized); `plan`: the library's `ScoringPlan` (geometry decisions);
+`run_plan`: `RunPlan`, the one run-level column/lane selection built at search
+setup and read by the Parquet writer, the rescorer and the rescore dashboard;
+shadows; Parquet),
+`calibration` (calibrant selection: `CalibrantSearch` walks the library in
+batches into stratified top-N sets, links each pick to the main library's RT axis
+through `RtLink`, stops on convergence and reports each batch to an
+observer; `calibrate` turns the picks into a `CalibrationResult`, falling
+back to broad bounds),
+`rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
+diagnostics, `calibration.json`), `ml` (rescoring: `rescore_with` is the one entry, owning the canonical sort
+and seeded fold shuffle before the private model bodies; cross-validation,
+q-values),
+`fragment_mass` and `isotopes` (isotope envelopes).
+
 ## Library inputs
 
 `timsquery_cli` uses the shared library reader registry: DIA-NN `.speclib`,

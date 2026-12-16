@@ -2,7 +2,7 @@
 //!
 //! Builds a [`timsseek::scoring::apex_finding::Extraction`] from tunable knobs
 //! WITHOUT any real timsTOF index or `.d` data. The produced extraction is fed
-//! verbatim to the real `TraceScorer`, so what the app scores is exactly what
+//! verbatim to the real trace fill and finder, so what the app scores is exactly what
 //! the timsseek pipeline would score.
 //!
 //! Model: all "real" fragments co-elute at a single shared apex cycle (no RT
@@ -24,11 +24,7 @@ use timsquery::{
 };
 use timsseek::ExpectedIntensities;
 use timsseek::scoring::apex_finding::Extraction;
-use timsseek::scoring::pipeline::{
-    TOP_N_FRAGMENTS,
-    filter_zero_intensity_ions,
-    select_top_n_fragments,
-};
+use timsseek::scoring::extraction::prune;
 
 /// A library fragment. Theoretical and observed intensities are decoupled:
 /// `theo_intensity` is what the spectral library predicts (goes into
@@ -200,7 +196,7 @@ impl SimParams {
     }
 
     /// Linear cycle -> retention-time (ms) mapper, matching what the pipeline
-    /// passes into `TraceScorer::suggest_apex` / `score_at`.
+    /// passes into `Located::new`.
     pub fn rt_mapper(&self) -> impl Fn(usize) -> u32 + '_ {
         move |cycle: usize| self.rt_start_ms + (cycle as u32) * self.cycle_period_ms
     }
@@ -366,21 +362,11 @@ pub fn build(params: &SimParams) -> SimData {
         chromatograms,
     };
 
-    // Apply the SAME extraction-time filtering the production pipeline always
-    // runs before scoring (broad + calibrated paths, extraction.rs): drop
+    // The SAME pruning production extraction always applies: drop
     // zero-intensity ions, then keep the top-N fragments by predicted
-    // intensity. Without this the scorer would see rows production discards
-    // (e.g. an absent transition's all-noise row, or >TOP_N_FRAGMENTS ions),
-    // making the sim diverge from what timsseek actually scores.
-    filter_zero_intensity_ions(
-        &mut extraction.chromatograms,
-        &mut extraction.expected_intensities,
-    );
-    select_top_n_fragments(
-        &mut extraction.chromatograms,
-        &mut extraction.expected_intensities,
-        TOP_N_FRAGMENTS,
-    );
+    // intensity. Without it the scorer would see rows production discards
+    // (an absent transition's all-noise row, or more than top-N ions).
+    prune(&mut extraction);
 
     // Display rows are kept RAW (everything simulated), so the plots show the
     // full input; the scored `extraction` reflects post-filter reality.
@@ -596,7 +582,7 @@ mod tests {
     #[test]
     fn empty_transition_at_zero_noise_is_filtered_out() {
         // At zero noise an absent (obs_scale=0) transition is an all-zero row.
-        // Production's filter_zero_intensity_ions drops such rows AND their
+        // Production's pruning drops such rows AND their
         // expected entry, so the sim must too (matches timsseek exactly).
         let mut p = SimParams {
             noise_floor: 0.0,

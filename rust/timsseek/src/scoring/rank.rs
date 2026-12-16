@@ -1,31 +1,40 @@
-//! What each pipeline stage ranks its candidates by.
+//! What calibrant search ranks its candidates by.
 //!
-//! The apex finder says where an apex is ([`super::apex_finding::ApexLocation`]);
-//! a stage says how candidates compare across precursors. The two are kept
-//! apart in the types: only [`super::apex_finding::TraceScorer::rank_at`] makes
-//! a [`RankScore`], so a stage cannot be fed a value that was never meant to
-//! be compared across extractions.
+//! The finder says where an apex is ([`super::apex_finding::Pick`]); a rank
+//! says how candidates compare across precursors. The two are kept apart in
+//! the types: only [`calibrant_rank`] makes a [`RankScore`], so the calibrant
+//! heaps cannot be fed a value that was never meant to be compared across
+//! extractions.
 
 use std::cmp::Ordering;
 
+use timsquery::KeyLike;
+
+use super::apex_finding::Located;
 use crate::errors::DataProcessingError;
 
-/// A pipeline stage that ranks candidates by one scalar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Stage {
-    /// Phase 1: calibrant selection over the broad, full-run extraction.
-    Calibrant,
-    /// Phase 3: final scoring over the narrow, calibrated extraction.
-    Final,
+/// THE definition of what calibrant search ranks by: the MS2 lazyscore at the
+/// pick. A non-finite value is an error, which the prescore counts as a skip.
+pub fn calibrant_rank<K: KeyLike>(
+    located: &Located<'_, K>,
+) -> Result<RankScore, DataProcessingError> {
+    let lazyscore = located.traces().ms2_lazyscore();
+    let cycle = located.pick().cycle();
+    assert!(
+        cycle < lazyscore.len(),
+        "cycle={cycle} cycles={}",
+        lazyscore.len()
+    );
+    RankScore::new(lazyscore[cycle])
 }
 
-/// The scalar a [`Stage`] ranks by. Finite, and ordered across the candidates
-/// of one stage in one run. Built only by the scorer.
+/// The scalar calibrant search ranks by. Finite, and ordered across the
+/// candidates of one run. Built only by [`calibrant_rank`].
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 pub struct RankScore(f32);
 
 impl RankScore {
-    pub(super) fn new(value: f32) -> Result<Self, DataProcessingError> {
+    fn new(value: f32) -> Result<Self, DataProcessingError> {
         if value.is_finite() {
             Ok(Self(value))
         } else {
@@ -49,7 +58,7 @@ impl RankScore {
     /// # Panics
     ///
     /// Panics if `value` is not finite.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn for_tests(value: f32) -> Self {
         Self::new(value).expect("test rank score is finite")
     }

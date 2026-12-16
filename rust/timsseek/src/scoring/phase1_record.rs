@@ -6,14 +6,14 @@
 use timsquery::traits::KeyLike;
 
 use super::apex_finding::{
-    ApexLocation,
-    Extraction,
-    TraceScorer,
+    ApexScratch,
+    Located,
+    measure_apex,
 };
-use super::stage::RankScore;
+use super::rank::RankScore;
 
 /// What the apex finder and the scorer say about one candidate at the
-/// Phase-1 apex, on the Phase-1 (raw) traces.
+/// Phase-1 apex, on the Phase-1 (raw) fill.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Phase1Record {
     pub apex_rt_s: f32,
@@ -78,30 +78,20 @@ impl Phase1Record {
     }
 }
 
-impl TraceScorer {
-    /// The [`Phase1Record`] of the extraction last prepared for
-    /// [`Stage::Calibrant`](super::Stage::Calibrant), at `location` with its
-    /// calibrant `rank` (both from [`Self::find_apex_location`]).
-    pub fn phase1_record<T: KeyLike>(
-        &mut self,
-        scoring_ctx: &Extraction<T>,
-        location: &ApexLocation,
+impl Phase1Record {
+    /// The record of a calibrant at its pick: the finder's and the calibrant
+    /// rank's values, and the main-scoring blocks measured on the same raw
+    /// fill (NaN where that measurement fails).
+    pub(super) fn measure<K: KeyLike + Default>(
+        located: &Located<'_, K>,
         rank: RankScore,
-        rt_mapper: &dyn Fn(usize) -> u32,
-    ) -> Phase1Record {
-        let evidence = self.apex_evidence(scoring_ctx);
-        let full = self
-            .score_at(
-                scoring_ctx,
-                &evidence,
-                location.apex_cycle,
-                location,
-                rt_mapper,
-            )
-            .ok();
-        Phase1Record {
-            apex_rt_s: location.retention_time_ms as f32 / 1000.0,
-            profile_value: location.profile_value,
+        scratch: &mut ApexScratch,
+    ) -> Self {
+        let pick = located.pick();
+        let full = measure_apex(located, scratch).ok();
+        Self {
+            apex_rt_s: pick.retention_time_ms() as f32 / 1000.0,
+            profile_value: pick.profile_value(),
             calibrant_rank: rank.get(),
             final_rank: full.map_or(f32::NAN, |blocks| blocks.rank()),
             npeaks: full.map_or(f32::NAN, |blocks| f32::from(blocks.counts.npeaks)),
@@ -110,8 +100,8 @@ impl TraceScorer {
             ms1_summed_intensity: full
                 .map_or(f32::NAN, |blocks| blocks.intensities.ms1_summed_intensity),
             peak_width_cycles: full.map_or(f32::NAN, |blocks| blocks.peak_width_cycles),
-            rising_cycles: f32::from(location.rising_cycles),
-            falling_cycles: f32::from(location.falling_cycles),
+            rising_cycles: f32::from(pick.rising_cycles()),
+            falling_cycles: f32::from(pick.falling_cycles()),
         }
     }
 }

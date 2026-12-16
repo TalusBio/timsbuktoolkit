@@ -16,7 +16,6 @@ use forust_ml::{
     GradientBooster,
     Matrix,
 };
-use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -281,7 +280,7 @@ fn assert_valid_cv_fold_count(n_folds: u8) {
     );
 }
 
-fn fold_index(row: usize, n_folds: usize) -> usize {
+pub(crate) fn fold_index(row: usize, n_folds: usize) -> usize {
     row % n_folds
 }
 
@@ -798,7 +797,7 @@ impl PrecomputedFeatures {
 /// Per-feature summary within a fold. `mean` is computed over finite
 /// values only (NaN/+-Inf skipped). `nan_ratio` is the fraction of
 /// non-finite values seen for this feature in the fold (0.0..=1.0).
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct FeatureStat {
     pub name: Arc<str>,
     pub mean: f32,
@@ -807,7 +806,7 @@ pub struct FeatureStat {
 
 /// Per-fold feature statistics in dataset column order. Feature importance is
 /// sorted descending and includes only finite reported values.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct FoldStats {
     pub fold: u8,
     pub feature_stats: Vec<FeatureStat>,

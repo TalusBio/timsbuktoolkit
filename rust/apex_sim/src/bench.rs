@@ -5,13 +5,14 @@
 //! finder, and measures how reliably the apex is recovered plus how fast the
 //! scoring runs. Simulation is built up front so its cost stays OUT of the
 //! scoring timer; the scorer is reused across runs (no per-run alloc/clone),
-//! mirroring production's `ScoringWorker`.
+//! mirroring a production worker.
 
 use std::time::Instant;
 
-use timsseek::scoring::apex_finding::TraceScorer;
-
-use crate::scorer;
+use crate::scorer::{
+    self,
+    SimScorer,
+};
 use crate::sim::{
     self,
     RandomPeaks,
@@ -27,9 +28,9 @@ pub struct SensitivityReport {
     pub build_ms: f64,
     pub score_ms: f64,
     pub errors: usize,
-    pub pass1_hits: usize,
-    pub pass2_hits: usize,
-    /// Sorted pass-2 |apex - truth| per successful run.
+    /// Runs whose pick lands within `tol` cycles of the truth.
+    pub hits: usize,
+    /// Sorted |pick - truth| per successful run.
     pub abs_err: Vec<i64>,
     // Echoed config for the printout.
     pub n_cycles: usize,
@@ -215,7 +216,7 @@ pub fn narrow_suite() -> Vec<(&'static str, SimParams)> {
 }
 
 /// Run `n_runs` scored simulations of `base` (varying only the seed) and
-/// collect apex-recovery + timing stats. A hit = pass-2 apex within `tol`
+/// collect apex-recovery + timing stats. A hit = pick within `tol`
 /// cycles of the configured `apex_cycle`.
 pub fn run_sensitivity(base: &SimParams, n_runs: usize, tol: i64) -> SensitivityReport {
     // Echoed in the report header; each run is scored against its OWN realized
@@ -237,23 +238,19 @@ pub fn run_sensitivity(base: &SimParams, n_runs: usize, tol: i64) -> Sensitivity
 
     // Phase 2: time ONLY the scoring. One reusable scorer, no per-run alloc.
     let mut errors = 0;
-    let mut pass1_hits = 0;
-    let mut pass2_hits = 0;
+    let mut hits = 0;
     let mut abs_err = Vec::with_capacity(n_runs);
-    let mut scorer = TraceScorer::new(base.n_cycles, base.real_fragments.len().max(1));
+    let mut scorer = SimScorer::new(base.n_cycles, base.real_fragments.len().max(1));
     let t_score = Instant::now();
     for data in &sims {
         let true_apex = data.realized_apex_cycle.round() as i64;
         match scorer::run_with(&mut scorer, &data.extraction, &map) {
             Ok(p) => {
-                if (p.pass1.apex_cycle as i64 - true_apex).abs() <= tol {
-                    pass1_hits += 1;
+                let err = (p.pick.cycle() as i64 - true_apex).abs();
+                if err <= tol {
+                    hits += 1;
                 }
-                let e2 = (p.pass2.joint_apex_cycle as i64 - true_apex).abs();
-                if e2 <= tol {
-                    pass2_hits += 1;
-                }
-                abs_err.push(e2);
+                abs_err.push(err);
             }
             Err(_) => errors += 1,
         }
@@ -268,8 +265,7 @@ pub fn run_sensitivity(base: &SimParams, n_runs: usize, tol: i64) -> Sensitivity
         build_ms,
         score_ms,
         errors,
-        pass1_hits,
-        pass2_hits,
+        hits,
         abs_err,
         n_cycles: base.n_cycles,
         width_sigma: base.width_sigma,
@@ -281,12 +277,9 @@ pub fn run_sensitivity(base: &SimParams, n_runs: usize, tol: i64) -> Sensitivity
 }
 
 impl SensitivityReport {
-    pub fn pass1_pct(&self) -> f64 {
-        pct(self.pass1_hits, self.n)
-    }
-
-    pub fn pass2_pct(&self) -> f64 {
-        pct(self.pass2_hits, self.n)
+    /// Percent of runs whose pick is within `tol` of the truth.
+    pub fn hit_pct(&self) -> f64 {
+        pct(self.hits, self.n)
     }
 
     pub fn median_err(&self) -> i64 {
@@ -340,19 +333,13 @@ impl SensitivityReport {
         );
         println!("  scorer errors:    {}", self.errors);
         println!(
-            "  pass1 sensitivity: {:>6.2}%  ({}/{})",
-            pct(self.pass1_hits, self.n),
-            self.pass1_hits,
+            "  sensitivity: {:>6.2}%  ({}/{})",
+            pct(self.hits, self.n),
+            self.hits,
             self.n
         );
         println!(
-            "  pass2 sensitivity: {:>6.2}%  ({}/{})",
-            pct(self.pass2_hits, self.n),
-            self.pass2_hits,
-            self.n
-        );
-        println!(
-            "  pass2 |apex-truth| cycles: mean={:.2} median={} max={}",
+            "  |pick-truth| cycles: mean={:.2} median={} max={}",
             mean, median, max
         );
 
@@ -360,7 +347,7 @@ impl SensitivityReport {
         for &e in &self.abs_err {
             buckets[(e.max(0) as usize).min(7)] += 1;
         }
-        print!("  pass2 err histogram: ");
+        print!("  pick err histogram: ");
         for (i, c) in buckets.iter().enumerate() {
             let label = if i == 7 { "7+".into() } else { i.to_string() };
             print!("{label}:{c} ");
@@ -413,7 +400,7 @@ pub fn roc_auc(present: &[f32], absent: &[f32]) -> f64 {
     u / (np as f64 * na as f64)
 }
 
-/// Matched Pass-2 `main_score` populations, one entry per seed pair.
+/// Matched `main_score` populations, one entry per seed pair.
 pub struct ScorePopulations {
     /// Scores of the real peptide.
     pub present: Vec<f32>,
@@ -426,7 +413,7 @@ pub struct ScorePopulations {
 /// interferents -- only the real peak differs.
 pub fn score_populations(base: &SimParams, n_seed_pairs: usize) -> ScorePopulations {
     let map = base.rt_mapper();
-    let mut scorer = TraceScorer::new(base.n_cycles, base.real_fragments.len().max(1));
+    let mut scorer = SimScorer::new(base.n_cycles, base.real_fragments.len().max(1));
     let mut present: Vec<f32> = Vec::with_capacity(n_seed_pairs);
     let mut absent: Vec<f32> = Vec::with_capacity(n_seed_pairs);
     for i in 0..n_seed_pairs {
@@ -442,16 +429,16 @@ pub fn score_populations(base: &SimParams, n_seed_pairs: usize) -> ScorePopulati
         }
         ap.precursor_intensity = 0.0;
         if let Ok(p) = scorer::run_with(&mut scorer, &sim::build(&pp).extraction, &map) {
-            present.push(p.pass2.primary.main_score);
+            present.push(p.apex.primary.main_score);
         }
         if let Ok(p) = scorer::run_with(&mut scorer, &sim::build(&ap).extraction, &map) {
-            absent.push(p.pass2.primary.main_score);
+            absent.push(p.apex.primary.main_score);
         }
     }
     ScorePopulations { present, absent }
 }
 
-/// Report how well the production Pass-2 score separates real signal from pure
+/// Report how well the production main score separates real signal from pure
 /// noise over `n_seed_pairs` matched realizations.
 pub fn run_discrimination(base: &SimParams, n_seed_pairs: usize) -> DiscriminationReport {
     let pops = score_populations(base, n_seed_pairs);

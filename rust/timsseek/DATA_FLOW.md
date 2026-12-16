@@ -3,24 +3,25 @@
 The flow, not the details -- counts, defaults and hyperparameters live in the
 code and are expected to drift. Paths are relative to `rust/`.
 
-## Shape
+`search()` in `timsseek_cli/src/search.rs` stages inputs and loads the library.
+For each input, `SearchSetup::process_file` loads the index, builds a `Scorer`,
+and calls `SearchSetup::search_sample` (`timsseek_cli/src/processing.rs`), the
+one flow for both modes. `RunPlan` picks the mode: rescored when the library
+has decoys, raw otherwise.
 
-A global two-pass search: score everything broadly, calibrate off the best
-hits, then re-extract everything with the calibrated windows.
+| Stage | Code | Raw | Rescored |
+|---|---|---|---|
+| 1. Prescore | `search_calibrants` -- `timsseek_cli/src/processing/calibration.rs`, over `CalibrantSearch` -- `timsseek/src/calibration/selection.rs` | Skipped | Broad extraction of the library; keeps the best-scoring peptides as calibrants. |
+| 2. Calibrate | `calibrate_sample` -- `timsseek_cli/src/processing/calibration.rs`, over `calibration::calibrate` -- `timsseek/src/calibration/measure.rs` | Skipped (`ScoringCalibration::broad`) | Fits iRT→RT, measures m/z and mobility error, estimates the MS2 intensity scale; returns the `ScoringCalibration`. |
+| 3. Score | `score_library` -- `timsseek_cli/src/processing.rs`, driving `BatchScorer` -- `timsseek/src/scoring/pipeline.rs` | Full acquisition RT. Streams rows to Parquet unless shadows need them. | Calibrated bounds. Retains rows in a buffer sized to the admitted entries. |
+| 3.5. Shadow scores | `ShadowRun::score` -- `timsseek/src/scoring/shadow.rs` | When shadow data is available. | When shadow data is available. |
+| 4. Compete | `scoring::competition::compete` -- `timsseek/src/scoring/competition.rs` | Skipped | Dedups by structure, charge and m/z, keeps the highest-scoring member of each decoy group, and reports duplicates, winners and losers to the precursor trace. |
+| 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Skipped | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP holds each fitting fold's transformed rows (folds fit concurrently) and, during scoring, one fold's at a time; GBM retains its input frame. |
+| 6. Write | `write_rows` / `write_passing_rows` -- `timsseek_cli/src/processing.rs` | Writes any retained rows. | Writes rows passing `--max-qvalue`, then optional feature-statistics sidecars. |
 
-| Phase | Entry point | Does |
-|---|---|---|
-| 1. Prescore | `phase1_prescore` -- `timsseek_cli/src/processing.rs` | Broad, uncalibrated extraction of the whole library; keeps the best-scoring peptides as calibrants. |
-| 2. Calibrate | `calibrate_from_phase1` | Fits the iRT→RT curve from the calibrants, measures m/z and mobility error, derives the narrow tolerances. |
-| 3. Score | `phase3_score` | Re-extracts every peptide at its calibrated RT with the derived tolerances and computes the full feature set. |
-| 4. Compete | `target_decoy_compete` | Dedups by sequence and keeps the highest-scoring member of each decoy group. |
-| 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP holds each fitting fold's transformed rows (folds fit concurrently) and, during scoring, one fold's at a time; GBM retains its input frame. |
-| 6. Write | `execute_pipeline` -- `timsseek_cli/src/processing.rs` | Writes filtered results and optional feature-statistics sidecars. |
-
-`main()` → `process_single_file()` loads the raw index, builds a `Scorer`, and
-calls `processing::run_pipeline()` → `execute_pipeline()`, which runs all six
-phases, then writes `summary.json`: the input and its checksum, the library
-fingerprint, counts, skips and stage timings.
+Both modes write the optional precursor trace after closing Parquet.
+`process_file` then writes `summary.json`: the input and its checksum, the
+library provenance, counts, skips and stage timings.
 
 The library is columnar: the scorer iterates `ReferenceLibrary` through a
 borrowed flyweight rather than owning per-peptide structs. `--calib-lib` lets a
@@ -32,22 +33,31 @@ Parallelism is compile-time gated through `utils/maybe_par.rs`, so
 
 ## Apex scoring
 
-Prescore and full scoring share `compute_traces()`
-(`scoring/apex_finding.rs`), which produces the per-cycle elution traces and a
-composite apex profile; the apex is that profile's argmax.
+Prescore and full scoring share one trace fill (`TraceBuffers::fill`,
+`scoring/traces.rs`), which produces the per-cycle elution traces and a
+composite apex profile; the finder (`profile_argmax`, `scoring/apex_finding.rs`)
+takes that profile's argmax, and `Located` binds the pick to the fill. Main
+scoring reads its fill spec from `[scoring.main]` (`ScoringParams`,
+`scoring/params.rs`: smoothing and the apex-profile knobs; the legacy
+`[analysis] denoise_traces` is resolved into it at load); calibrant search
+never smooths and always uses the default profile.
 
 * **Phase 1** stops there. The apex comes from the profile, but calibrants are
   ranked by a separate score: the MS2 lazyscore at that apex cycle
-  (`TraceScorer::rank_at`, `Stage::Calibrant`), *not* the profile peak and not
-  an evidence term.
-* **Phase 3** additionally computes `ApexEvidence` (extraction-global, so
-  computed once) and evaluates the apex-local features at the chosen cycle.
+  (`calibrant_rank`, `scoring/rank.rs`), *not* the profile peak and not an
+  evidence term.
+* **Phase 3** additionally runs `measure_apex`: `ApexEvidence`
+  (extraction-global) and the apex-local features at the pick.
   `main_score` combines them multiplicatively -- evidence scaled by a product
   over the apex features.
 
-Phase 3 then refines in two passes (query at the apex for observed mobility,
-re-query tightly around it for main and isotope patterns) and assembles
-`ScoringFields`.
+Phase 3 then measures Poisson evidence on the raw pick and the spectrum at
+the apex (`measure_spectrum`, `scoring/spectrum.rs`): a query at the apex for
+the observed mobility, a tight re-query around it for the offsets, relative
+intensities and lazyscore, and an isotope-shifted re-query when the library
+enables fragment isotopes. Its kernel (`scoring/pipeline.rs`) assembles the
+`ScoringFields` row from these blocks, neutralizing mobility once when the
+run has no scoreable mobility axis.
 
 ## Rescoring
 
@@ -92,8 +102,9 @@ positional. Each row concatenates the contributing blocks' fixed-size lane
 arrays, so the width is a compile-time constant; names come from the same walk
 order.
 
-Walk order per lane: scoring blocks (composition order) → `ResultMeta` →
-`Derived` → (nonlinear only) `sequence_counts`. `sequence_counts` is
+Walk order per lane: scoring blocks (composition order) → `Derived` →
+(nonlinear only) `sequence_counts`. `ResultMeta` is the model's output and has
+no lane. `sequence_counts` is
 unconditional -- an unparsed peptide contributes NaN rather than a shorter row,
 so every row is the same width. Those AA counts have no linear lane, so LDA
 never sees them.
@@ -107,7 +118,9 @@ which fold, and both sides read that from `RowMajorDataset::get_fold`.
 
 ## The candidate chain
 
-`ScoredCandidate` (Phase 3) → `CompetedCandidate` (competition winners) →
-`FinalResult` (`+ discriminant_score`, `qvalue`) → parquet. All three live in
-`scoring/results.rs`; `ScoringFields` is composed there from an ordered block
-list, and that order is what parquet columns and the ML lanes both follow.
+One row type, `ScoredCandidate`, from Phase 3 to the write: competition keeps
+the winners in place, rescoring fills its `meta: Option<ResultMeta>`
+(discriminant score and q-value; `None` on raw rows, which so emit no meta
+columns). It lives in `scoring/results.rs`; `ScoringFields` is composed there
+from an ordered block list, and that order is what parquet columns and the ML
+lanes both follow.

@@ -16,8 +16,8 @@ use crate::scoring::{
     NUM_MS2_IONS,
 };
 
-/// Stage: finalize (per-ion m/z and mobility errors from the apex offsets).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+/// Stage: spectrum (per-ion m/z and mobility errors from the refined pass's offsets).
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct IonErrors {
     #[feat(raw, isna)]
     pub ms2_mz_errors: [f32; NUM_MS2_IONS],

@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 alloc_track = { path = "../alloc_track" }
-regex = "1.10.6"
 
 # Gradient boosted tree
 forust-ml = "0.5.0"
@@ -47,9 +46,6 @@ instrumentation = []
 # mzML/mzdata ingest, forwarded to timsquery + timscentroid.
 # Not defaulted here (see timsseek_cli) so `--no-default-features` stays lean.
 mzdata = ["timsquery/mzdata", "timscentroid/mzdata"]
-# `RankScore::for_tests`, for tests in other crates that need a calibrant
-# candidate without a scorer. Dev-only, so a shipped build cannot mint one.
-test-support = []
 
 [lib]
 

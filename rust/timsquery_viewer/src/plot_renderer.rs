@@ -13,10 +13,8 @@ use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
 };
-use timsseek::scoring::apex_finding::{
-    ApexBlocks,
-    ElutionTraces,
-};
+use timsseek::scoring::apex_finding::Pick;
+use timsseek::scoring::traces::ElutionTraces;
 
 use crate::chromatogram_processor::ChromatogramOutput;
 use tracing::{
@@ -58,18 +56,23 @@ pub struct ChromatogramLines {
     pub rt_seconds_range: (f64, f64),
 }
 
+/// Apex RT of `pick`, in seconds.
+pub(crate) fn apex_rt_seconds(pick: &Pick) -> f64 {
+    f64::from(pick.retention_time_ms()) / 1000.0
+}
+
 #[derive(Debug)]
 pub struct ScoreLines {
     main_score_line: LineData,
     lines: Vec<LineData>,
-    apex_score: ApexBlocks,
+    pick: Pick,
     rt_seconds_range: (f64, f64),
 }
 
 impl ScoreLines {
     #[instrument(skip_all)]
     pub(crate) fn from_scores(
-        apex: ApexBlocks,
+        pick: Pick,
         scores: &ElutionTraces,
         mapper: &CycleToRTMapping<MS1CycleIndex>,
         cycle_offset: usize,
@@ -139,7 +142,7 @@ impl ScoreLines {
         Self {
             main_score_line,
             lines,
-            apex_score: apex,
+            pick,
             rt_seconds_range,
         }
     }
@@ -225,7 +228,7 @@ impl ScoreLines {
             plot_ui.line(self.main_score_line.to_plot_line());
             plot_reflines(label_lines, plot_ui, 0.0, max_y);
 
-            let apex_rt_seconds = self.apex_score.retention_time_ms as f64 / 1000.0;
+            let apex_rt_seconds = apex_rt_seconds(&self.pick);
             let apex_line = Polygon::new(
                 "Apex RT",
                 PlotPoints::new(vec![
@@ -437,8 +440,8 @@ pub(crate) fn render_chromatogram_plot(
     auto_zoom_mode: &AutoZoomMode,
     // Lines to add vertical markers for
     label_lines: &[(String, f64, Color32)],
-    // Apex score for PeakApex auto-zoom mode
-    apex_score: Option<&ApexBlocks>,
+    // Apex pick for PeakApex auto-zoom mode
+    apex: Option<&Pick>,
 ) -> Option<f64> {
     let ChromatogramPlotOptions {
         mode,
@@ -555,8 +558,8 @@ pub(crate) fn render_chromatogram_plot(
                     plot_ui.set_plot_bounds_y(0.0..=max_polygon_height);
                 }
                 AutoZoomMode::PeakApex => {
-                    if let Some(apex) = apex_score {
-                        let apex_rt_seconds = apex.retention_time_ms as f64 / 1000.0;
+                    if let Some(apex) = apex {
+                        let apex_rt_seconds = apex_rt_seconds(apex);
                         let rt_min = apex_rt_seconds - 30.0;
                         let rt_max = apex_rt_seconds + 30.0;
                         plot_ui.set_plot_bounds_x(rt_min..=rt_max);

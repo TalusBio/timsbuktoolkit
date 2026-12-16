@@ -2,7 +2,7 @@
 
 use timsseek_macros::ScoreBlock;
 
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ShadowScores {
     /// Cosine of predicted and residual fragment intensities at the apex.
     #[feat(raw)]

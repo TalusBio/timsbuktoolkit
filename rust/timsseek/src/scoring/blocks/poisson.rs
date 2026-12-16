@@ -5,6 +5,8 @@ use timsquery::models::MzMajorIntensityArray;
 use timsseek_macros::ScoreBlock;
 
 use crate::data_sources::reference_library::MAX_FRAGMENTS;
+use crate::rt_calibration::ScoringCalibration;
+use crate::scoring::apex_finding::Located;
 use crate::scoring::pipeline::TOP_N_FRAGMENTS;
 
 const MAX_HALF_WIDTH: u32 = 9;
@@ -12,7 +14,7 @@ const MAX_ON_CYCLES: usize = (2 * MAX_HALF_WIDTH + 1) as usize;
 const OFF_GUARD_CYCLES: u32 = 2;
 const OFF_FLANK_CYCLES: u32 = 4;
 
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct PoissonEvidence {
     #[feat(ln1p)]
     pub ms2_poisson_llr: f64,
@@ -36,6 +38,28 @@ struct Fragment<'a> {
     fraction: f64,
     background: f64,
     on_is_zero: bool,
+}
+
+/// Poisson evidence at `located`'s pick, on its raw extraction and apex
+/// profile, against the unpruned `predicted` fragments.
+/// [`PoissonEvidence::MISSING`] without a measured intensity scale.
+pub(crate) fn measure_poisson(
+    located: &Located<'_, IonAnnot>,
+    predicted: impl Iterator<Item = (IonAnnot, f32)>,
+    calibration: &ScoringCalibration,
+) -> PoissonEvidence {
+    let Some(gain) = calibration.ms2_intensity_per_count() else {
+        return PoissonEvidence::MISSING;
+    };
+    let pick = located.pick();
+    compute_poisson_evidence(
+        located.traces().apex_profile(),
+        pick.cycle(),
+        (pick.rising_cycles(), pick.falling_cycles()),
+        &located.extraction().chromatograms.fragments,
+        predicted,
+        gain,
+    )
 }
 
 pub(crate) fn compute_poisson_evidence(
@@ -267,72 +291,6 @@ fn evaluate_signal<const NEWTON: bool>(
     }
 }
 
-/// Cycles read on each side of the apex by [`CalibrantGainScratch::measure`].
-/// Callers size their extraction window from this, so a slow cycle time cannot
-/// silently leave the stencil without data.
-pub const GAIN_STENCIL_HALF_CYCLES: usize = 2;
-const GAIN_STENCIL_CYCLES: usize = 2 * GAIN_STENCIL_HALF_CYCLES + 1;
-// The fourth difference in `measure` is written out for exactly five points.
-const _: () = assert!(GAIN_STENCIL_CYCLES == 5);
-
-/// Reusable five-cycle window for gain measurements, in fragment-major order.
-pub struct CalibrantGainScratch {
-    cells: [[f32; GAIN_STENCIL_CYCLES]; MAX_FRAGMENTS],
-}
-
-impl CalibrantGainScratch {
-    pub fn new() -> Self {
-        Self {
-            cells: [[0.0; GAIN_STENCIL_CYCLES]; MAX_FRAGMENTS],
-        }
-    }
-
-    /// Pool the squared fourth differences and their mean-intensity weights
-    /// across fragments. The contrast removes locally cubic mean profiles.
-    ///
-    /// # Panics
-    /// Panics if the collector exceeds the validated library fragment limit.
-    pub fn measure(
-        &mut self,
-        fragments: &MzMajorIntensityArray<IonAnnot, f32>,
-        apex: usize,
-    ) -> Option<f64> {
-        let start = apex.checked_sub(GAIN_STENCIL_HALF_CYCLES)?;
-        let end = start.checked_add(GAIN_STENCIL_CYCLES)?;
-        if end > fragments.num_cycles() {
-            return None;
-        }
-        assert!(fragments.num_ions() <= MAX_FRAGMENTS);
-        let cells = &mut self.cells[..fragments.num_ions()];
-        for (window, (_, row)) in cells.iter_mut().zip(fragments.iter_mzs()) {
-            window.copy_from_slice(&row[start..end]);
-        }
-
-        let mut squared_difference = 0.0;
-        let mut weighted_intensity = 0.0;
-        for window in cells {
-            if !window
-                .iter()
-                .all(|&value| value.is_finite() && value >= 0.0)
-            {
-                return None;
-            }
-            let [a, b, c, d, e] = window.map(f64::from);
-            let difference = (a + e) - 4.0 * (b + d) + 6.0 * c;
-            squared_difference += difference * difference;
-            weighted_intensity += (a + e) + 16.0 * (b + d) + 36.0 * c;
-        }
-        let gain = squared_difference / weighted_intensity;
-        (gain.is_finite() && gain >= 0.0).then_some(gain)
-    }
-}
-
-impl Default for CalibrantGainScratch {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,15 +382,6 @@ mod tests {
         assert!((score.ms2_poisson_llr - expected).abs() < 1e-12);
         assert_eq!(score.ms2_poisson_signal_to_background, 1.0 / 10.0);
         assert_eq!(score.ms2_poisson_missing_fragments, 1.0);
-    }
-
-    #[test]
-    fn gain_pools_five_cycle_contrasts() {
-        let traces = observed(&[&[3.0, 3.0, 5.0, 3.0, 3.0], &[2.0; 5]]);
-        let mut scratch = CalibrantGainScratch::new();
-        assert_eq!(scratch.measure(&traces, 2), Some(144.0 / 422.0));
-        assert_eq!(scratch.measure(&traces, 1), None);
-        assert_eq!(scratch.measure(&traces, 3), None);
     }
 
     #[test]

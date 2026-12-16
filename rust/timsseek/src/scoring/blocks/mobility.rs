@@ -1,5 +1,5 @@
-//! Mobility family. Finalize-stage: observed 1/K0 and the MS1↔MS2 mobility
-//! delta, both from the secondary-query offset collector.
+//! Mobility family. Spectrum stage: observed 1/K0 and the MS1↔MS2 mobility
+//! delta, both from the refined pass's offsets.
 //!
 //! `neutralize` NaNs every mobility-derived field, INCLUDING the derived square
 //! `sq_delta_ms1_ms2_mobility`, so a future move of the square cannot desync
@@ -9,8 +9,8 @@ use timsseek_macros::ScoreBlock;
 
 use crate::scoring::offsets::MzMobilityOffsets;
 
-/// Stage: finalize (from `MzMobilityOffsets`).
-#[derive(Debug, Clone, Copy, ::serde::Serialize, ScoreBlock)]
+/// Stage: spectrum (from `MzMobilityOffsets`).
+#[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Mobility {
     #[feat(raw, linear = false)]
     pub obs_mobility: f32,

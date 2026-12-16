@@ -1,4 +1,8 @@
 //! Seven-cycle quadratic Savitzky-Golay smoothing on the acquisition cycle axis.
+//!
+//! [`SmoothingBuffers`] are the worker-owned backing buffers of a smoothing
+//! trace spec; a successful refill returns the borrowed [`SmoothedView`]
+//! (fragment rows, precursor trace, cosine profile), all three or none.
 
 use array2d::Array2D;
 use timsquery::models::MzMajorIntensityArray;
@@ -95,24 +99,40 @@ fn smooth(input: &[f32], output: &mut [f32]) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ShapeTraces<'a> {
+/// The smoothed series of one fill: fragment rows, summed precursor trace and
+/// cosine profile, all on the extraction's cycle axis. Only a successful
+/// [`SmoothingBuffers::refill`] makes one, so it never outlives or mismatches
+/// the fill that produced it.
+#[derive(Clone, Copy, Debug)]
+pub struct SmoothedView<'a> {
     pub(super) fragments: &'a Array2D<f32>,
     pub(super) precursor: &'a [f32],
     pub(super) cosine: &'a [f32],
 }
 
+/// Worker-owned backing buffers of the smoothed view, allocated once for the
+/// run's cycle count and the retained fragment rows. Only workers whose
+/// trace spec smooths own one.
 #[derive(Debug)]
-pub(super) struct ShapeScratch {
+pub(super) struct SmoothingBuffers {
     fragments: Array2D<f32>,
     precursor: Vec<f32>,
     cosine: Vec<f32>,
     cycle_capacity: u32,
     row_capacity: u32,
-    valid_offset: Option<u32>,
 }
 
-impl ShapeScratch {
+impl SmoothingBuffers {
+    /// The backing allocations, to check that refills reuse them.
+    #[cfg(test)]
+    pub(super) fn pointers(&self) -> (*const f32, *const f32, *const f32) {
+        (
+            self.fragments.as_flat_slice().as_ptr(),
+            self.precursor.as_ptr(),
+            self.cosine.as_ptr(),
+        )
+    }
+
     pub(super) fn new(cycle_capacity: usize, row_capacity: usize) -> Self {
         assert!(row_capacity <= TOP_N_FRAGMENTS);
         Self {
@@ -121,39 +141,19 @@ impl ShapeScratch {
             cosine: Vec::with_capacity(cycle_capacity),
             cycle_capacity: u32::try_from(cycle_capacity).expect("run cycle count fits u32"),
             row_capacity: u32::try_from(row_capacity).expect("retained row count fits u32"),
-            valid_offset: None,
         }
     }
 
-    pub(super) fn invalidate(&mut self) {
-        self.valid_offset = None;
-    }
-
-    pub(super) fn view<T: KeyLike>(
-        &self,
-        raw: &MzMajorIntensityArray<T, f32>,
-    ) -> Option<ShapeTraces<'_>> {
-        let offset = usize::try_from(self.valid_offset?).expect("cycle offset fits usize");
-        assert_eq!(offset, raw.cycle_offset);
-        assert_eq!(self.fragments.nrows(), raw.num_ions());
-        assert_eq!(self.fragments.ncols(), raw.num_cycles());
-        assert_eq!(self.precursor.len(), raw.num_cycles());
-        assert_eq!(self.cosine.len(), raw.num_cycles());
-        Some(ShapeTraces {
-            fragments: &self.fragments,
-            precursor: &self.precursor,
-            cosine: &self.cosine,
-        })
-    }
-
+    /// Smooths `raw` and `precursor` and rebuilds the cosine profile from the
+    /// smoothed rows. All three or none: `None` when the window is shorter
+    /// than seven cycles or any smoothed value or accumulator is not finite.
     pub(super) fn refill<T: KeyLike>(
         &mut self,
         raw: &MzMajorIntensityArray<T, f32>,
         precursor: &[f32],
         pred_norms: &[(u32, f32)],
         accumulators: [&mut [f32]; 3],
-    ) {
-        self.invalidate();
+    ) -> Option<SmoothedView<'_>> {
         let cycles = raw.num_cycles();
         let rows = raw.num_ions();
         assert!(cycles <= usize::try_from(self.cycle_capacity).expect("cycle capacity fits usize"));
@@ -161,7 +161,7 @@ impl ShapeScratch {
         assert_eq!(raw.arr.nrows(), rows);
         assert_eq!(precursor.len(), cycles);
         if cycles < WINDOW {
-            return;
+            return None;
         }
 
         self.fragments.reset_with_value(cycles, rows, 0.0);
@@ -174,19 +174,24 @@ impl ShapeScratch {
 
         smooth(precursor, &mut self.precursor);
         if !self.precursor.iter().all(|value| value.is_finite()) {
-            return;
+            return None;
         }
         for (input, dst) in raw.arr.iter_rows().zip(self.fragments.iter_mut_rows()) {
             smooth(input, dst);
             if !dst.iter().all(|value| value.is_finite()) {
-                return;
+                return None;
             }
         }
 
-        if fill_cosine(&self.fragments, pred_norms, accumulators, &mut self.cosine) {
-            self.valid_offset =
-                Some(u32::try_from(raw.cycle_offset).expect("cycle offset fits u32"));
+        if !fill_cosine(&self.fragments, pred_norms, accumulators, &mut self.cosine) {
+            return None;
         }
+        assert_eq!(self.cosine.len(), cycles);
+        Some(SmoothedView {
+            fragments: &self.fragments,
+            precursor: &self.precursor,
+            cosine: &self.cosine,
+        })
     }
 }
 
@@ -301,12 +306,13 @@ mod tests {
             mz_order: vec![(0_u8, 250.0)],
             cycle_offset: 0,
         };
-        let mut scratch = ShapeScratch::new(WINDOW, 1);
+        let mut scratch = SmoothingBuffers::new(WINDOW, 1);
         let mut accumulators = [[0.0; WINDOW]; 3];
         let [dot, norm_sq, sum] = &mut accumulators;
-        scratch.refill(&raw, &[0.0; WINDOW], &[(0, 1.0)], [dot, norm_sq, sum]);
+        let shape = scratch
+            .refill(&raw, &[0.0; WINDOW], &[(0, 1.0)], [dot, norm_sq, sum])
+            .unwrap();
 
-        let shape = scratch.view(&raw).unwrap();
         let row = shape.fragments.get_row(0).unwrap();
         assert_eq!(row[0], -2.0);
         assert_eq!(row[3], 7.0);
@@ -350,18 +356,18 @@ mod tests {
             mz_order: vec![(0_u8, 100.0), (1, 200.0), (2, 300.0)],
             cycle_offset: 0,
         };
-        let mut scratch = ShapeScratch::new(CYCLES, 3);
+        let mut scratch = SmoothingBuffers::new(CYCLES, 3);
         let mut accumulators = [[-1.0; CYCLES]; 3];
         let [dot, norm_sq, sum] = &mut accumulators;
         // Predictions (1, 1, 0) produce these two nonzero raw scribe weights.
-        scratch.refill(
-            &raw,
-            &[0.0; CYCLES],
-            &[(0, 0.5), (1, 0.5)],
-            [dot, norm_sq, sum],
-        );
-
-        let shape = scratch.view(&raw).unwrap();
+        let shape = scratch
+            .refill(
+                &raw,
+                &[0.0; CYCLES],
+                &[(0, 0.5), (1, 0.5)],
+                [dot, norm_sq, sum],
+            )
+            .unwrap();
         assert_eq!(shape.fragments.get_row(2).unwrap(), &[50.0; CYCLES]);
         let cosine = 7.0 / (5.0 * 2.0_f32.sqrt());
         let expected = cosine.powi(3) * 7.0_f32.ln_1p();

@@ -11,6 +11,10 @@
 //! indicators. Existing observation-derived blocks retain their fixed widths;
 //! their all-NaN checks remain data-dependent guards. Sequence operations have
 //! no Parquet score columns; their decisions and coverage are file metadata.
+//!
+//! The plan records geometry decisions only. Which lane positions a run reads
+//! (RT and fragment-isotope ranges dropped when unavailable) is the run-level
+//! [`RunPlan`](super::run_plan::RunPlan)'s, built from this plan at search setup.
 use super::blocks::lazy::FragmentIsotopeScores;
 use super::blocks::sequence_counts::{
     ModificationCounts,
@@ -20,7 +24,6 @@ use super::blocks::{
     NameSink,
     ScoreBlock,
 };
-use super::results::ScoringFields;
 use crate::fragment_mass::isotope_plan::IsotopePlan;
 use serde::Serialize;
 use std::sync::Arc;
@@ -141,10 +144,6 @@ pub struct ScoringPlan {
     decoys: timsquery::models::capabilities::DecoyResolution,
     isotopes: IsotopePlan,
     fragment_isotopes: FragmentIsotopeDecision,
-    #[serde(skip)]
-    linear_indices: Vec<usize>,
-    #[serde(skip)]
-    nonlinear_indices: Vec<usize>,
     library_rt_axis: timsquery::RtAxis,
     rows: usize,
     unmodified_rows: usize,
@@ -167,30 +166,6 @@ impl ScoringPlan {
         let mut isotope_names = NameSink::new();
         FragmentIsotopeScores::linear_feature_names(&mut isotope_names);
         let isotope_names = isotope_names.into_names();
-        let has_rt = geom.rt_axis() != &timsquery::RtAxis::Absent;
-        let mut rt_names = NameSink::new();
-        crate::scoring::blocks::rt::Rt::linear_feature_names(&mut rt_names);
-        crate::scoring::blocks::rt::Rt::nonlinear_feature_names(&mut rt_names);
-        let rt_names = rt_names.into_names();
-        let mut nonlinear_names = NameSink::new();
-        ScoringFields::nonlinear_feature_names(&mut nonlinear_names);
-        let nonlinear_indices = nonlinear_names
-            .into_names()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| (has_rt || !rt_names.contains(name)).then_some(i))
-            .collect();
-        let mut linear_names = NameSink::new();
-        ScoringFields::linear_feature_names(&mut linear_names);
-        let linear_indices = linear_names
-            .into_names()
-            .iter()
-            .enumerate()
-            .filter_map(|(i, name)| {
-                ((enabled || !isotope_names.contains(name)) && (has_rt || !rt_names.contains(name)))
-                    .then_some(i)
-            })
-            .collect();
         let fragment_isotopes = FragmentIsotopeDecision {
             enabled,
             usable_fragments,
@@ -244,8 +219,6 @@ impl ScoringPlan {
             decoys: *geom.decoy_resolution(),
             isotopes,
             fragment_isotopes,
-            linear_indices,
-            nonlinear_indices,
             library_rt_axis: geom.rt_axis().clone(),
             rows,
             unmodified_rows,
@@ -272,16 +245,6 @@ impl ScoringPlan {
 
     pub fn fragment_isotopes(&self) -> &FragmentIsotopeDecision {
         &self.fragment_isotopes
-    }
-
-    /// Positions in the derive-generated ScoringFields linear lane. Names and
-    /// values use the same selection; disabled scores never enter a model.
-    pub(crate) fn linear_indices(&self) -> &[usize] {
-        &self.linear_indices
-    }
-
-    pub(crate) fn nonlinear_indices(&self) -> &[usize] {
-        &self.nonlinear_indices
     }
 
     pub fn isotopes(&self) -> &IsotopePlan {

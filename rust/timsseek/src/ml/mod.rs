@@ -7,13 +7,9 @@ pub use cv::RescoreFeatureStats;
 pub use qvalues::{
     RescoreError,
     RescoreResult,
-    rescore,
-    rescore_hybrid,
-    rescore_lda,
-    rescore_mlp,
+    rescore_with,
 };
 
-use crate::scoring::results::CompetedCandidate;
 use serde::{
     Deserialize,
     Serialize,
@@ -73,21 +69,6 @@ impl RescoreSeedSalt {
     #[must_use]
     pub const fn apply(self, seed: u64) -> u64 {
         seed ^ self.0
-    }
-}
-
-/// Dispatch to the rescorer named by `model`, with every seed under `salt`.
-pub fn rescore_with(
-    model: RescoreModel,
-    salt: RescoreSeedSalt,
-    data: Vec<CompetedCandidate>,
-    library: &crate::data_sources::reference_library::ReferenceLibrary,
-) -> RescoreResult {
-    match model {
-        RescoreModel::Gbm => rescore(data, library, salt),
-        RescoreModel::Lda => rescore_lda(data, library, salt),
-        RescoreModel::Hybrid => rescore_hybrid(data, library, salt),
-        RescoreModel::Mlp => rescore_mlp(data, library, salt),
     }
 }
 

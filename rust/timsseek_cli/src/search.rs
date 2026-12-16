@@ -1,4 +1,4 @@
-//! The search command: validate, stage, and drive the pipeline once per raw
+//! The search command: validate, stage, and search each raw
 //! input, writing one subdirectory per sample plus the run-level artifacts.
 
 use tims_stage::{
@@ -12,6 +12,7 @@ use timsquery::{
     load_index,
     load_resolved,
 };
+use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::scoring::Scorer;
 use timsseek::scoring::timings::TimedStep;
 use tracing::{
@@ -24,7 +25,6 @@ use crate::cli::SearchArgs;
 use crate::config::{
     self,
     Config,
-    OutputConfig,
     load_config,
 };
 use crate::logging::init_tracing;
@@ -39,7 +39,7 @@ use crate::run_inputs::{
     resolve_run_inputs,
 };
 use crate::run_summary::{
-    LibraryStamp,
+    LibraryProvenance,
     RunInput,
 };
 use crate::{
@@ -47,7 +47,6 @@ use crate::{
     build_library,
     errors,
     library_filter,
-    processing,
     run_summary,
 };
 
@@ -209,6 +208,11 @@ fn write_config_used(
     config: &Config,
     path: &std::path::Path,
 ) -> std::result::Result<(), errors::CliError> {
+    assert_eq!(
+        config.analysis.denoise_traces,
+        Some(config.scoring.main.smoothing == timsseek::scoring::traces::Smoothing::SavGol7),
+        "both smoothing spellings are written from the one resolved value (Config::parse)"
+    );
     let json = serde_json::to_string_pretty(config).map_err(|e| errors::CliError::ParseError {
         msg: format!("Failed to serialize config: {}", e),
     })?;
@@ -235,27 +239,28 @@ fn get_frag_range_from_index(
     }
 }
 
-struct SearchRun<'a> {
+pub(super) struct SearchSetup<'a> {
     backend: &'a tims_stage::PerRunTempdir,
     save_sidecar: bool,
-    speclib: &'a timsseek::data_sources::reference_library::ReferenceLibrary,
-    calib_lib: Option<&'a timsseek::data_sources::reference_library::ReferenceLibrary>,
-    config: &'a Config,
-    library: &'a LibraryStamp,
+    pub(super) library: &'a ReferenceLibrary,
+    pub(super) calib_lib: Option<&'a ReferenceLibrary>,
+    pub(super) config: &'a Config,
+    library_provenance: &'a LibraryProvenance,
     config_hash: &'a str,
-    trace_selection: Option<&'a TraceSelection>,
+    pub(super) trace_selection: Option<&'a TraceSelection>,
     sink: &'a OutputSink,
     overwrite: bool,
-    max_qvalue: f32,
-    no_feature_stats: bool,
+    pub(super) max_qvalue: f32,
+    pub(super) no_feature_stats: bool,
 }
 
-impl SearchRun<'_> {
+impl SearchSetup<'_> {
     /// Search one raw input. `probed` is the input as the library filter
     /// resolved it, when it did: loading it reuses what that probe staged.
     fn process_file(
         &self,
         raw_uri: &str,
+        sample_name: &str,
         probed: Option<tims_stage::Resolved>,
     ) -> std::result::Result<timsseek::scoring::PipelineReport, errors::CliError> {
         let file_name = std::path::Path::new(raw_uri)
@@ -317,18 +322,13 @@ impl SearchRun<'_> {
 
         let fragmented_range = get_frag_range_from_index(&index)?;
 
-        let pipeline = Scorer {
+        let scorer = Scorer {
             index,
-            broad_tolerance: self.config.analysis.tolerance.clone(),
             fragmented_range,
-            denoise_traces: self.config.analysis.denoise_traces,
+            scoring: self.config.scoring,
         };
 
-        let file_stem = sample_name_from_uri(raw_uri).ok_or_else(|| errors::CliError::Io {
-            source: "Unable to derive sample name from URI".to_string(),
-            path: Some(raw_uri.to_string()),
-        })?;
-        let file_output_dir = self.sink.sample_dir(&file_stem);
+        let file_output_dir = self.sink.sample_dir(sample_name);
 
         std::fs::create_dir_all(&file_output_dir).map_err(|e| errors::CliError::Io {
             source: format!("Failed to create output subdirectory: {}", e),
@@ -336,47 +336,28 @@ impl SearchRun<'_> {
         })?;
 
         if self.overwrite {
-            self.sink.clear_existing(&file_stem)?;
+            self.sink.clear_existing(sample_name)?;
         }
 
-        let file_output_config = OutputConfig {
-            uri: file_output_dir.to_string_lossy().to_string(),
-        };
-
-        let options = processing::PipelineOptions {
-            chunk_size: self.config.analysis.chunk_size,
-            output: &file_output_config,
-            max_qvalue: self.max_qvalue,
-            calibration: &self.config.calibration,
-            no_feature_stats: self.no_feature_stats,
-            rescore_model: self.config.analysis.rescore_model,
-            rescore_seed_salt: self.config.analysis.rescore_seed_salt,
-            trace_selection: self.trace_selection,
-            phase1_candidates: self
-                .config
-                .diagnostics
-                .as_ref()
-                .is_some_and(|diagnostics| diagnostics.phase1_candidates),
-        };
         let input_uri = absolute_uri(raw_uri)?;
         let input = RunInput {
-            run_name: &file_stem,
+            run_name: sample_name,
             input_uri: &input_uri,
             input_checksum: &input_checksum,
-            library: self.library,
+            library_provenance: self.library_provenance,
             config_hash: self.config_hash,
         };
-        let report = processing::run_pipeline(
-            self.speclib,
-            self.calib_lib,
-            &pipeline,
-            load_index_ms,
-            &options,
-            &input,
-        )
-        .map_err(|e| errors::CliError::DataReading {
-            source: format!("{}", e),
-        })?;
+        let report = self
+            .search_sample(&scorer, &file_output_dir)
+            .and_then(|mut report| {
+                report.load_index_ms = load_index_ms;
+                report.dropped_cycles = scorer.index.dropped_cycles().to_vec();
+                input.write(&scorer.index, &report, &file_output_dir)?;
+                Ok(report)
+            })
+            .map_err(|error| errors::CliError::DataReading {
+                source: error.to_string(),
+            })?;
 
         info!("Successfully processed {}", raw_uri);
         Ok(report)
@@ -482,19 +463,19 @@ fn reload_library(
 }
 
 /// Fingerprint the library as loaded, for every run searched against it.
-fn stamp_library(
+fn fingerprint_library(
     library_uri: Option<String>,
     policy: timsseek::LoadPolicy,
     library: &timsseek::data_sources::reference_library::ReferenceLibrary,
-) -> Result<LibraryStamp, errors::CliError> {
+) -> Result<LibraryProvenance, errors::CliError> {
     let step = TimedStep::begin("Fingerprinting speclib");
-    let stamp = LibraryStamp::new(library_uri, policy, library).map_err(|error| {
+    let provenance = LibraryProvenance::new(library_uri, policy, library).map_err(|error| {
         errors::CliError::DataReading {
             source: format!("fingerprint the library: {error}"),
         }
     })?;
     step.finish();
-    Ok(stamp)
+    Ok(provenance)
 }
 
 /// A local path made absolute, so `summary.json` names the file wherever it
@@ -705,7 +686,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         LibrarySource::Build { out, .. } => Some(absolute_uri(&out.to_string_lossy())?),
         LibrarySource::Fasta(_) => None,
     };
-    let mut library_stamp = stamp_library(library_uri.clone(), load_policy, &speclib)?;
+    let mut library_provenance = fingerprint_library(library_uri.clone(), load_policy, &speclib)?;
 
     let (mut calib_lib, _calib_td, load_calib_lib_ms, calib_lib_path) =
         match &validated.calib_lib_uri {
@@ -799,20 +780,20 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 calib_lib = Some(reload_library(calib_path, load_policy)?);
             }
             trace_selection = read_trace_selection(&config, &speclib)?;
-            library_stamp = stamp_library(library_uri.clone(), load_policy, &speclib)?;
+            library_provenance = fingerprint_library(library_uri.clone(), load_policy, &speclib)?;
         }
         let config_hash = run_summary::config_hash(&config, args.max_qvalue).map_err(|error| {
             errors::CliError::ParseError {
                 msg: format!("serialize the resolved config: {error}"),
             }
         })?;
-        let search_run = SearchRun {
+        let search_setup = SearchSetup {
             backend: &backend,
             save_sidecar: save_sidecar_flag,
-            speclib: &speclib,
+            library: &speclib,
             calib_lib: calib_lib.as_ref(),
             config: &config,
-            library: &library_stamp,
+            library_provenance: &library_provenance,
             config_hash: &config_hash,
             trace_selection: trace_selection.as_ref(),
             sink: &sink,
@@ -834,13 +815,12 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
             }
         };
 
-        // Header/footer pair; `processing::run_pipeline` phase output lands
-        // between them, so batched runs still show per-input wall time.
+        // Bracket the search phases so each input shows its own wall time.
         println!("=== [{}/{}] {} ===", idx + 1, total_files, sample_name);
         let file_start = std::time::Instant::now();
         let sample_dest = sink.dest_uri_for(&sample_name);
 
-        match search_run.process_file(raw_uri, probed_input) {
+        match search_setup.process_file(raw_uri, &sample_name, probed_input) {
             Ok(report) => {
                 if let Err(e) = sink.finalize_sample(&sample_name) {
                     error!("Failed to finalize sample {}: {}", sample_name, e);

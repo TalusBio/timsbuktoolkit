@@ -80,6 +80,18 @@ impl ReferenceLibrary {
         self.len() == 0
     }
 
+    /// Whether any scored slot is a decoy: mass-shift variants derived at seal,
+    /// or decoy rows the library shipped. A library without decoys has nothing
+    /// to compete, calibrate against or estimate an FDR from, so search scores
+    /// it raw.
+    pub fn has_decoys(&self) -> bool {
+        use timsquery::models::capabilities::DecoyStrategy;
+        match self.geom.capabilities().decoys {
+            DecoyStrategy::MassShift { .. } => true,
+            DecoyStrategy::Stored => self.geom.n_stored_decoys() > 0,
+        }
+    }
+
     /// Maps a scored slot to its `RefQuery`; the flat->(row, variant) transform
     /// belongs to the arena.
     pub fn item_at(&self, flat: FlatIdx) -> RefQuery<'_> {
@@ -109,7 +121,7 @@ impl ReferenceLibrary {
         flats.sort_by_cached_key(|&flat| {
             let query = self.geom.item_at(flat);
             let id = self.geom.output_id(query.row());
-            let mut hasher = crate::scoring::pipeline::CalibrantSplitHasher::default();
+            let mut hasher = crate::calibration::CalibrantSplitHasher::default();
             (seed, id, query.variant()).hash(&mut hasher);
             (hasher.finish(), id, query.variant())
         });
@@ -1615,6 +1627,27 @@ mod load_tests {
                 .unwrap();
         assert_eq!(library.geom.variants_per_row(), 1);
         assert_eq!(library.geom.n_stored_decoys(), 0);
+    }
+
+    /// `has_decoys` reads the derived strategy and the shipped rows together:
+    /// either one alone makes a library supervised.
+    #[test]
+    fn has_decoys_holds_for_derived_or_shipped_decoys_only() {
+        use crate::models::DecoyPolicy;
+        let has = |policy, rows: &[RowSpec]| {
+            ReferenceLibrary::from_sealed_arena(hand_assembled_arena(policy, rows))
+                .unwrap()
+                .has_decoys()
+        };
+        assert!(has(DecoyPolicy::IfMissing, &two_targets()), "derived");
+        assert!(has(DecoyPolicy::Force, &two_targets()), "derived");
+        assert!(has(DecoyPolicy::IfMissing, &a_shipped_pair()), "shipped");
+        assert!(has(DecoyPolicy::Never, &a_shipped_pair()), "shipped");
+        assert!(!has(DecoyPolicy::Never, &two_targets()), "neither");
+        // One shipped decoy is enough.
+        let mut one_decoy = two_targets().to_vec();
+        one_decoy.push(RowSpec::decoy("KEDITPEP"));
+        assert!(has(DecoyPolicy::Never, &one_decoy));
     }
 
     /// The exclusion `decoy_marking` reads as "variant 0 and not a target means

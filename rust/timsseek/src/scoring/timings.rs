@@ -24,8 +24,8 @@ pub use timscentroid::timings::{
 /// Time a block, accumulate elapsed into `$target`, return the block's value.
 ///
 /// ```ignore
-/// let ctx = timed!(timings.extraction, {
-///     build_extraction(&query, &index, &tolerance)
+/// timed!(timings.extraction, {
+///     build_extraction_into(&mut slot, &query, &index, &tolerance, None)
 /// })?;
 /// ```
 #[doc(hidden)]
@@ -60,10 +60,11 @@ pub struct ScoreTimings {
     /// This is typically the bottleneck (~62% of total time).
     pub scoring: Duration,
 
-    /// Time spent refining search at detected apex (Stage 3: Spectral Query).
+    /// Time spent measuring the spectrum at the apex (Stage 3: Spectral Query):
+    /// the at-apex re-queries and their blocks.
     pub spectral_query: Duration,
 
-    /// Time spent assembling final results (Stage 4: Assembly).
+    /// Time spent assembling the row (Stage 4: Assembly).
     pub assembly: Duration,
 }
 
@@ -96,7 +97,7 @@ impl std::ops::AddAssign for ScoreTimings {
 pub struct PrescoreTimings {
     /// Time spent building extractions (chromatogram collection).
     pub extraction: Duration,
-    /// Time spent in apex scoring (find_apex_location).
+    /// Time spent in the raw fill, the pick and the calibrant rank.
     pub scoring: Duration,
     /// Number of items that passed the fragmented_range filter.
     pub n_passed_filter: usize,
@@ -256,7 +257,6 @@ pub struct RunReport<'a> {
     /// about one invocation and not about how to search -- but recorded, because
     /// "the outputs were already there" is otherwise unrecoverable from the
     /// artifacts.
-    #[serde(default)]
     pub overwrite: bool,
     pub load_speclib_ms: u64,
     pub load_calib_lib_ms: u64,
@@ -268,7 +268,6 @@ pub struct RunReport<'a> {
     pub speclib_precursor_mz_range: Option<[f64; 2]>,
     pub files: Vec<FileReport>,
     /// Top-level run artifacts (run_report.json, config_used.json, etc).
-    #[serde(default)]
     pub artifacts: Vec<String>,
 }
 
@@ -280,6 +279,5 @@ pub struct RunReport<'a> {
 pub struct FileReport {
     pub file_name: String,
     pub pipeline: PipelineReport,
-    #[serde(default)]
     pub outputs: Vec<String>,
 }
