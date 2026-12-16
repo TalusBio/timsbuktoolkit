@@ -47,23 +47,28 @@ impl FragmentConsensus {
     }
 }
 
-#[derive(serde::Serialize)]
-pub(crate) struct Sample {
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sample {
     pub mz: f64,
     pub charge: u8,
     /// Diagnostic only. A missing precursor does not exclude a fragment observation.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub ms1: Option<f64>,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub ms2: Option<f64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub(crate) struct Fit {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fit {
     coefficients: [f64; 5],
     counts: BTreeMap<u8, usize>,
     width: Width,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Width {
     log_intercept: f64,
     inverse_charge_slope: f64,

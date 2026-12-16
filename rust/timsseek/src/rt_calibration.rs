@@ -44,6 +44,10 @@ use timsquery::{
 
 mod calibration_file;
 mod mz_fit;
+pub use crate::mobility_fit::{
+    Fit as MobilityFit,
+    Sample as MobilitySample,
+};
 pub use calibration_file::{
     CALIBRATION_FORMAT_VERSION,
     CalibrationFileError,
@@ -416,9 +420,18 @@ impl ScoringCalibration {
     }
 }
 
+/// Fragment mobility diagnostics, including observations when fitting failed.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobilityRecord {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub fit: Option<MobilityFit>,
+    pub samples: Vec<MobilitySample>,
+}
+
 /// Scoring calibration and the diagnostics recorded in `calibration.json`.
 pub struct CalibrationResult {
-    mobility_samples: Vec<crate::mobility_fit::Sample>,
+    mobility: Option<MobilityRecord>,
     scoring: ScoringCalibration,
     /// `Some` exactly when the bounds hold no curve.
     unfit: Option<UnfitRt>,
@@ -500,7 +513,7 @@ impl CalibrationResult {
         );
         assert!(unfit.is_none());
         Ok(Self {
-            mobility_samples: Vec::default(),
+            mobility: None,
             scoring,
             unfit,
             errors,
@@ -564,7 +577,7 @@ impl CalibrationResult {
             ms2_intensity_per_count,
         );
         Self {
-            mobility_samples: Vec::default(),
+            mobility: None,
             scoring,
             unfit,
             errors,
@@ -595,7 +608,12 @@ impl CalibrationResult {
         } else if !samples.is_empty() {
             tracing::warn!("Unable to fit MS2 mobility, keeping run-wide bounds");
         }
-        self.mobility_samples = samples;
+        if !samples.is_empty() {
+            self.mobility = Some(MobilityRecord {
+                fit: self.scoring.bounds.mobility_fit().cloned(),
+                samples,
+            });
+        }
         self
     }
 
@@ -655,9 +673,9 @@ impl CalibrationResult {
     /// Write the calibration where a viewer can read it.
     ///
     /// The grid is the record of the fit: the file holds its snapshot, which a
-    /// reader rebuilds into the same grid, and the fit it holds. The v6
-    /// [`ResidualBlock`] retains the run-wide mobility fallback. When available,
-    /// the MS2 fit and apex measurements are written alongside it.
+    /// reader rebuilds into the same grid, and the fit it holds. The
+    /// [`ResidualBlock`] retains the run-wide mobility fallback. The top-level
+    /// mobility record holds the MS2 fit and apex measurements.
     pub fn save_json(
         &self,
         rt_range_seconds: [f64; 2],
@@ -685,27 +703,11 @@ impl CalibrationResult {
             library_rt_axis: &self.library_rt_axis,
             rt_tolerance_minutes: self.rt_tolerance_minutes(),
             residuals: Some(&residuals),
+            mobility: self.mobility.as_ref(),
             n_scored,
         }
         .write(path)
-        .map_err(|error| error.to_string())?;
-
-        #[derive(Serialize)]
-        struct MobilityRecord<'a> {
-            fit: Option<&'a crate::mobility_fit::Fit>,
-            samples: &'a [crate::mobility_fit::Sample],
-        }
-        if !self.mobility_samples.is_empty() {
-            let record = MobilityRecord {
-                fit: self.scoring.bounds.mobility_fit(),
-                samples: &self.mobility_samples,
-            };
-            let data = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
-            let sidecar = path.with_extension("mobility.json");
-            std::fs::write(&sidecar, data)
-                .map_err(|error| format!("{}: {error}", sidecar.display()))?;
-        }
-        Ok(())
+        .map_err(|error| error.to_string())
     }
 
     /// No measured dimensions: preserve configured windows and search all RT.
@@ -732,7 +734,7 @@ impl CalibrationResult {
 #[serde(deny_unknown_fields)]
 pub struct ResidualBlock {
     pub errors: DimensionErrors,
-    // `Option::deserialize` makes each nullable key required: v6 writes `null`.
+    // `Option::deserialize` makes each nullable key required, even for `null`.
     #[serde(deserialize_with = "Option::deserialize")]
     pub mz_error_histograms: Option<MzErrorHistograms>,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -981,14 +983,39 @@ mod tests {
             saved.residuals.unwrap().tolerance.mobility,
             Tolerance::default().mobility
         );
-        let bytes = std::fs::read(path.with_extension("mobility.json")).unwrap();
-        let model: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(json["version"], "v7");
+        let model = &json["mobility"];
         assert_eq!(model["fit"]["counts"], serde_json::json!({"2":64, "3":64}));
         assert_eq!(model["samples"].as_array().unwrap().len(), 128);
         let width = &model["fit"]["width"];
         let a = width["log_intercept"].as_f64().unwrap();
         let b = width["inverse_charge_slope"].as_f64().unwrap();
         assert_eq!((a + b / 5.).exp() as f32, half(5));
+        let mobility = saved.mobility.unwrap();
+        assert_eq!(mobility.samples.len(), 128);
+        assert_eq!(mobility.fit.unwrap().window(600., 5).unwrap().1, half(5));
+    }
+
+    #[test]
+    fn mobility_observations_survive_an_unsupported_fit() {
+        let sample = MobilitySample {
+            mz: 600.,
+            charge: 2,
+            ms1: None,
+            ms2: Some(1.1),
+        };
+        let calibration = no_curve_calibration(None).with_ms2_mobility(vec![sample], 3.);
+        let dir = save_fixture(&calibration);
+        let (saved, _) =
+            SavedCalibration::read(&dir.path().join("calibration.json"), None).unwrap();
+        let mobility = saved.mobility.unwrap();
+        assert!(mobility.fit.is_none());
+        assert_eq!(mobility.samples.len(), 1);
+        assert_eq!(mobility.samples[0].ms1, None);
+        assert_eq!(mobility.samples[0].ms2, Some(1.1));
     }
 
     #[test]
@@ -996,7 +1023,7 @@ mod tests {
         let calibration = no_curve_calibration(None);
         assert!(calibration.mobility_summary().is_none());
         let dir = save_fixture(&calibration);
-        assert!(!dir.path().join("calibration.mobility.json").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// The snapshot is the whole record of the fit, so refitting it must reproduce
@@ -1085,18 +1112,18 @@ mod tests {
         assert_eq!(written["fit"], serde_json::json!({"status": "no_curve"}));
     }
 
-    /// A named edit of a written v6 file.
+    /// A named edit of a written v7 file.
     type Edit = (&'static str, fn(&mut serde_json::Value));
 
-    /// v6 residuals require every key and refuse keys v6 does not define,
+    /// v7 residuals require every key and refuse keys v7 does not define,
     /// including v4's `errors.mz_ppm`. The tolerance block goes through
     /// `timsquery::Tolerance`'s own, more lenient, deserializer.
     #[test]
-    fn v6_residuals_require_every_key_and_refuse_unknown_ones() {
+    fn v7_residuals_require_every_key_and_refuse_unknown_ones() {
         let dir = save_fixture(&sample_calibration());
         let path = dir.path().join("calibration.json");
-        let v6: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(SavedCalibration::from_json_str(&v6.to_string()).is_ok());
+        let v7: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(SavedCalibration::from_json_str(&v7.to_string()).is_ok());
 
         let edits: [Edit; 5] = [
             ("v4 mz_ppm errors", |json| {
@@ -1124,7 +1151,7 @@ mod tests {
             }),
         ];
         for (what, edit) in edits {
-            let mut json = v6.clone();
+            let mut json = v7.clone();
             edit(&mut json);
             assert!(
                 matches!(
@@ -1294,6 +1321,7 @@ mod tests {
               }},
               "rt_tolerance_minutes": 1.25,
               "residuals": null,
+              "mobility": null,
               "n_scored": 999,
               "fit": {{"status": "no_curve"}}
             }}"#

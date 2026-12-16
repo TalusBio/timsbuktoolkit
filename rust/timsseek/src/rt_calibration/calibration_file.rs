@@ -10,7 +10,10 @@
 //! through their own serde; only the top-level layout has a versioned struct.
 //! The golden test below pins the bytes, so a change to any of them that would
 //! change the file fails it.
-use super::ResidualBlock;
+use super::{
+    MobilityRecord,
+    ResidualBlock,
+};
 use calibrt::{
     CalibrationSnapshot,
     CalibrationState,
@@ -24,7 +27,7 @@ use serde::de::IgnoredAny;
 pub const CALIBRATION_FORMAT_VERSION: &str = Current::TAG;
 
 /// The layout writers emit. A version bump points this at the new layout.
-type Current = FileV6<FitV6>;
+type Current<'a> = FileV7<FitV6, &'a MobilityRecord>;
 
 /// Why a calibration file could not be read or written.
 #[derive(Debug)]
@@ -88,6 +91,8 @@ pub struct CalibrationRecord<'a> {
     /// What a search measured beyond the curve. `None` for a writer that
     /// measures no residuals -- zeros there would read as "measured, and tight".
     pub residuals: Option<&'a ResidualBlock>,
+    /// Observed mobility centroids and model, if measured.
+    pub mobility: Option<&'a MobilityRecord>,
     pub n_scored: usize,
 }
 
@@ -135,6 +140,8 @@ pub struct SavedCalibration {
     /// What a search measured beyond the curve. `None` for a writer that measures
     /// no residuals -- zeros there would read as "measured, and tight".
     pub residuals: Option<ResidualBlock>,
+    /// Absent for v6 and for acquisitions without mobility measurements.
+    pub mobility: Option<MobilityRecord>,
 }
 
 impl SavedCalibration {
@@ -202,6 +209,7 @@ impl SavedCalibration {
 /// skips the `fit` record, so it parses it as [`IgnoredAny`].
 enum VersionedFile {
     V6(FileV6<IgnoredAny>),
+    V7(FileV7<IgnoredAny, MobilityRecord>),
 }
 
 impl TryFrom<serde_json::Value> for VersionedFile {
@@ -218,12 +226,19 @@ impl TryFrom<serde_json::Value> for VersionedFile {
             Some(_) | None => return Err(CalibrationFileError::MissingVersion),
         };
         const V6: &str = FileV6::<IgnoredAny>::TAG;
+        const V7: &str = Current::TAG;
         let body = serde_json::Value::Object(object);
         match tag.as_str() {
             V6 => serde_json::from_value(body)
                 .map(Self::V6)
                 .map_err(|source| CalibrationFileError::Shape {
                     version: V6,
+                    source,
+                }),
+            V7 => serde_json::from_value(body)
+                .map(Self::V7)
+                .map_err(|source| CalibrationFileError::Shape {
+                    version: V7,
                     source,
                 }),
             _ => Err(CalibrationFileError::UnsupportedVersion(tag)),
@@ -234,7 +249,8 @@ impl TryFrom<serde_json::Value> for VersionedFile {
 impl VersionedFile {
     fn into_saved(self) -> SavedCalibration {
         match self {
-            Self::V6(file) => file.into_saved(),
+            Self::V6(file) => file.into_saved(None),
+            Self::V7(file) => file.base.into_saved(file.mobility),
         }
     }
 }
@@ -246,6 +262,33 @@ struct Tagged<'a, B> {
     version: &'static str,
     #[serde(flatten)]
     body: &'a B,
+}
+
+/// v7 extends the strict v6 body with one required, nullable key. Borrow
+/// the observations on write and own them on read.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileV7<Fit, M> {
+    #[serde(flatten)]
+    base: FileV6<Fit>,
+    #[serde(
+        deserialize_with = "Option::deserialize",
+        bound(deserialize = "M: Deserialize<'de>")
+    )]
+    mobility: Option<M>,
+}
+
+impl<Fit, M> FileV7<Fit, M> {
+    const TAG: &'static str = "v7";
+}
+
+impl<'a> From<&CalibrationRecord<'a>> for Current<'a> {
+    fn from(record: &CalibrationRecord<'a>) -> Self {
+        Self {
+            base: record.into(),
+            mobility: record.mobility,
+        }
+    }
 }
 
 /// The v6 body. Every key is required (`residuals` may be `null`) and no other
@@ -267,7 +310,7 @@ struct FileV6<Fit> {
 impl<Fit> FileV6<Fit> {
     const TAG: &'static str = "v6";
 
-    fn into_saved(self) -> SavedCalibration {
+    fn into_saved(self, mobility: Option<MobilityRecord>) -> SavedCalibration {
         let Self {
             rt_range_seconds,
             library_rt_axis,
@@ -283,6 +326,7 @@ impl<Fit> FileV6<Fit> {
             calibration,
             rt_tolerance_minutes,
             residuals,
+            mobility,
         }
     }
 }
@@ -295,6 +339,7 @@ impl From<&CalibrationRecord<'_>> for FileV6<FitV6> {
             library_rt_axis,
             rt_tolerance_minutes,
             residuals,
+            mobility: _,
             n_scored,
         } = record;
         Self {
@@ -373,11 +418,12 @@ mod tests {
             library_rt_axis: axis,
             rt_tolerance_minutes: 1.25,
             residuals: None,
+            mobility: None,
             n_scored: 7,
         }
     }
 
-    fn v6_json() -> serde_json::Value {
+    fn v7_json() -> serde_json::Value {
         let state = fitted_state();
         let json = record(&state, &RtAxis::Unspecified)
             .to_json_string()
@@ -392,7 +438,7 @@ mod tests {
     fn assert_shape_error(json: &serde_json::Value, what: &str) {
         match read(json) {
             Err(CalibrationFileError::Shape { version, .. }) => {
-                assert_eq!(version, "v6", "{what}");
+                assert_eq!(version, "v7", "{what}");
             }
             other => panic!("{what}: {other:?}"),
         }
@@ -472,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn v6_writes_and_reads_the_golden_file() {
+    fn v7_preserves_the_v6_fields_and_reads_both_versions() {
         let state = CalibrationState::deferred(16, 4).unwrap();
         let axis = RtAxis::NormalizedIndex {
             scale: Some("anchors".into()),
@@ -485,9 +531,18 @@ mod tests {
         .to_json_string()
         .unwrap();
         let compact: String = written.split_whitespace().collect();
-        assert_eq!(compact, GOLDEN_V6);
+        let expected = GOLDEN_V6.replace(r#""v6""#, r#""v7""#);
+        let expected = format!(
+            r#"{},"mobility":null}}"#,
+            expected.strip_suffix('}').unwrap()
+        );
+        assert_eq!(compact, expected);
+        let current = SavedCalibration::from_json_str(&written).unwrap();
+        assert!(current.mobility.is_none());
 
         let read = SavedCalibration::from_json_str(GOLDEN_V6).unwrap();
+        assert!(read.mobility.is_none());
+        assert_eq!(read.calibration(), current.calibration());
         assert_eq!(read.calibration(), &state.snapshot());
         assert_eq!(read.library_rt_axis, axis);
         assert_eq!(
@@ -515,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn every_axis_round_trips_through_v6() {
+    fn every_axis_round_trips_through_v7() {
         let state = fitted_state();
         for axis in [
             RtAxis::Absent,
@@ -534,7 +589,7 @@ mod tests {
 
     #[test]
     fn the_fit_record_has_its_v6_shape() {
-        let written = v6_json();
+        let written = v7_json();
         assert_eq!(written["fit"]["status"], "fitted");
         let keys = |value: &serde_json::Value| -> Vec<String> {
             value.as_object().unwrap().keys().cloned().collect()
@@ -584,7 +639,7 @@ mod tests {
     /// A reader requires the `fit` key and skips its value, whatever it holds.
     #[test]
     fn the_fit_record_is_never_read() {
-        let mut json = v6_json();
+        let mut json = v7_json();
         json["fit"] = serde_json::json!({"stale": [1, 2, 3]});
         assert!(read(&json).is_ok());
     }
@@ -592,8 +647,8 @@ mod tests {
     /// Older versions included: v4 and v5 are no longer read.
     #[test]
     fn unknown_and_missing_versions_are_typed_errors() {
-        for version in ["v3", "v4", "v5", "v7", "6"] {
-            let mut json = v6_json();
+        for version in ["v3", "v4", "v5", "v8", "6"] {
+            let mut json = v7_json();
             json["version"] = serde_json::json!(version);
             match read(&json) {
                 Err(CalibrationFileError::UnsupportedVersion(tag)) => assert_eq!(tag, version),
@@ -611,7 +666,7 @@ mod tests {
                 .contains("Unsupported calibration version: v3"),
             "{error}"
         );
-        let mut json = v6_json();
+        let mut json = v7_json();
         json.as_object_mut().unwrap().remove("version");
         assert!(matches!(
             read(&json),
@@ -620,32 +675,45 @@ mod tests {
     }
 
     #[test]
-    fn a_v6_file_must_have_the_v6_shape() {
-        for key in ["fit", "residuals", "n_scored", "library_rt_axis"] {
-            let mut json = v6_json();
+    fn a_v7_file_must_have_the_v7_shape() {
+        for key in [
+            "fit",
+            "residuals",
+            "n_scored",
+            "library_rt_axis",
+            "mobility",
+        ] {
+            let mut json = v7_json();
             json.as_object_mut().unwrap().remove(key);
             assert_shape_error(&json, &format!("missing {key}"));
         }
-        let mut json = v6_json();
+        let mut json = v7_json();
+        json["mobility"] = serde_json::json!({"samples":[]});
+        assert_shape_error(&json, "mobility missing the fit key");
+        let mut json = v7_json();
+        json["mobility"] =
+            serde_json::json!({"fit":null, "samples":[{"mz":600.,"charge":2,"ms1":null}]});
+        assert_shape_error(&json, "sample missing the ms2 key");
+        let mut json = v7_json();
         json["unexpected"] = serde_json::json!(1);
         assert_shape_error(&json, "top-level extra key");
-        let mut json = v6_json();
+        let mut json = v7_json();
         json["calibration"]["extra"] = serde_json::json!(1);
         assert_shape_error(&json, "snapshot extra key");
-        let mut json = v6_json();
+        let mut json = v7_json();
         json["calibration"]
             .as_object_mut()
             .unwrap()
             .remove("x_range");
         assert_shape_error(&json, "snapshot without its grid bounds");
-        let mut json = v6_json();
+        let mut json = v7_json();
         json["residuals"] = serde_json::json!({"anything": 1});
         assert_shape_error(&json, "residuals not in the v6 layout");
         for axis in [
             serde_json::json!({"kind": "unknown"}),
             serde_json::json!({"kind": "normalized_index", "scale": 42}),
         ] {
-            let mut json = v6_json();
+            let mut json = v7_json();
             json["library_rt_axis"] = axis;
             assert_shape_error(&json, "malformed axis");
         }
