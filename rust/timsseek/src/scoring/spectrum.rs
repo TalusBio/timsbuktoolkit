@@ -78,12 +78,13 @@ impl SpectrumScratch {
         rt: ResolvedRt,
         bounds: &QueryBounds,
     ) {
-        let spectral_query = ExtractionQuery::new(query, rt);
+        let (center, peak) = bounds.primary_peak(query);
+        let spectral_query = ExtractionQuery::new(query, rt).with_mobility(center);
         let refined = self
             .refined
             .get_or_insert_with(|| SpectralCollector::new(&spectral_query));
         refined.reset_with(&spectral_query);
-        index.add_query(refined, bounds.peak());
+        index.add_query(refined, &peak);
         let mobility = recentering_mobility(refined);
         let refined_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
         refined.reset_with(&refined_query);
@@ -276,6 +277,25 @@ mod tests {
         let bounds = QueryBounds::measured(None, tolerance.peak_tolerance(), true, cycles);
         let rt = bounds.at_apex(ObservedRTSeconds(0.0));
         measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default())
+    }
+
+    #[test]
+    fn fitted_primary_window_moves_the_apex_query_without_changing_library_mobility() {
+        let library = library(true);
+        let query = library.item_at(library.geometry().flats().next().unwrap());
+        let index = index(&query);
+        let mut bounds = QueryBounds::broad(&Tolerance::default(), index.ms1_cycle_mapping());
+        bounds.install_mobility(crate::mobility_fit::constant_fit(DROPPED.0));
+        let (center, peak) = bounds.primary_peak(&query);
+        assert!((f64::from(center) - DROPPED.0).abs() < 1e-5);
+        assert_eq!(peak.mobility, MobilityTolerance::Absolute((0.001, 0.001)));
+        let rt = bounds.at_apex(ObservedRTSeconds(0.0));
+        let blocks = measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default());
+        assert_eq!(
+            blocks.secondary_lazy.ms2_lazyscore,
+            single_lazyscore([DROPPED.1; 2])
+        );
+        assert_eq!(query.mobility_ook0(), KEPT.0 as f32);
     }
 
     #[test]

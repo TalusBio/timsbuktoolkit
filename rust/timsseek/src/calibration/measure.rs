@@ -123,7 +123,7 @@ where
         &peak_tolerance,
     );
     info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, mobility={}, RT={}; off-ridge={}",
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS1 mobility={}, RT={}; off-ridge={}",
         ms1_samples.len(),
         ms2_samples.len(),
         measured.mobility_errors_pct.len(),
@@ -139,7 +139,8 @@ where
         ErrorStats::from_slice(&measured.rt_residuals_seconds),
         derivation,
         ms2_intensity_per_count,
-    ))
+    )
+    .with_ms2_mobility(measured.mobility_samples, config.mobility_sigma))
 }
 
 fn report_match_rate(matched: usize, total: usize) {
@@ -173,6 +174,7 @@ fn report_match_rate(matched: usize, total: usize) {
 struct ApexMeasurements {
     mz_samples: MzErrorSamples,
     mobility_errors_pct: Vec<f32>,
+    mobility_samples: Vec<crate::mobility_fit::Sample>,
     rt_residuals_seconds: Vec<f32>,
     /// The calibrants the ridge kept, with their query windows.
     accepted: Vec<(FlatIdx, ResolvedRt)>,
@@ -200,6 +202,7 @@ where
     let mut out = ApexMeasurements {
         mz_samples: MzErrorSamples::default(),
         mobility_errors_pct: Vec::with_capacity(picks.len()),
+        mobility_samples: Vec::with_capacity(picks.len()),
         rt_residuals_seconds: Vec::with_capacity(picks.len()),
         accepted: Vec::with_capacity(picks.len()),
         n_off_ridge: 0,
@@ -247,14 +250,27 @@ where
         );
         mz_samples.finish_calibrant();
 
-        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(item.mobility_ook0()));
-        let Some((_, mobility_error_pct)) = offsets.weighted_ms1() else {
-            continue;
-        };
-        // Mobility is NaN for a non-searchable-axis run (mzML/no-IM lib); don't
-        // let it poison the MAD-based mobility tolerance (unused there anyway).
-        if mobility_scoreable && mobility_error_pct.is_finite() {
-            out.mobility_errors_pct.push(mobility_error_pct);
+        if mobility_scoreable && item.mobility_ook0().is_finite() && item.mobility_ook0() > 0. {
+            let offsets = MzMobilityOffsets::new(&spectrum, f64::from(item.mobility_ook0()));
+            let ms1 = offsets
+                .weighted_ms1()
+                .map(|(_, pct)| pct)
+                .filter(|pct| pct.is_finite());
+            if let Some(pct) = ms1 {
+                out.mobility_errors_pct.push(pct);
+            }
+            // MS2 is measured independently of precursor visibility.
+            let ms2 = crate::mobility_fit::consensus(
+                spectrum
+                    .iter_fragments()
+                    .filter_map(|(_, v)| Some((v.mean_mobility().ok()?, v.weight()))),
+            );
+            out.mobility_samples.push(crate::mobility_fit::Sample {
+                mz: item.mono_precursor_mz(),
+                charge: item.precursor_charge(),
+                ms1: ms1.map(|pct| f64::from(item.mobility_ook0()) * (1. + f64::from(pct) / 100.)),
+                ms2,
+            });
         }
     }
     out

@@ -31,6 +31,28 @@ barely overlap.
 Parallelism is compile-time gated through `utils/maybe_par.rs`, so
 `--no-default-features` (dropping `rayon`) gives the serial path.
 
+## Mobility calibration
+
+On a searchable 1/K0 axis, Phase 2 takes a weighted median of fragment
+mobility centroids at each calibrant apex. It caps each fragment's weight
+at the median intensity. The precursor can be missing.
+
+`mobility_fit.rs` fits a shared quadratic in precursor m/z. Charge changes
+the intercept and slope linearly. The primary window uses the robust
+scatter of the center residuals within each charge. Sparse 4+ borrows
+the wider 2+ or 3+ window. Without enough 2+ and 3+ calibrants, or for
+charges outside 2–4, the primary query keeps the run-wide fallback.
+
+The trace, initial apex spectrum and shadow geometry use the same center
+and half-width. The refined query still recenters on the observed signal.
+Library coordinates stay intact for feature calculation and reporting.
+
+`calibration.json` retains the run-wide fallback in its v6 layout.
+When there are mobility measurements, `calibration.mobility.json` records
+the broad observations and the fitted model (`null` if unavailable).
+Coefficients multiply `[1, x, x², q, xq]` with `x = (m/z − 600) / 200`
+and `q = charge − 2`. Counts and absolute 1/K0 half-widths use 2+, 3+, 4+ order.
+
 ## Apex scoring
 
 Prescore and full scoring share one trace fill (`TraceBuffers::fill`,

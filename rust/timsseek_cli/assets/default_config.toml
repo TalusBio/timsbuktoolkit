@@ -111,7 +111,10 @@ dp_lookback = 30
 
 ## m/z calibration uses the Gaussian center ± 3 standard deviations from a
 ## Gaussian + uniform fit. mz_sigma is accepted for older configs.
-## Mobility uses median ± mobility_sigma * 1.4826 * MAD. RT uses
+## For 2+ to 4+, the MS2 mobility fit predicts 1/K0 from m/z and charge.
+## The half-width is mobility_sigma * 1.4826 * MAD of residuals per charge.
+## Without a supported fit, use the pooled MS1 percentage errors when available.
+## RT uses
 ## rt_sigma_factor * 1.4826 * MAD, floored by min_rt_tolerance_minutes.
 mz_sigma                 = 3.0
 mobility_sigma           = 3.0

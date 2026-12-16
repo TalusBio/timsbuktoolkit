@@ -448,11 +448,13 @@ impl<I: ScorerQueriable> Scorer<I> {
         let extracted = timed!(
             timings.extraction,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::extraction").in_scope(|| {
+                let (center, peak) = bounds.primary_peak(query);
                 super::extraction::build_extraction_into(
                     &mut *extraction,
-                    &ExtractionQuery::new(query, bounds.primary(query.library_rt())?),
+                    &ExtractionQuery::new(query, bounds.primary(query.library_rt())?)
+                        .with_mobility(center),
                     &self.index,
-                    bounds.peak(),
+                    &peak,
                 )
             })
         );

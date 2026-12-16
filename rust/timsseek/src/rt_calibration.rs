@@ -418,6 +418,7 @@ impl ScoringCalibration {
 
 /// Scoring calibration and the diagnostics recorded in `calibration.json`.
 pub struct CalibrationResult {
+    mobility_samples: Vec<crate::mobility_fit::Sample>,
     scoring: ScoringCalibration,
     /// `Some` exactly when the bounds hold no curve.
     unfit: Option<UnfitRt>,
@@ -499,6 +500,7 @@ impl CalibrationResult {
         );
         assert!(unfit.is_none());
         Ok(Self {
+            mobility_samples: Vec::default(),
             scoring,
             unfit,
             errors,
@@ -562,6 +564,7 @@ impl CalibrationResult {
             ms2_intensity_per_count,
         );
         Self {
+            mobility_samples: Vec::default(),
             scoring,
             unfit,
             errors,
@@ -576,6 +579,24 @@ impl CalibrationResult {
             derivation: Some(derivation),
             library_rt_axis: timsquery::RtAxis::Unspecified,
         }
+    }
+
+    pub(crate) fn with_ms2_mobility(
+        mut self,
+        samples: Vec<crate::mobility_fit::Sample>,
+        sigma: f32,
+    ) -> Self {
+        if let Some(model) = crate::mobility_fit::Fit::learn(&samples, sigma) {
+            tracing::info!(
+                ?model,
+                "Applying MS2 mobility model to primary extraction, spectra and shadows"
+            );
+            self.scoring.bounds.install_mobility(model);
+        } else if !samples.is_empty() {
+            tracing::warn!("Unable to fit MS2 mobility, keeping run-wide bounds");
+        }
+        self.mobility_samples = samples;
+        self
     }
 
     pub fn into_scoring(self) -> ScoringCalibration {
@@ -612,8 +633,17 @@ impl CalibrationResult {
         self.rt_record().1
     }
 
+    /// Run-wide tolerance including the fallback for unfitted mobility rows.
     pub fn peak_tolerance(&self) -> &PeakTolerance {
         self.scoring.bounds.peak()
+    }
+
+    /// Absolute primary 1/K0 half-widths in 2+, 3+, 4+ order when MS2 calibration succeeded.
+    pub fn mobility_half_widths(&self) -> Option<[f32; 3]> {
+        self.scoring
+            .bounds
+            .mobility_fit()
+            .map(|model| model.half_widths)
     }
 
     /// Summary of ridge width measurements for reporting.
@@ -624,8 +654,9 @@ impl CalibrationResult {
     /// Write the calibration where a viewer can read it.
     ///
     /// The grid is the record of the fit: the file holds its snapshot, which a
-    /// reader rebuilds into the same grid, and the fit it holds. Everything a
-    /// search measured that the grid does not know goes in [`ResidualBlock`].
+    /// reader rebuilds into the same grid, and the fit it holds. The v6
+    /// [`ResidualBlock`] retains the run-wide mobility fallback. When available,
+    /// the MS2 fit and apex measurements are written alongside it.
     pub fn save_json(
         &self,
         rt_range_seconds: [f64; 2],
@@ -656,7 +687,24 @@ impl CalibrationResult {
             n_scored,
         }
         .write(path)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+
+        #[derive(Serialize)]
+        struct MobilityRecord<'a> {
+            fit: Option<&'a crate::mobility_fit::Fit>,
+            samples: &'a [crate::mobility_fit::Sample],
+        }
+        if !self.mobility_samples.is_empty() {
+            let record = MobilityRecord {
+                fit: self.scoring.bounds.mobility_fit(),
+                samples: &self.mobility_samples,
+            };
+            let data = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+            let sidecar = path.with_extension("mobility.json");
+            std::fs::write(&sidecar, data)
+                .map_err(|error| format!("{}: {error}", sidecar.display()))?;
+        }
+        Ok(())
     }
 
     /// No measured dimensions: preserve configured windows and search all RT.
@@ -904,6 +952,48 @@ mod tests {
             .save_json([0.0, 1200.0], 999, &dir.path().join("calibration.json"))
             .unwrap();
         dir
+    }
+
+    #[test]
+    fn ms2_only_fit_preserves_the_fallback_record_and_reports_the_actual_widths() {
+        let samples = [2, 3]
+            .into_iter()
+            .flat_map(|charge| {
+                (0..64).map(move |i| crate::mobility_fit::Sample {
+                    charge,
+                    mz: 400. + 5. * f64::from(i),
+                    ms1: None,
+                    ms2: Some(0.85 + 0.002 * f64::from(i) + 0.01 * f64::from(i % 3)),
+                })
+            })
+            .collect();
+        let calibration = no_curve_calibration(None).with_ms2_mobility(samples, 3.);
+        let widths = calibration.mobility_half_widths().unwrap();
+        assert!(widths[0] > 0.02);
+        assert_eq!(widths[2], widths[0].max(widths[1]));
+        let dir = save_fixture(&calibration);
+        let path = dir.path().join("calibration.json");
+        let (saved, _) = SavedCalibration::read(&path, None).unwrap();
+        assert_eq!(
+            saved.residuals.unwrap().tolerance.mobility,
+            Tolerance::default().mobility
+        );
+        let bytes = std::fs::read(path.with_extension("mobility.json")).unwrap();
+        let model: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(model["fit"]["counts"], serde_json::json!([64, 64, 0]));
+        assert_eq!(model["samples"].as_array().unwrap().len(), 128);
+        assert_eq!(
+            model["fit"]["half_widths"][2].as_f64().unwrap() as f32,
+            widths[2]
+        );
+    }
+
+    #[test]
+    fn calibration_without_mobility_writes_only_the_main_record() {
+        let calibration = no_curve_calibration(None);
+        assert!(calibration.mobility_half_widths().is_none());
+        let dir = save_fixture(&calibration);
+        assert!(!dir.path().join("calibration.mobility.json").exists());
     }
 
     /// The snapshot is the whole record of the fit, so refitting it must reproduce

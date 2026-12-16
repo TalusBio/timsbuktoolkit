@@ -1369,10 +1369,14 @@ fn tolerance_lines(
                 "MS2 m/z tolerance: {} ppm",
                 fmt_interval(t.ms2_mz_ppm)
             )));
-            lines.push(Line::raw(format!(
-                "mobility tolerance: {} %",
-                fmt_interval(t.mobility_pct)
-            )));
+            lines.push(Line::raw(match t.mobility {
+                crate::MobilityWindow::PerCharge([z2, z3, z4]) => {
+                    format!("mobility (1/K0): 2+ ±{z2:.5}, 3+ ±{z3:.5}, 4+ ±{z4:.5}")
+                }
+                crate::MobilityWindow::Percent(pct) => {
+                    format!("mobility tolerance: {} %", fmt_interval(pct))
+                }
+            }));
             lines.push(Line::raw(format!(
                 "RT tol (fallback): ±{:.1}s across {} calibrant(s)",
                 t.rt_seconds, t.n_calibrants
@@ -1767,7 +1771,7 @@ mod tests {
             ToleranceSummary {
                 ms1_mz_ppm: (-8.5, 9.5),
                 ms2_mz_ppm: (-6.5, 7.5),
-                mobility_pct: (-3.0, 3.0),
+                mobility: crate::MobilityWindow::Percent((-3.0, 3.0)),
                 rt_seconds: 12.5,
                 n_calibrants: 42,
             },

@@ -70,6 +70,7 @@ const _: () = assert!(size_of::<Option<ShadowContext>>() == 20);
 pub struct ShadowRun<'a> {
     windows: WindowMap<'a>,
     tolerance: PeakTolerance,
+    mobility_fit: Option<crate::mobility_fit::Fit>,
     overlap_tolerance: MzTolerance,
     n_cycles: u32,
     n_offsets: u32,
@@ -117,6 +118,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             windows,
             overlap_tolerance: recentered(tolerance.ms2),
             tolerance,
+            mobility_fit: query_bounds.mobility_fit().copied(),
             n_cycles,
             n_offsets,
         }))
@@ -133,9 +135,10 @@ impl ShadowRun<'_> {
         fwhm: f32,
     ) -> Option<ShadowContext> {
         let (group, mobility) = if self.windows.mobility {
-            let mobility = self
-                .tolerance
-                .mobility_range_f16(query.mobility_ook0())
+            let (center, peak) =
+                crate::mobility_fit::primary(self.mobility_fit.as_ref(), &self.tolerance, query);
+            let mobility = peak
+                .mobility_range_f16(center)
                 .map(|range| [range.start().to_f32(), range.end().to_f32()])
                 .unwrap_or([f32::NEG_INFINITY, f32::INFINITY]);
             let group = match self
@@ -1567,6 +1570,35 @@ mod tests {
         let channels = union_channels(&[fragment(300.0, 1.0)], &[]);
         let observed = observed_at_apex(&group, WindowCycleIndex::new(0), &channels, &intervals);
         assert_eq!(observed[0], 5.0);
+    }
+
+    #[test]
+    fn shadow_group_follows_the_fitted_primary_window() {
+        let library = library(&[[1.0, 0.5]], &[1.0]);
+        let flat = library.geometry().flats().next().unwrap();
+        let query = library.item_at(flat);
+        let scorer = Scorer {
+            index: windows(
+                &[(490., 510., 0.95, 1.05), (490., 510., 1.15, 1.25)],
+                MobilityKind::Ook0,
+            ),
+            fragmented_range: (490.0, 510.0).try_into().unwrap(),
+            scoring: crate::scoring::params::ScoringParams::default(),
+        };
+        let mut bounds = QueryBounds::broad(
+            &timsquery::Tolerance::default(),
+            scorer.index.ms1_cycle_mapping(),
+        );
+        bounds.install_mobility(crate::mobility_fit::constant_fit(1.2));
+        let run = scorer.prepare_shadows(&bounds).unwrap().unwrap();
+        let context = run.context(&query, flat, 0, 0, 1.).unwrap();
+        assert_eq!(context.group, 1);
+        let (center, peak) = bounds.primary_peak(&query);
+        let range = peak.mobility_range_f16(center).unwrap();
+        assert_eq!(
+            context.mobility,
+            [range.start().to_f32(), range.end().to_f32()]
+        );
     }
 
     #[test]

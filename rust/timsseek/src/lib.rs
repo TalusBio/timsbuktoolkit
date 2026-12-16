@@ -4,6 +4,7 @@ pub mod errors;
 pub mod fragment_mass;
 pub mod isotopes;
 pub mod ml;
+mod mobility_fit;
 pub mod models;
 pub mod rt_calibration;
 pub mod scoring;
