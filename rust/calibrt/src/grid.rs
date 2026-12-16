@@ -81,7 +81,17 @@ impl Grid {
         if !weight.is_finite() || !library.is_finite() || !observed.is_finite() {
             return Err(CalibRtError::UnsupportedWeight(*weight));
         }
+        self.accumulate(point);
+        Ok(())
+    }
 
+    /// Replaying a snapshot or a capped cycle uses already validated points.
+    pub(crate) fn accumulate(&mut self, point: &Point) {
+        let Point {
+            library,
+            observed,
+            weight,
+        } = point;
         let index = self.cell_of(*library, *observed);
         if let Some(node) = self.nodes.get_mut(index) {
             node.center.weight += weight;
@@ -89,8 +99,6 @@ impl Grid {
             node.sum_wy += observed * weight;
             node.sum_w += weight;
         }
-
-        Ok(())
     }
 
     /// Applies nonmaximal suppression to the grid nodes.
@@ -148,6 +156,44 @@ impl Grid {
             return Err(CalibRtError::NoPoints);
         }
 
+        self.center_survivors();
+        Ok(())
+    }
+
+    /// Rank within observed rows first. A cell eliminated here cannot veto
+    /// a weaker ridge in the same library column. Keep ties at the cutoff.
+    pub(crate) fn suppress_below_second(&mut self) {
+        fn cutoff(weights: impl Iterator<Item = f64>) -> f64 {
+            let mut first = 1.0_f64;
+            let mut second = 1.0_f64;
+            for weight in weights {
+                second = second.max(first.min(weight));
+                first = first.max(weight);
+            }
+            second
+        }
+        for row in self.nodes.chunks_exact_mut(self.bins) {
+            let threshold = cutoff(row.iter().map(|n| n.center.weight));
+            for node in row {
+                node.suppressed = node.center.weight < threshold;
+            }
+        }
+        for col in 0..self.bins {
+            let threshold = cutoff(
+                self.nodes[col..]
+                    .iter()
+                    .step_by(self.bins)
+                    .filter(|n| !n.suppressed)
+                    .map(|n| n.center.weight),
+            );
+            for node in self.nodes[col..].iter_mut().step_by(self.bins) {
+                node.suppressed |= node.center.weight < threshold;
+            }
+        }
+        self.center_survivors();
+    }
+
+    fn center_survivors(&mut self) {
         // Replace bin centers with weighted centroids for non-suppressed nodes.
         // Clamp to grid range to avoid interpolation boundary issues.
         for node in self.nodes.iter_mut() {
@@ -158,8 +204,6 @@ impl Grid {
                 node.center.observed = cy;
             }
         }
-
-        Ok(())
     }
 
     /// Zero all node weights and suppression flags, preserving bin geometry.
@@ -334,6 +378,23 @@ mod tests {
             non_suppressed
         );
         non_suppressed
+    }
+
+    #[test]
+    fn rejected_row_cells_cannot_veto_a_column_and_second_place_ties_survive() {
+        let mut grid = Grid::new(4, (0., 4.), (0., 4.)).unwrap();
+        for (node, weight) in grid.nodes.iter_mut().zip([
+            9., 8., 7., 0., 9., 8., 6., 0., 1., 1., 2., 1., 0., 0., 3., 0.,
+        ]) {
+            node.center.weight = weight;
+        }
+        grid.suppress_below_second();
+        // The 7 and 6 lost their rows. The 2 and 3 win column two.
+        assert!(grid.nodes[2].suppressed && grid.nodes[6].suppressed);
+        assert!(!grid.nodes[10].suppressed && !grid.nodes[14].suppressed);
+        assert!(grid.nodes[8].suppressed && grid.nodes[9].suppressed);
+        assert!(!grid.nodes[11].suppressed);
+        assert!(grid.nodes[15].suppressed);
     }
 
     #[test]
