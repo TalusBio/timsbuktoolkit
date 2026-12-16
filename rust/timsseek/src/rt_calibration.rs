@@ -638,12 +638,12 @@ impl CalibrationResult {
         self.scoring.bounds.peak()
     }
 
-    /// Absolute primary 1/K0 half-widths in 2+, 3+, 4+ order when MS2 calibration succeeded.
-    pub fn mobility_half_widths(&self) -> Option<[f32; 3]> {
+    /// Fitted and shared absolute 1/K0 half-widths when MS2 calibration succeeded.
+    pub fn mobility_summary(&self) -> Option<String> {
         self.scoring
             .bounds
             .mobility_fit()
-            .map(|model| model.half_widths)
+            .map(crate::mobility_fit::Fit::summary)
     }
 
     /// Summary of ridge width measurements for reporting.
@@ -968,9 +968,12 @@ mod tests {
             })
             .collect();
         let calibration = no_curve_calibration(None).with_ms2_mobility(samples, 3.);
-        let widths = calibration.mobility_half_widths().unwrap();
-        assert!(widths[0] > 0.02);
-        assert_eq!(widths[2], widths[0].max(widths[1]));
+        let summary = calibration.mobility_summary().unwrap();
+        assert!(summary.contains("2+ ±") && summary.contains("other charges ±"));
+        let fit = calibration.scoring.bounds.mobility_fit().unwrap();
+        let half = |charge| fit.window(600., charge).unwrap().1;
+        assert!(half(2) > 0.02);
+        assert_eq!(half(5), half(2).max(half(3)));
         let dir = save_fixture(&calibration);
         let path = dir.path().join("calibration.json");
         let (saved, _) = SavedCalibration::read(&path, None).unwrap();
@@ -980,18 +983,18 @@ mod tests {
         );
         let bytes = std::fs::read(path.with_extension("mobility.json")).unwrap();
         let model: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(model["fit"]["counts"], serde_json::json!([64, 64, 0]));
+        assert_eq!(model["fit"]["counts"], serde_json::json!({"2":64, "3":64}));
         assert_eq!(model["samples"].as_array().unwrap().len(), 128);
         assert_eq!(
-            model["fit"]["half_widths"][2].as_f64().unwrap() as f32,
-            widths[2]
+            model["fit"]["shared_half_width"].as_f64().unwrap() as f32,
+            half(5)
         );
     }
 
     #[test]
     fn calibration_without_mobility_writes_only_the_main_record() {
         let calibration = no_curve_calibration(None);
-        assert!(calibration.mobility_half_widths().is_none());
+        assert!(calibration.mobility_summary().is_none());
         let dir = save_fixture(&calibration);
         assert!(!dir.path().join("calibration.mobility.json").exists());
     }

@@ -118,7 +118,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             windows,
             overlap_tolerance: recentered(tolerance.ms2),
             tolerance,
-            mobility_fit: query_bounds.mobility_fit().copied(),
+            mobility_fit: query_bounds.mobility_fit().cloned(),
             n_cycles,
             n_offsets,
         }))

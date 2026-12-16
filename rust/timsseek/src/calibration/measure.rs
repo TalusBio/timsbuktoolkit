@@ -123,9 +123,14 @@ where
         &peak_tolerance,
     );
     info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS1 mobility={}, RT={}; off-ridge={}",
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}",
         ms1_samples.len(),
         ms2_samples.len(),
+        measured
+            .mobility_samples
+            .iter()
+            .filter(|sample| sample.ms2.is_some())
+            .count(),
         measured.mobility_errors_pct.len(),
         measured.rt_residuals_seconds.len(),
         measured.n_off_ridge,

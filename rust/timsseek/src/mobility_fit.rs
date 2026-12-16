@@ -1,5 +1,9 @@
-//! Absolute 1/K0 at calibrant apexes. The primary window covers the
-//! scatter of the estimated centers, not a measured peak width.
+//! Predict absolute 1/K0 from precursor m/z and continuous charge.
+//! Coefficients multiply [1, x, x², q, xq] for x = (m/z − 600)/200 and
+//! q = charge − 2. The window reflects the scatter of calibrant centers.
+//! Sparse and unseen charges borrow a width while retaining their own prediction.
+
+use std::collections::BTreeMap;
 
 const MIN_PER_CHARGE: usize = 32;
 const MIN_SCALE: f64 = 0.001;
@@ -36,15 +40,16 @@ pub(crate) struct Sample {
     pub ms2: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct Fit {
     coefficients: [f64; 5],
-    counts: [usize; 3],
-    pub(crate) half_widths: [f32; 3],
+    counts: BTreeMap<u8, usize>,
+    half_widths: BTreeMap<u8, f32>,
+    shared_half_width: f32,
 }
 
 // Center both axes before forming the normal equations. Charge changes
-// the intercept and slope, with one shared curvature even for sparse 4+.
+// the intercept and slope, with one shared curvature.
 fn features(mz: f64, charge: u8) -> [f64; 5] {
     let x = (mz - 600.) / 200.;
     let q = f64::from(charge) - 2.;
@@ -67,24 +72,22 @@ fn scatter(errors: &mut [f64]) -> f64 {
 
 impl Fit {
     pub(crate) fn learn(samples: &[Sample], sigma: f32) -> Option<Self> {
-        let mut counts = [0; 3];
+        let mut counts = BTreeMap::new();
         let mut rows = Vec::with_capacity(samples.len());
         for sample in samples {
             if let Some(y) = sample.ms2
-                && (2..=4).contains(&sample.charge)
+                && sample.charge > 0
                 && sample.mz.is_finite()
                 && sample.mz > 0.
                 && y.is_finite()
                 && y > 0.
             {
-                let slot = usize::from(sample.charge - 2);
-                counts[slot] += 1;
-                rows.push((features(sample.mz, sample.charge), y, slot));
+                *counts.entry(sample.charge).or_default() += 1;
+                rows.push((features(sample.mz, sample.charge), y, sample.charge));
             }
         }
-        // Require support for both slopes and share the wider band with sparse 4+.
-        if counts[0] < MIN_PER_CHARGE
-            || counts[1] < MIN_PER_CHARGE
+        // At least two well-sampled charge states anchor the charge terms.
+        if counts.values().filter(|&&n| n >= MIN_PER_CHARGE).count() < 2
             || !sigma.is_finite()
             || sigma <= 0.
         {
@@ -117,37 +120,52 @@ impl Fit {
             errors.extend(rows.iter().map(|&(x, y, _)| y - predict(coefficients, x)));
             cutoff = 1.345 * scatter(&mut errors).max(MIN_SCALE);
         }
-        let mut half_widths = [0_f32; 3];
-        for slot in 0..3 {
-            if counts[slot] < MIN_PER_CHARGE {
-                half_widths[slot] = half_widths[0].max(half_widths[1]);
+        let mut half_widths = BTreeMap::new();
+        for (&charge, &n) in &counts {
+            if n < MIN_PER_CHARGE {
                 continue;
             }
             errors.clear();
             errors.extend(
                 rows.iter()
-                    .filter(|r| r.2 == slot)
+                    .filter(|r| r.2 == charge)
                     .map(|&(x, y, _)| y - predict(coefficients, x)),
             );
             let width = sigma * scatter(&mut errors) as f32;
             if !width.is_finite() {
                 return None;
             }
-            half_widths[slot] = width.max(MIN_SCALE as f32);
+            half_widths.insert(charge, width.max(MIN_SCALE as f32));
         }
+        let shared_half_width = half_widths.values().copied().reduce(f32::max)?;
         Some(Self {
             coefficients,
             counts,
             half_widths,
+            shared_half_width,
         })
     }
 
+    pub(crate) fn summary(&self) -> String {
+        let mut widths = self
+            .half_widths
+            .iter()
+            .map(|(z, width)| format!("{z}+ ±{width:.5} (n={})", self.counts[z]))
+            .collect::<Vec<_>>();
+        widths.push(format!("other charges ±{:.5}", self.shared_half_width));
+        widths.join(", ")
+    }
+
     pub(crate) fn window(&self, mz: f64, charge: u8) -> Option<(f32, f32)> {
-        if !mz.is_finite() || mz <= 0. {
+        if charge == 0 || !mz.is_finite() || mz <= 0. {
             return None;
         }
-        let half = *self.half_widths.get(usize::from(charge.checked_sub(2)?))?;
         let center = predict(self.coefficients, features(mz, charge)) as f32;
+        let half = self
+            .half_widths
+            .get(&charge)
+            .copied()
+            .unwrap_or(self.shared_half_width);
         (center.is_finite() && center > 0.).then_some((center, half))
     }
 }
@@ -222,15 +240,46 @@ mod tests {
         let (center, half) = model.window(600., 4).unwrap();
         assert!((center - 0.85).abs() < 0.001);
         assert!(half > 0. && half < 0.05);
-        assert_eq!(half, model.half_widths[0].max(model.half_widths[1]));
-        for z in [0, 1, 5, u8::MAX] {
-            assert!(model.window(600., z).is_none());
+        assert_eq!(half, model.half_widths[&2].max(model.half_widths[&3]));
+        for (z, expected) in [(1, 1.0), (5, 0.8), (6, 0.75)] {
+            let (predicted, borrowed) = model.window(600., z).unwrap();
+            assert!((predicted - expected).abs() < 0.001);
+            assert_eq!(borrowed, half);
         }
+        assert!(model.window(600., 0).is_none());
         assert!(model.window(f64::NAN, 2).is_none());
         assert!(Fit::learn(&samples[..100], 3.).is_none());
         for sample in &mut samples {
             sample.mz = 600.;
         }
         assert!(Fit::learn(&samples, 3.).is_none());
+    }
+
+    #[test]
+    fn the_fit_accepts_any_two_supported_charges() {
+        let mut samples = Vec::new();
+        for charge in [3, 5] {
+            for i in 0..64 {
+                let mz = 400. + f64::from(i) * 6.;
+                let noise = if charge == 5 {
+                    0.01 * (f64::from(i % 3) - 1.)
+                } else {
+                    0.
+                };
+                samples.push(Sample {
+                    mz,
+                    charge,
+                    ms1: None,
+                    ms2: Some(1.1 + mz * 0.0002 - f64::from(charge) * 0.04 + noise),
+                });
+            }
+        }
+        let model = Fit::learn(&samples, 3.).unwrap();
+        let (center, borrowed) = model.window(600., 4).unwrap();
+        assert!((center - 1.06).abs() < 0.001);
+        let narrow = model.window(600., 3).unwrap().1;
+        let wide = model.window(600., 5).unwrap().1;
+        assert!(wide > narrow);
+        assert_eq!(borrowed, wide);
     }
 }

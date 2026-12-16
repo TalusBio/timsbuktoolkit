@@ -163,13 +163,10 @@ impl SearchSetup<'_> {
             "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}   RT fit: {}",
             mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
             mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
-            if let Some([z2, z3, z4]) = calibration.mobility_half_widths() {
-                format!(
-                    "MS2 1/K0 (2+ ±{z2:.5}, 3+ ±{z3:.5}, 4+ ±{z4:.5}), fallback {:?}",
-                    peak.mobility
-                )
+            if let Some(widths) = calibration.mobility_summary() {
+                format!("MS2 1/K0 ({widths})")
             } else if scorer.index.mobility_kind().is_scoreable() {
-                format!("{:?}", peak.mobility)
+                format!("run-wide fallback {:?}", peak.mobility)
             } else {
                 "disabled (no searchable axis)".to_owned()
             },
@@ -390,7 +387,7 @@ mod calib_dash_hook {
             else {
                 return;
             };
-            let mobility = if let Some(widths) = calibration.mobility_half_widths() {
+            let mobility = if let Some(widths) = calibration.mobility_summary() {
                 calib_dash::MobilityWindow::PerCharge(widths)
             } else if let timsquery::models::tolerance::MobilityTolerance::Pct((lo, hi)) =
                 &peak.mobility
