@@ -44,6 +44,7 @@ const REFINED_MOBILITY_PCT: f32 = 3.0;
 /// the refined peak tolerance of the at-apex re-queries, and the full-run
 /// window (`None` when the acquisition's RT range does not resolve).
 pub struct QueryBounds {
+    mobility_fit: Option<crate::mobility_fit::Fit>,
     curve: Option<RtCurve>,
     peak: PeakTolerance,
     refined: PeakTolerance,
@@ -93,11 +94,28 @@ impl QueryBounds {
         let full_run =
             ResolvedRt::from_mapping(RtSelection::FullRun, &RtTolerance::Unrestricted, cycles).ok();
         Self {
+            mobility_fit: None,
             curve,
             peak,
             refined,
             full_run,
         }
+    }
+
+    pub(crate) fn install_mobility(&mut self, model: crate::mobility_fit::Fit) {
+        self.mobility_fit = Some(model);
+        self.refined.mobility =
+            MobilityTolerance::Pct((REFINED_MOBILITY_PCT, REFINED_MOBILITY_PCT));
+    }
+
+    pub(crate) fn mobility_fit(&self) -> Option<&crate::mobility_fit::Fit> {
+        self.mobility_fit.as_ref()
+    }
+
+    /// Resolve the mobility center and its tolerance together, so an absolute
+    /// half-width cannot accidentally be applied around a library prediction.
+    pub(crate) fn primary_peak(&self, query: &impl timsquery::Target) -> (f32, PeakTolerance) {
+        crate::mobility_fit::primary(self.mobility_fit(), self.peak(), query)
     }
 
     /// The primary extraction window for a query at `library_rt`.
@@ -150,8 +168,8 @@ impl QueryBounds {
         .expect("detected apex lies inside acquisition")
     }
 
-    /// Effective peak tolerance: the primary extraction, the spectral
-    /// re-query, shadows and calibrant search.
+    /// Run-wide peak tolerance. For a fitted mobility model the mobility
+    /// component is the fallback, and primary queries use `primary_peak`.
     #[must_use]
     pub fn peak(&self) -> &PeakTolerance {
         &self.peak

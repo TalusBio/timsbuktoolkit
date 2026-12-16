@@ -12,7 +12,7 @@ has decoys, raw otherwise.
 | Stage | Code | Raw | Rescored |
 |---|---|---|---|
 | 1. Prescore | `search_calibrants` -- `timsseek_cli/src/processing/calibration.rs`, over `CalibrantSearch` -- `timsseek/src/calibration/selection.rs` | Skipped | Broad extraction of the library; keeps the best-scoring peptides as calibrants. |
-| 2. Calibrate | `calibrate_sample` -- `timsseek_cli/src/processing/calibration.rs`, over `calibration::calibrate` -- `timsseek/src/calibration/measure.rs` | Skipped (`ScoringCalibration::broad`) | Fits iRT→RT, measures m/z and mobility error, estimates the MS2 intensity scale; returns the `ScoringCalibration`. |
+| 2. Calibrate | `calibrate_sample` -- `timsseek_cli/src/processing/calibration.rs`, over `calibration::calibrate` -- `timsseek/src/calibration/measure.rs` | Skipped (`ScoringCalibration::broad`) | Fits iRT→RT, measures m/z error, fits [mobility windows](src/mobility_fit.rs), estimates the MS2 intensity scale; returns the `ScoringCalibration`. |
 | 3. Score | `score_library` -- `timsseek_cli/src/processing.rs`, driving `BatchScorer` -- `timsseek/src/scoring/pipeline.rs` | Full acquisition RT. Streams rows to Parquet unless shadows need them. | Calibrated bounds. Retains rows in a buffer sized to the admitted entries. |
 | 3.5. Shadow scores | `ShadowRun::score` -- `timsseek/src/scoring/shadow.rs` | When shadow data is available. | When shadow data is available. |
 | 4. Compete | `scoring::competition::compete` -- `timsseek/src/scoring/competition.rs` | Skipped | Dedups by structure, charge and m/z, keeps the highest-scoring member of each decoy group, and reports duplicates, winners and losers to the precursor trace. |

@@ -328,6 +328,8 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         assert_eq!(calibration.errors().ms1_mz_ppm.n, 6); // Two peaks per isotope (M+0..M+2).
         assert_eq!(calibration.errors().ms2_mz_ppm.n, 3);
         assert_eq!(calibration.errors().mobility_pct.n, expected_mobility_count);
+        // One calibrant cannot support an MS2 fit, even on a searchable axis.
+        assert!(calibration.mobility_summary().is_none());
         assert_eq!(calibration.errors().rt_seconds.n, 0);
         assert!((calibration.errors().ms1_mz_ppm.mean - 4.0).abs() < 0.1);
         assert!((calibration.errors().ms2_mz_ppm.mad - 6.0).abs() < 0.1);

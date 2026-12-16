@@ -9,6 +9,7 @@ pub(crate) mod ui;
 pub use app::{
     CalibDash,
     Flow,
+    MobilityWindow,
     ToleranceSummary,
 };
 pub use frames::{

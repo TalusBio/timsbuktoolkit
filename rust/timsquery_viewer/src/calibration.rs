@@ -190,6 +190,7 @@ mod tests {
             library_rt_axis: &axis,
             rt_tolerance_minutes: 1.0,
             residuals: None,
+            mobility: None,
             n_scored: 10,
         }
         .write(&path)

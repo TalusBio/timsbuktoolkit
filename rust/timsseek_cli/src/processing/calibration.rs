@@ -163,8 +163,15 @@ impl SearchSetup<'_> {
             "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}   RT fit: {}",
             mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
             mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
-            if scorer.index.mobility_kind().is_scoreable() {
-                format!("{:?}", peak.mobility)
+            if let Some(widths) = calibration.mobility_summary() {
+                let values = widths
+                    .iter()
+                    .map(|(z, half, n)| format!("{z}+ ±{half:.5} (n={n})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("MS2 1/K0 (inverse-charge log width, {values})")
+            } else if scorer.index.mobility_kind().is_scoreable() {
+                format!("run-wide fallback {:?}", peak.mobility)
             } else {
                 "disabled (no searchable axis)".to_owned()
             },
@@ -381,9 +388,19 @@ mod calib_dash_hook {
             let (
                 timsquery::models::tolerance::MzTolerance::Ppm(ms1_mz),
                 timsquery::models::tolerance::MzTolerance::Ppm(ms2_mz),
-                timsquery::models::tolerance::MobilityTolerance::Pct(mobility),
-            ) = (&peak.ms1, &peak.ms2, &peak.mobility)
+            ) = (&peak.ms1, &peak.ms2)
             else {
+                return;
+            };
+            let mobility = if let Some(widths) = calibration.mobility_summary() {
+                calib_dash::MobilityWindow::Fitted(
+                    widths.into_iter().map(|(z, half, _)| (z, half)).collect(),
+                )
+            } else if let timsquery::models::tolerance::MobilityTolerance::Pct((lo, hi)) =
+                &peak.mobility
+            {
+                calib_dash::MobilityWindow::Percent((-f64::from(*lo), f64::from(*hi)))
+            } else {
                 return;
             };
             if !calibration.has_rt_calibration() {
@@ -395,7 +412,7 @@ mod calib_dash_hook {
                 calib_dash::ToleranceSummary {
                     ms1_mz_ppm: (-ms1_mz.0, ms1_mz.1),
                     ms2_mz_ppm: (-ms2_mz.0, ms2_mz.1),
-                    mobility_pct: (-f64::from(mobility.0), f64::from(mobility.1)),
+                    mobility,
                     rt_seconds: rt_tolerance_seconds,
                     n_calibrants: calibration.errors().rt_seconds.n,
                 },

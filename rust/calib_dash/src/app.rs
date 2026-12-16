@@ -499,16 +499,25 @@ fn as_calibrt_tuple(p: &CalibrantPoint) -> (LibraryRT<f64>, ObservedRTSeconds<f6
     )
 }
 
+/// The primary mobility window used for extraction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MobilityWindow {
+    /// Signed lower and upper bounds relative to the library prediction.
+    Percent((f64, f64)),
+    /// Observed charges and their predicted absolute 1/K0 half-widths.
+    Fitted(Vec<(u8, f32)>),
+}
+
 /// Summary the Tolerances tab renders once Step B has run: the derived m/z, mobility
 /// and RT tolerances plus how many calibrants they came from.
 ///
-/// The m/z and mobility pairs hold signed lower and upper interval bounds.
+/// The m/z pairs hold signed lower and upper interval bounds.
 /// `rt_seconds` is symmetric by construction.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToleranceSummary {
     pub ms1_mz_ppm: (f64, f64),
     pub ms2_mz_ppm: (f64, f64),
-    pub mobility_pct: (f64, f64),
+    pub mobility: MobilityWindow,
     /// Half-width: the tolerance is `±rt_seconds`.
     ///
     /// A *fallback*: Phase 3 prefers the ridge half-width interpolated at each
