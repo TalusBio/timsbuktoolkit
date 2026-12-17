@@ -27,11 +27,13 @@ use crate::data_sources::reference_library::{
     RefQuery,
     ReferenceLibrary,
 };
+use crate::errors::TimsSeekError;
 use crate::rt_calibration::{
     ObservedRTSeconds,
     ScoringCalibration,
 };
 use crate::scoring::query_bounds::QueryBounds;
+use crate::traits::Ms2WindowAccess;
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
     IonAnnot,
@@ -83,7 +85,7 @@ use super::results::{
     ScoredCandidate,
     ScoringFields,
 };
-pub use super::shadow::ShadowRun;
+use super::shadow::ShadowRun;
 use super::skip::{
     SkipCounts,
     SkipReason,
@@ -160,24 +162,38 @@ impl Rejected {
     }
 }
 
-#[derive(Clone, Copy)]
-struct BatchScoring<'a, 'index> {
+struct BatchScoring<'a> {
     calibration: &'a ScoringCalibration,
-    shadow: Option<&'a ShadowRun<'index>>,
+    shadow: ShadowRun<'a>,
 }
 
 type TraceSlots = HashMap<FlatIdx, Mutex<Phase3Trace>>;
 
 /// Scratch and run inputs shared by successive Phase 3 batches.
-pub struct BatchScorer<'a, 'index, I: ScorerQueriable> {
+pub struct BatchScorer<'a, I: ScorerQueriable> {
     scorer: &'a Scorer<I>,
     library: &'a ReferenceLibrary,
-    batch: BatchScoring<'a, 'index>,
+    batch: BatchScoring<'a>,
     traces: Option<&'a TraceSlots>,
     workers: BlockWorkers<MainWorker>,
 }
 
-impl<I: ScorerQueriable> BatchScorer<'_, '_, I> {
+impl<'a, I: ScorerQueriable> BatchScorer<'a, I> {
+    pub fn library(&self) -> &'a ReferenceLibrary {
+        self.library
+    }
+
+    /// Maximum rows across all batches of this library.
+    pub fn result_bound(&self) -> usize {
+        self.scorer.count_in_fragmented_range(self.library)
+    }
+
+    /// Finish the run with the same windows, calibration and library used for extraction.
+    pub fn score_shadows(self, rows: &mut [ScoredCandidate]) -> Result<(), TimsSeekError> {
+        drop(self.workers);
+        self.batch.shadow.score(rows, self.library)
+    }
+
     pub fn score(&mut self, flats: &[FlatIdx]) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
         if self.traces.is_some() {
             self.score_batch::<true>(flats)
@@ -193,7 +209,7 @@ impl<I: ScorerQueriable> BatchScorer<'_, '_, I> {
         let Self {
             scorer,
             library,
-            batch,
+            ref batch,
             traces,
             ref mut workers,
         } = *self;
@@ -425,7 +441,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         &self,
         query: &RefQuery<'_>,
         flat: FlatIdx,
-        batch: BatchScoring<'_, '_>,
+        batch: &BatchScoring<'_>,
         worker: &mut MainWorker,
         timings: &mut ScoreTimings,
         trace: Option<&mut Phase3Trace>,
@@ -508,15 +524,13 @@ impl<I: ScorerQueriable> Scorer<I> {
                 .in_scope(|| measure_spectrum(&self.index, query, rt, bounds, spectrum))
         });
 
-        let shadow_context = batch.shadow.and_then(|shadow| {
-            shadow.context(
-                query,
-                flat,
-                extraction.chromatograms.cycle_offset(),
-                pick.cycle(),
-                apex.peak_width_cycles,
-            )
-        });
+        let shadow_context = batch.shadow.context(
+            query,
+            flat,
+            extraction.chromatograms.cycle_offset(),
+            pick.cycle(),
+            apex.peak_width_cycles,
+        );
         let scoring = timed!(
             timings.assembly,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
@@ -540,23 +554,25 @@ impl<I: ScorerQueriable> Scorer<I> {
     }
 
     /// Create a scorer that keeps its scratch across Phase 3 batches.
-    pub fn batch_scorer<'a, 'index>(
+    pub fn batch_scorer<'a>(
         &'a self,
         library: &'a ReferenceLibrary,
         calibration: &'a ScoringCalibration,
         traces: Option<&'a TraceSlots>,
-        shadow: Option<&'a ShadowRun<'index>>,
-    ) -> BatchScorer<'a, 'index, I> {
-        BatchScorer {
+    ) -> Result<BatchScorer<'a, I>, TimsSeekError>
+    where
+        I: Ms2WindowAccess,
+    {
+        Ok(BatchScorer {
             scorer: self,
             library,
             batch: BatchScoring {
                 calibration,
-                shadow,
+                shadow: self.prepare_shadows(calibration.bounds())?,
             },
             traces,
             workers: BlockWorkers::new(),
-        }
+        })
     }
 
     /// Calibrant search for one query: the pick and the calibrant rank at
@@ -885,7 +901,7 @@ mod tests {
             .map(|&flat| (flat, Mutex::new(Phase3Trace::default())))
             .collect::<TraceSlots>();
         for trace in [None, Some(&trace)] {
-            let mut scorer = scorer.batch_scorer(&lib, &calibration, trace, None);
+            let mut scorer = scorer.batch_scorer(&lib, &calibration, trace).unwrap();
             let mut skips = SkipCounts::default();
             let results = flats
                 .chunks(2)

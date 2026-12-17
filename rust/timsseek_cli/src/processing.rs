@@ -12,7 +12,6 @@ use crate::search::SearchSetup;
 use indicatif::ProgressIterator;
 use std::path::Path;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
-use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::errors::TimsSeekError;
 use timsseek::ml::qvalues::{
     ThresholdCounts,
@@ -65,6 +64,7 @@ impl SearchSetup<'_> {
     ) -> Result<PipelineReport, TimsSeekError>
     where
         I: ScorerQueriable
+            + timsseek::traits::Ms2WindowAccess
             + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>
             + alloc_track::HeapSize,
     {
@@ -96,35 +96,18 @@ impl SearchSetup<'_> {
             path: Some(path.clone()),
         };
         let open_writer = || ResultParquetWriter::new(&path, 20_000, &plan).map_err(io_error);
-        let mut raw_writer = match mode {
-            ResultMode::Raw => Some(open_writer()?),
-            ResultMode::Rescored => None,
-        };
-        let shadow = scorer.prepare_shadows(calibration.bounds())?;
+        let mut batches = scorer.batch_scorer(
+            library,
+            &calibration,
+            trace.as_ref().map(|trace| &trace.phase3),
+        )?;
 
         let step = (mode == ResultMode::Rescored).then(|| {
             info!("Phase 3: Scoring with calibrated extraction...");
             timscentroid::indexing::reset_for_each_peak_funnel();
             TimedStep::begin("Phase 3: Score")
         });
-        // Raw rows stream out unless shadows need the whole run; rescored rows
-        // are retained in a buffer sized to the admitted entries.
-        let rows = match (raw_writer.as_mut(), shadow.is_some()) {
-            (Some(writer), false) => RowSink::Stream(writer),
-            (Some(_), true) => RowSink::Grow,
-            (None, _) => RowSink::Bounded(
-                debug_span!("phase3::count_in_fragmented_range")
-                    .in_scope(|| scorer.count_in_fragmented_range(library)),
-            ),
-        };
-        let batches = scorer.batch_scorer(
-            library,
-            &calibration,
-            trace.as_ref().map(|trace| &trace.phase3),
-            shadow.as_ref(),
-        );
-        let mut results = score_library(batches, library, analysis.chunk_size, rows, &mut report)
-            .map_err(io_error)?;
+        let mut results = score_library(&mut batches, analysis.chunk_size, &mut report);
         if let Some(step) = step {
             step.finish_with(format_args!("{} peptides", results.len()));
             alloc_track::snap!("Phase 3: Score");
@@ -137,19 +120,18 @@ impl SearchSetup<'_> {
             timscentroid::indexing::dump_for_each_peak_funnel("Phase 3");
             timscentroid::indexing::reset_for_each_peak_funnel();
         }
-        if let Some(shadow) = shadow {
-            let step = TimedStep::begin("Phase 3.5: Shadow scores");
-            shadow.score(&mut results, library)?;
-            step.finish();
-            if mode == ResultMode::Rescored {
-                timscentroid::indexing::reset_for_each_peak_funnel();
-            }
+        let step = TimedStep::begin("Phase 3.5: Shadow scores");
+        batches.score_shadows(&mut results)?;
+        step.finish();
+        if mode == ResultMode::Rescored {
+            timscentroid::indexing::reset_for_each_peak_funnel();
         }
 
         #[cfg(feature = "dashboard")]
         let dashboard;
-        let (writer, rescored_output) = match raw_writer {
-            Some(mut writer) => {
+        let (writer, rescored_output) = match mode {
+            ResultMode::Raw => {
+                let mut writer = open_writer()?;
                 #[cfg(feature = "dashboard")]
                 {
                     dashboard = None;
@@ -158,7 +140,7 @@ impl SearchSetup<'_> {
                 report.written = report.scored;
                 (writer, None)
             }
-            None => {
+            ResultMode::Rescored => {
                 let (data, feature_stats) = compete_and_rescore(
                     results,
                     &plan,
@@ -311,40 +293,24 @@ fn write_passing_rows(
     Ok(written)
 }
 
-/// Where [`score_library`] puts each batch's rows.
-enum RowSink<'w, 'p> {
-    /// Write them out as they come; nothing is retained.
-    Stream(&'w mut ResultParquetWriter<'p>),
-    /// Retain them, growing per batch (raw rows a run-wide pass still needs).
-    Grow,
-    /// Retain them in a buffer reserved once for this many rows: each
-    /// admitted entry yields at most one, so it never grows while the
-    /// workers are live.
-    Bounded(usize),
-}
-
 #[cfg_attr(
     feature = "instrumentation",
     tracing::instrument(name = "phase3_score", skip_all, level = "trace")
 )]
 fn score_library<I: ScorerQueriable>(
-    mut batches: BatchScorer<'_, '_, I>,
-    library: &ReferenceLibrary,
+    batches: &mut BatchScorer<'_, I>,
     chunk_size: usize,
-    mut rows_to: RowSink<'_, '_>,
     report: &mut PipelineReport,
-) -> std::io::Result<Vec<ScoredCandidate>> {
+) -> Vec<ScoredCandidate> {
+    let library = batches.library();
+    let bound =
+        debug_span!("phase3::count_in_fragmented_range").in_scope(|| batches.result_bound());
     let total_peptides = library.len();
-    let mut results = match rows_to {
-        RowSink::Bounded(bound) => {
-            debug!(
-                results_bound = bound,
-                total_peptides, "Phase 3 results bound: library entries in the fragmented range"
-            );
-            Vec::with_capacity(bound)
-        }
-        RowSink::Stream(_) | RowSink::Grow => Vec::new(),
-    };
+    debug!(
+        results_bound = bound,
+        total_peptides, "Phase 3 results bound: library entries in the fragmented range"
+    );
+    let mut results = Vec::with_capacity(bound);
     let mut timings = ScoreTimings::default();
     let progress = make_progress_bar(total_peptides.div_ceil(chunk_size) as u64, "Phase 3");
     for batch in library.chunks(chunk_size).progress_with(progress) {
@@ -361,54 +327,36 @@ fn score_library<I: ScorerQueriable>(
             report.scored.add(row.scoring.identity.is_target);
         }
 
-        match &mut rows_to {
-            RowSink::Stream(writer) => write_rows(writer, rows)?,
-            RowSink::Grow => {
-                results.reserve(rows.len());
-                results.extend(rows);
-            }
-            RowSink::Bounded(bound) => {
-                // The bound comes from the gate scoring skips on, so it cannot
-                // undercount; if it does, the two have diverged.
-                assert!(
-                    results.capacity() - results.len() >= rows.len(),
-                    "Phase 3 results bound too small: bound={bound} len={} batch={}",
-                    results.len(),
-                    rows.len()
-                );
-                results.extend(rows);
-            }
-        }
+        assert!(
+            results.len() + rows.len() <= bound,
+            "Phase 3 results bound too small: bound={bound} len={} batch={}",
+            results.len(),
+            rows.len()
+        );
+        results.extend(rows);
     }
-    drop(batches);
 
     report.total_scored = report.scored.total();
     report.phase3_extraction_thread_ms = timings.extraction.as_millis() as u64;
     report.phase3_scoring_thread_ms = timings.scoring.as_millis() as u64;
     report.phase3_spectral_query_thread_ms = timings.spectral_query.as_millis() as u64;
     report.phase3_assembly_thread_ms = timings.assembly.as_millis() as u64;
-    match rows_to {
-        RowSink::Stream(_) => assert!(results.is_empty()),
-        RowSink::Grow => assert_eq!(results.len(), report.total_scored),
-        RowSink::Bounded(_) => {
-            assert_eq!(results.len(), report.total_scored);
-            // Release the skipped rows' slack before the run-wide passes.
-            results.shrink_to_fit();
-            let skipped = total_peptides - results.len();
-            if skipped > total_peptides / 20 {
-                warn!(
-                    "{}/{} peptides ({:.1}%) produced no Phase 3 result: {}. \
+    assert_eq!(results.len(), report.total_scored);
+    // Release the skipped rows' slack before the run-wide passes.
+    results.shrink_to_fit();
+    let skipped = total_peptides - results.len();
+    if skipped > total_peptides / 20 {
+        warn!(
+            "{}/{} peptides ({:.1}%) produced no Phase 3 result: {}. \
                      Check library/acquisition m/z coverage for range skips; check RT calibration \
                      only for retention-time skips.",
-                    skipped,
-                    total_peptides,
-                    (skipped as f64 / total_peptides as f64) * 100.0,
-                    report.phase3_skips.percentage_summary(total_peptides),
-                );
-            }
-        }
+            skipped,
+            total_peptides,
+            (skipped as f64 / total_peptides as f64) * 100.0,
+            report.phase3_skips.percentage_summary(total_peptides),
+        );
     }
-    Ok(results)
+    results
 }
 
 fn write_tsv(

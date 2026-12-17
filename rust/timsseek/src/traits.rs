@@ -79,10 +79,20 @@ pub trait MappableRTCycles {
     /// The run's mobility-axis kind. Gates the mobility score features: a
     /// non-`Ook0` run neutralizes them (see `ScoringFields::neutralize_mobility`).
     fn mobility_kind(&self) -> &timscentroid::MobilityKind;
+}
 
-    /// Direct single-window access for the optional shadow scoring pass.
-    fn eager_index(&self) -> Option<&timscentroid::IndexedTimstofPeaks> {
-        None
+/// Direct access to each MS2 group's isolation geometry and peaks.
+///
+/// The slice position is the stable group ID for this run. Calibration and
+/// ordinary queries need only `ScorerQueriable`. Preparing shadows additionally
+/// requires this capability so a query-only index cannot silently skip the pass.
+pub trait Ms2WindowAccess: MappableRTCycles {
+    fn ms2_window_groups(&self) -> &[timscentroid::indexing::Ms2WindowGroup];
+}
+
+impl Ms2WindowAccess for timscentroid::IndexedTimstofPeaks {
+    fn ms2_window_groups(&self) -> &[timscentroid::indexing::Ms2WindowGroup] {
+        self.ms2_window_groups()
     }
 }
 
@@ -96,10 +106,6 @@ impl MappableRTCycles for timscentroid::IndexedTimstofPeaks {
     fn mobility_kind(&self) -> &timscentroid::MobilityKind {
         self.mobility_kind()
     }
-
-    fn eager_index(&self) -> Option<&timscentroid::IndexedTimstofPeaks> {
-        Some(self)
-    }
 }
 
 impl MappableRTCycles for timsquery::serde::IndexedPeaksHandle {
@@ -111,12 +117,5 @@ impl MappableRTCycles for timsquery::serde::IndexedPeaksHandle {
 
     fn mobility_kind(&self) -> &timscentroid::MobilityKind {
         self.mobility_kind()
-    }
-
-    fn eager_index(&self) -> Option<&timscentroid::IndexedTimstofPeaks> {
-        match self {
-            Self::Eager(index) => Some(index),
-            Self::Lazy(_) => None,
-        }
     }
 }

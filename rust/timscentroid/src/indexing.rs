@@ -57,12 +57,12 @@ use crate::centroiding::{
 };
 use crate::geometry::QuadrupoleIsolationScheme;
 
-/// MS2 peak groups keyed by the DIA isolation window that produced them,
-/// one entry per distinct quadrupole isolation scheme in the run.
-type Ms2WindowGroups = Vec<(
+/// One DIA isolation scheme and its peaks, indexed by window-local cycle.
+pub type Ms2WindowGroup = (
     QuadrupoleIsolationScheme,
     IndexedPeakGroup<WindowCycleIndex>,
-)>;
+);
+type Ms2WindowGroups = Vec<Ms2WindowGroup>;
 
 impl ConvertableDomain for CalibratedTof2MzConverter {
     fn convert(&self, value: f64) -> f64 {
@@ -126,10 +126,7 @@ pub struct IndexedPeak<T: RTIndex> {
 /// 2. Query the peaks using [IndexedTimstofPeaks::query_peaks_ms1] or [IndexedTimstofPeaks::query_peaks_ms2]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IndexedTimstofPeaks {
-    pub(crate) ms2_window_groups: Vec<(
-        QuadrupoleIsolationScheme,
-        IndexedPeakGroup<WindowCycleIndex>,
-    )>,
+    pub(crate) ms2_window_groups: Ms2WindowGroups,
     pub(crate) ms1_peaks: IndexedPeakGroup<MS1CycleIndex>,
     /// The kind of mobility axis this run carries. `Ook0` for TIMS (the only
     /// searchable kind); `Absent`/`Unsupported` for non-TIMS sources (mzML,
@@ -192,10 +189,7 @@ impl IndexedTimstofPeaks {
     /// ```
     pub fn from_parts(
         ms1_peaks: IndexedPeakGroup<MS1CycleIndex>,
-        ms2_window_groups: Vec<(
-            QuadrupoleIsolationScheme,
-            IndexedPeakGroup<WindowCycleIndex>,
-        )>,
+        ms2_window_groups: Vec<Ms2WindowGroup>,
     ) -> Self {
         Self {
             ms1_peaks,
@@ -337,20 +331,10 @@ impl IndexedTimstofPeaks {
         }
     }
 
-    /// The m/z hull of every MS2 window group, by
-    /// [`crate::geometry::fragmented_range_of`].
-    ///
-    /// # Panics
-    /// When the index has no MS2 window group (not a DIA run).
-    pub fn fragmented_range(&self) -> TupleRange<f64> {
-        for (wg, _peaks) in self.ms2_window_groups.iter() {
-            assert!(
-                wg.fragmented_range().is_some(),
-                "Window group should have a valid range"
-            );
-        }
+    /// The outer m/z bounds for precursor filtering. Every MS2 group must
+    /// have valid coverage. An index without MS2 groups has no range.
+    pub fn fragmented_range(&self) -> Option<TupleRange<f64>> {
         crate::geometry::fragmented_range_of(self.ms2_window_groups.iter().map(|(wg, _)| wg))
-            .expect("No window groups found when calculating fragmented range")
     }
 
     /// Print a summary of the indexed peaks.
@@ -466,12 +450,7 @@ impl IndexedTimstofPeaks {
     }
 
     /// MS2 peak groups in stable index order.
-    pub fn ms2_window_groups(
-        &self,
-    ) -> &[(
-        QuadrupoleIsolationScheme,
-        IndexedPeakGroup<WindowCycleIndex>,
-    )] {
+    pub fn ms2_window_groups(&self) -> &[Ms2WindowGroup] {
         &self.ms2_window_groups
     }
 
@@ -2443,7 +2422,7 @@ mod tests {
         let probed = IndexedTimstofPeaks::read_fragmented_range(location())
             .unwrap()
             .unwrap();
-        assert_eq!(probed, loaded.fragmented_range());
+        assert_eq!(Some(probed), loaded.fragmented_range());
         assert_eq!(probed.as_tuple(), (490.0, 530.5));
     }
 

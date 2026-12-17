@@ -60,7 +60,7 @@ fn metadata_probe_matches_the_index_hull() {
     let probed = timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).unwrap();
     let cfg = timscentroid::IndexingCentroidingConfig::default();
     let index = from_mzml_file(&path, &cfg).unwrap();
-    assert_eq!(probed, index.fragmented_range());
+    assert_eq!(Some(probed), index.fragmented_range());
     assert_eq!(probed.as_tuple(), (400.0, 404.0));
 
     let warm_up = spectrum(
@@ -85,7 +85,7 @@ fn metadata_probe_matches_the_index_hull() {
     std::fs::write(&path, with_warm_up).unwrap();
     let probed = timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).unwrap();
     let index = from_mzml_file(&path, &cfg).unwrap();
-    assert_eq!(index.fragmented_range().as_tuple(), (400.0, 404.0));
+    assert_eq!(index.fragmented_range().unwrap().as_tuple(), (400.0, 404.0));
     assert_eq!(probed.as_tuple(), (380.0, 404.0));
 }
 
@@ -95,15 +95,6 @@ fn metadata_probe_without_ms2_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ms1_only.mzML");
     let ms1 = spectrum(0, "scan=1", 1, 0.1, None, &[(500.0, 1.0)]);
-    std::fs::write(
-        &path,
-        format!(
-            r#"<?xml version="1.0" encoding="utf-8"?>
-<mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
-  <run id="synthetic"><spectrumList count="1">{ms1}</spectrumList></run>
-</mzML>"#
-        ),
-    )
-    .unwrap();
+    std::fs::write(&path, support::synthetic_mzml::mzml_document(&ms1, 1)).unwrap();
     assert!(timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).is_err());
 }

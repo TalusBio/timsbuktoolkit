@@ -643,38 +643,13 @@ struct TraceRow<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use timscentroid::rt_mapping::{
-        CycleToRTMapping,
-        MS1CycleIndex,
-    };
+    use timscentroid::QuadrupoleIsolationScheme;
+    use timsquery::IonAnnot;
     use timsquery::chemistry::analyte::Analyte;
     use timsquery::models::{
         Row,
         TargetColumnsBuilder,
     };
-    use timsquery::{
-        IonAnnot,
-        PeakTolerance,
-        QueriableData,
-    };
-    use timsseek::Scorer;
-    use timsseek::traits::MappableRTCycles;
-
-    struct EmptyIndex(CycleToRTMapping<MS1CycleIndex>);
-
-    impl MappableRTCycles for EmptyIndex {
-        fn ms1_cycle_mapping(&self) -> &CycleToRTMapping<MS1CycleIndex> {
-            &self.0
-        }
-
-        fn mobility_kind(&self) -> &timscentroid::MobilityKind {
-            &timscentroid::MobilityKind::Ook0
-        }
-    }
-
-    impl<A: Send + Sync> QueriableData<A> for EmptyIndex {
-        fn add_query(&self, _: &mut A, _: &PeakTolerance) {}
-    }
 
     fn library_with_mass_shift_decoys() -> ReferenceLibrary {
         let mut builder = TargetColumnsBuilder::with_capabilities(
@@ -702,18 +677,19 @@ mod tests {
             b"modified\tcharge\tbucket\nSC[UNIMOD:4]LYVK\t2\tabsent\nSC[UNIMOD:4]LYVK\t3\tnear\n";
         let selection = TraceSelection::from_tsv(tsv.as_slice(), &library).unwrap();
         let mut trace = PrecursorTrace::new(&selection);
-        let scorer = Scorer {
-            index: EmptyIndex(CycleToRTMapping::new(vec![0, 1_000])),
-            fragmented_range: (400.0, 600.0).try_into().unwrap(),
-            scoring: timsseek::scoring::params::ScoringParams::default(),
-        };
+        // The precursor passes the overall range gate but lies between windows.
+        let window = QuadrupoleIsolationScheme::from_xxyy(
+            [(400.0, 420.0, 0.0, 0.5), (580.0, 600.0, 1.0, 2.0)].into_iter(),
+        );
+        let scorer = super::super::tests::scorer_with_window(window, 1_000);
         let batch: Vec<_> = library.geometry().flats().collect();
         let calibration = timsseek::rt_calibration::ScoringCalibration::broad(
             &timsquery::Tolerance::default(),
             scorer.index.ms1_cycle_mapping(),
         );
         let (scored, _, skips) = scorer
-            .batch_scorer(&library, &calibration, Some(&trace.phase3), None)
+            .batch_scorer(&library, &calibration, Some(&trace.phase3))
+            .unwrap()
             .score(&batch);
         assert!(scored.is_empty());
         assert_eq!(skips.fragments_outside_scan_range, 3);

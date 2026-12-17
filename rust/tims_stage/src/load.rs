@@ -293,7 +293,7 @@ mod tests {
             .read(&backend(), &IndexingCentroidingConfig::default())
             .unwrap();
         assert_eq!(read.reader_name, "mzdata");
-        assert_eq!(read.index.fragmented_range(), range);
+        assert_eq!(read.index.fragmented_range(), Some(range));
     }
 
     /// The checksum names the bytes read, not where they were read from: a

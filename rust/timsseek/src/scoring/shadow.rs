@@ -21,7 +21,10 @@ use crate::scoring::pipeline::{
 };
 use crate::scoring::query_bounds::QueryBounds;
 use crate::scoring::results::ScoredCandidate;
-use crate::traits::ScorerQueriable;
+use crate::traits::{
+    Ms2WindowAccess,
+    ScorerQueriable,
+};
 use crate::utils::maybe_par::BlockWorkers;
 use half::f16;
 use smallvec::SmallVec;
@@ -66,8 +69,8 @@ pub(super) struct ShadowContext {
 
 const _: () = assert!(size_of::<Option<ShadowContext>>() == 20);
 
-/// Phase 2.5 geometry and calibrated peak tolerances for an eager run index.
-pub struct ShadowRun<'a> {
+/// Phase 2.5 geometry and calibrated peak tolerances for one run.
+pub(super) struct ShadowRun<'a> {
     windows: WindowMap<'a>,
     tolerance: PeakTolerance,
     mobility_fit: Option<crate::mobility_fit::Fit>,
@@ -91,21 +94,15 @@ fn global_apex(offset: usize, local: usize) -> u32 {
         .expect("apex lies on the u32 cycle axis")
 }
 
-impl<I: ScorerQueriable> Scorer<I> {
+impl<I: ScorerQueriable + Ms2WindowAccess> Scorer<I> {
     /// Shadow geometry for this run, matching rivals with `query_bounds`' effective
     /// peak tolerance (the one the primary extraction used).
-    pub fn prepare_shadows(
+    pub(super) fn prepare_shadows(
         &self,
         query_bounds: &QueryBounds,
-    ) -> Result<Option<ShadowRun<'_>>, TimsSeekError> {
-        let Some(index) = self.index.eager_index() else {
-            return Ok(None);
-        };
-        let windows = WindowMap::new(index)?;
-        if windows.is_empty() {
-            return Ok(None);
-        }
-        let n_cycles = u32::try_from(index.ms1_cycle_mapping().len())
+    ) -> Result<ShadowRun<'_>, TimsSeekError> {
+        let windows = WindowMap::new(&self.index)?;
+        let n_cycles = u32::try_from(self.index.ms1_cycle_mapping().len())
             .map_err(|_| bounds("too many MS1 cycles"))?;
         let n_groups = u32::try_from(windows.group_count()).expect("checked group count");
         let n_offsets = n_groups
@@ -114,14 +111,14 @@ impl<I: ScorerQueriable> Scorer<I> {
             .filter(|&n| n < u32::MAX)
             .ok_or_else(|| bounds("too many group/cycle offsets"))?;
         let tolerance = query_bounds.peak().clone();
-        Ok(Some(ShadowRun {
+        Ok(ShadowRun {
             windows,
             overlap_tolerance: recentered(tolerance.ms2),
             tolerance,
             mobility_fit: query_bounds.mobility_fit().cloned(),
             n_cycles,
             n_offsets,
-        }))
+        })
     }
 }
 
@@ -192,7 +189,7 @@ impl ShadowRun<'_> {
     }
 
     /// Score a whole run at once, preserving Phase 3 row order and main scores.
-    pub fn score(
+    pub(super) fn score(
         &self,
         candidates: &mut [ScoredCandidate],
         library: &ReferenceLibrary,
@@ -1401,6 +1398,83 @@ mod tests {
     }
 
     #[test]
+    fn static_group_covers_each_interval_without_filling_gaps() {
+        for kind in [
+            MobilityKind::Absent,
+            MobilityKind::Unsupported("FAIMS".into()),
+        ] {
+            let window = QuadrupoleIsolationScheme::from_xxyy(
+                [(490.0, 510.0, 0.0, 0.5), (530.0, 550.0, 1.0, 1.5)].into_iter(),
+            );
+            let index = index(vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))], kind);
+            let map = WindowMap::new(&index).unwrap();
+            assert_eq!(map.static_group(500.0), Some(0));
+            assert_eq!(map.static_group(520.0), None);
+            assert_eq!(map.static_group(540.0), Some(0));
+        }
+    }
+
+    #[test]
+    fn static_group_uses_the_centre_of_the_merged_interval() {
+        let joined = QuadrupoleIsolationScheme::from_xxyy(
+            [(490.0, 500.0, 0.5, 0.7), (500.0, 510.0, 0.9, 1.1)].into_iter(),
+        );
+        let other = QuadrupoleIsolationScheme::from_xxyy([(498.0, 506.0, 0.5, 1.1)].into_iter());
+        let groups = [joined, other]
+            .into_iter()
+            .map(|window| (window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0])))
+            .collect();
+        let index = index(groups, MobilityKind::Absent);
+        let map = WindowMap::new(&index).unwrap();
+        assert_eq!(map.static_group(500.0), Some(0));
+        assert_eq!(map.static_group(502.0), Some(1));
+    }
+
+    #[test]
+    fn static_group_projects_sloped_and_polygon_windows() {
+        let window = serde_json::from_value(serde_json::json!([
+            {"Trapezoid": {"im": [0.8, 1.2], "mz_lo": [500.0, 480.0], "mz_hi": [510.0, 490.0]}},
+            {"Polygon": {"exterior": [
+                {"x": 530.0, "y": 1.0}, {"x": 550.0, "y": 1.1},
+                {"x": 535.0, "y": 1.2}, {"x": 530.0, "y": 1.0}
+            ], "interiors": []}}
+        ]))
+        .unwrap();
+        let index = index(
+            vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))],
+            MobilityKind::Absent,
+        );
+        let map = WindowMap::new(&index).unwrap();
+        for mz in [480.0, 495.0, 510.0, 530.0, 540.0, 550.0] {
+            assert_eq!(map.static_group(mz), Some(0));
+        }
+        assert_eq!(map.static_group(520.0), None);
+    }
+
+    #[test]
+    fn mobility_band_crossing_two_intervals_counts_the_group_once() {
+        let window = QuadrupoleIsolationScheme::from_xxyy(
+            [(490.0, 510.0, 0.5, 0.7), (530.0, 550.0, 0.9, 1.1)].into_iter(),
+        );
+        let index = index(
+            vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))],
+            MobilityKind::Ook0,
+        );
+        let map = WindowMap::new(&index).unwrap();
+        let (primary, groups) = map
+            .mobility_groups((495.0, 545.0), (0.4, 1.2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(primary, 0);
+        assert_eq!(groups.as_slice(), &[0]);
+        assert!(
+            map.mobility_groups((515.0, 525.0), (0.4, 1.2))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn static_group_prefers_nearest_centre_then_lower_bound_then_id() {
         let index = windows(
             &[
@@ -1474,7 +1548,7 @@ mod tests {
             ..Default::default()
         };
         let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
-        let run = scorer.prepare_shadows(&bounds).unwrap().unwrap();
+        let run = scorer.prepare_shadows(&bounds).unwrap();
         let make = |row: usize| {
             let flat = flats[row];
             let mut candidate = ScoredCandidate::new(ScoringFields::sample_default());
@@ -1590,7 +1664,7 @@ mod tests {
             scorer.index.ms1_cycle_mapping(),
         );
         bounds.install_mobility(crate::mobility_fit::constant_fit(1.2));
-        let run = scorer.prepare_shadows(&bounds).unwrap().unwrap();
+        let run = scorer.prepare_shadows(&bounds).unwrap();
         let context = run.context(&query, flat, 0, 0, 1.).unwrap();
         assert_eq!(context.group, 1);
         let (center, peak) = bounds.primary_peak(&query);
@@ -1639,7 +1713,7 @@ mod tests {
             ..Default::default()
         };
         let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
-        let run = scorer.prepare_shadows(&bounds).unwrap().unwrap();
+        let run = scorer.prepare_shadows(&bounds).unwrap();
         assert_eq!(run.tolerance, *bounds.peak());
         // A calibrated run matches rivals with its calibrated windows, the ones
         // its primary extraction used.
@@ -1652,7 +1726,7 @@ mod tests {
             true,
             scorer.index.ms1_cycle_mapping(),
         );
-        let calibrated_run = scorer.prepare_shadows(&calibrated).unwrap().unwrap();
+        let calibrated_run = scorer.prepare_shadows(&calibrated).unwrap();
         assert_eq!(calibrated_run.tolerance, *calibrated.peak());
         assert_ne!(calibrated_run.tolerance, run.tolerance);
         let mut rows: Vec<_> = library

@@ -101,6 +101,10 @@ pub fn synthetic_dia_mzml() -> String {
             idx += 1;
         }
     }
+    mzml_document(&specs, idx)
+}
+
+pub fn mzml_document(specs: &str, count: usize) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0">
@@ -110,6 +114,5 @@ pub fn synthetic_dia_mzml() -> String {
     </spectrumList>
   </run>
 </mzML>"#,
-        count = idx,
     )
 }
