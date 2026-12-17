@@ -29,9 +29,13 @@ use timsquery::{
     IndexedTimstofPeaks,
     Tolerance,
 };
+use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::models::DecoyPolicy;
 
-fn scorer() -> Scorer<IndexedTimstofPeaks> {
+pub(super) fn scorer_with_window(
+    window: QuadrupoleIsolationScheme,
+    end_ms: u32,
+) -> Scorer<IndexedTimstofPeaks> {
     let ms1 = [IndexedPeak {
         mz: 500.0,
         intensity: 100.0,
@@ -53,14 +57,14 @@ fn scorer() -> Scorer<IndexedTimstofPeaks> {
         },
     ];
     let (ms1, _) =
-        IndexedPeakGroup::testing_new(ms1.into(), CycleToRTMapping::new(vec![0, 100]), 4);
+        IndexedPeakGroup::testing_new(ms1.into(), CycleToRTMapping::new(vec![0, end_ms]), 4);
     let (ms2, _) =
-        IndexedPeakGroup::testing_new(ms2.into(), CycleToRTMapping::new(vec![0, 100]), 4);
-    let window = QuadrupoleIsolationScheme::from_xxyy([(490.0, 510.0, 0.0, 2.0)].into_iter());
+        IndexedPeakGroup::testing_new(ms2.into(), CycleToRTMapping::new(vec![0, end_ms]), 4);
+    let index = IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)])
+        .with_mobility_kind(MobilityKind::Absent);
     Scorer {
-        index: IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)])
-            .with_mobility_kind(MobilityKind::Absent),
-        fragmented_range: (490.0, 510.0).try_into().unwrap(),
+        fragmented_range: index.fragmented_range().unwrap(),
+        index,
         scoring: Default::default(),
     }
 }
@@ -97,75 +101,41 @@ fn library(mode: ResultMode) -> ReferenceLibrary {
 }
 
 #[test]
-fn raw_streaming_retains_no_rows() {
-    let scorer = scorer();
-    let calibration =
-        ScoringCalibration::broad(&Tolerance::default(), scorer.index.ms1_cycle_mapping());
-    let library = library(ResultMode::Raw);
-    let plan = RunPlan::new(&library);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(RESULTS_PARQUET);
-    let mut writer = ResultParquetWriter::new(&path, 1, &plan).unwrap();
-    let mut report = PipelineReport {
-        raw_scores: true,
-        ..Default::default()
-    };
-    let batches = scorer.batch_scorer(&library, &calibration, None, None);
-    let rows = score_library(
-        batches,
-        &library,
-        1,
-        RowSink::Stream(&mut writer),
-        &mut report,
-    )
-    .unwrap();
-    assert!(rows.is_empty());
-    assert_eq!(rows.capacity(), 0);
-    assert_eq!(report.total_scored, 2);
-    writer.close().unwrap();
-    let reader = SerializedFileReader::new(File::open(path).unwrap()).unwrap();
-    assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
-}
-
-#[test]
 fn run_wide_passes_retain_rows_across_batches() {
-    let scorer = scorer();
+    let window = QuadrupoleIsolationScheme::from_xxyy(
+        [(490.0, 495.0, 0.0, 0.5), (499.0, 510.0, 1.0, 2.0)].into_iter(),
+    );
+    let scorer = scorer_with_window(window, 100);
     let calibration =
         ScoringCalibration::broad(&Tolerance::default(), scorer.index.ms1_cycle_mapping());
-    let shadow = scorer
-        .prepare_shadows(calibration.bounds())
-        .unwrap()
-        .unwrap();
 
-    for (mode, shadow) in [
-        (ResultMode::Raw, Some(&shadow)),
-        (ResultMode::Rescored, None),
-        (ResultMode::Rescored, Some(&shadow)),
-    ] {
+    for mode in [ResultMode::Raw, ResultMode::Rescored] {
         let library = library(mode);
         assert_eq!(RunPlan::new(&library).mode(), mode);
         let mut report = PipelineReport {
             raw_scores: mode == ResultMode::Raw,
             ..Default::default()
         };
-        let sink = match mode {
-            ResultMode::Raw => RowSink::Grow,
-            ResultMode::Rescored => RowSink::Bounded(scorer.count_in_fragmented_range(&library)),
-        };
-        let batches = scorer.batch_scorer(&library, &calibration, None, shadow);
-        let mut rows = score_library(batches, &library, 1, sink, &mut report).unwrap();
+        let mut batches = scorer.batch_scorer(&library, &calibration, None).unwrap();
+        let mut rows = score_library(&mut batches, 1, &mut report);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].scoring.identity.precursor_mz, 500.0);
         assert_eq!(rows[1].scoring.identity.precursor_mz, 501.0);
         assert_eq!(report.total_scored, 2);
         assert_eq!(report.phase3_skips.no_observed_signal, 1);
         assert_eq!(report.phase3_skips.precursor_out_of_fragmented_range, 1);
-        if mode == ResultMode::Rescored {
-            assert_eq!(rows.capacity(), 2, "release the unscored entry's slot");
-        }
-        if let Some(shadow) = shadow {
-            shadow.score(&mut rows, &library).unwrap();
-            assert!(rows[1].scoring.shadow.shadow_retained < 1.0);
+        assert_eq!(rows.capacity(), 2, "release the unscored entry's slot");
+        batches.score_shadows(&mut rows).unwrap();
+        assert!(rows[1].scoring.shadow.shadow_retained < 1.0);
+        if mode == ResultMode::Raw {
+            let plan = RunPlan::new(&library);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(RESULTS_PARQUET);
+            let mut writer = ResultParquetWriter::new(&path, 1, &plan).unwrap();
+            write_rows(&mut writer, rows).unwrap();
+            writer.close().unwrap();
+            let reader = SerializedFileReader::new(File::open(path).unwrap()).unwrap();
+            assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
         }
     }
 }

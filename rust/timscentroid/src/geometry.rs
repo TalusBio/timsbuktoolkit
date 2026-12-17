@@ -28,16 +28,14 @@ use crate::utils::TupleRange;
 /// and the metadata-only probes ([`crate::reader::RawReader::read_fragmented_range`],
 /// [`crate::IndexedTimstofPeaks::read_fragmented_range`]) all go through it, so
 /// a library filtered by a probed range and a Phase 3 gate built from the index
-/// measure the same windows the same way. `None` when no scheme has a ring.
+/// measure the same windows the same way. Returns `None` if there are no
+/// groups or any group lacks valid m/z coverage.
 pub fn fragmented_range_of<'a>(
     schemes: impl IntoIterator<Item = &'a QuadrupoleIsolationScheme>,
 ) -> Option<TupleRange<f64>> {
     let mut hull: Option<(f64, f64)> = None;
-    for (start, end) in schemes
-        .into_iter()
-        .filter_map(QuadrupoleIsolationScheme::fragmented_range)
-    {
-        assert!(start <= end, "start={start} end={end}");
+    for scheme in schemes {
+        let (start, end) = scheme.fragmented_range()?;
         hull = Some(match hull {
             None => (start, end),
             Some((lower, upper)) => (lower.min(start), upper.max(end)),
@@ -300,6 +298,34 @@ impl MinMax {
     }
 }
 
+impl RingShape {
+    /// Projection of one connected isolation shape on the m/z axis.
+    /// An empty or invalid shape cannot define a search window.
+    pub fn mz_range(&self) -> Option<(f64, f64)> {
+        let valid = |(lo, hi): (f64, f64)| {
+            (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+        };
+        match self {
+            Self::Aabb { mz, .. } => valid(*mz),
+            Self::Trapezoid { mz_lo, mz_hi, .. } => {
+                let a = valid((mz_lo.0, mz_hi.0))?;
+                let b = valid((mz_lo.1, mz_hi.1))?;
+                Some((a.0.min(b.0), a.1.max(b.1)))
+            }
+            Self::Polygon(poly) => {
+                let mut bounds = MinMax { inner: None };
+                for coord in poly.exterior().coords() {
+                    if !coord.x.is_finite() {
+                        return None;
+                    }
+                    bounds.update(coord.x);
+                }
+                bounds.inner
+            }
+        }
+    }
+}
+
 impl QuadrupoleIsolationScheme {
     /// Indexed isolation geometry in stable shape order.
     pub fn shapes(&self) -> &[RingShape] {
@@ -395,27 +421,13 @@ impl QuadrupoleIsolationScheme {
     /// index-load time by the scorer to clip precursor queries to the
     /// fragmented m/z range.
     pub fn fragmented_range(&self) -> Option<(f64, f64)> {
-        let mut minmax = MinMax { inner: None };
+        let mut bounds = MinMax { inner: None };
         for shape in &self.ring_shapes {
-            match shape {
-                RingShape::Aabb { mz, .. } => {
-                    minmax.update(mz.0);
-                    minmax.update(mz.1);
-                }
-                RingShape::Trapezoid { mz_lo, mz_hi, .. } => {
-                    minmax.update(mz_lo.0);
-                    minmax.update(mz_lo.1);
-                    minmax.update(mz_hi.0);
-                    minmax.update(mz_hi.1);
-                }
-                RingShape::Polygon(poly) => {
-                    for c in poly.exterior().coords() {
-                        minmax.update(c.x);
-                    }
-                }
-            }
+            let (lo, hi) = shape.mz_range()?;
+            bounds.update(lo);
+            bounds.update(hi);
         }
-        minmax.inner
+        bounds.inner
     }
 
     pub(crate) fn from_quad(quad: &QuadrupoleSettings, ims_converter: impl Fn(f64) -> f64) -> Self {
@@ -651,6 +663,21 @@ mod tests {
         assert_eq!(quad.ring_shapes.len(), 2);
         for shape in &quad.ring_shapes {
             assert!(matches!(shape, RingShape::Aabb { .. }), "got {:?}", shape);
+        }
+    }
+
+    #[test]
+    fn acquisition_range_rejects_a_group_with_missing_or_invalid_coverage() {
+        let valid = QuadrupoleIsolationScheme::from_xxyy([(500.0, 510.0, 0.8, 1.0)].into_iter());
+        let empty = QuadrupoleIsolationScheme {
+            ring_shapes: vec![],
+        };
+        assert!(fragmented_range_of([&valid, &empty]).is_none());
+        for mz in [(550.0, 540.0), (f64::NAN, 550.0), (540.0, f64::INFINITY)] {
+            let invalid = QuadrupoleIsolationScheme {
+                ring_shapes: vec![RingShape::Aabb { mz, im: (0.8, 1.0) }],
+            };
+            assert!(fragmented_range_of([&valid, &invalid]).is_none());
         }
     }
 

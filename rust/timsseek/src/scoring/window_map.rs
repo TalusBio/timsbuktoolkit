@@ -2,13 +2,16 @@
 
 use super::shadow::bounds;
 use crate::errors::TimsSeekError;
+use crate::traits::Ms2WindowAccess;
 use smallvec::SmallVec;
-use timscentroid::IndexedTimstofPeaks;
 use timscentroid::geometry::{
     QuadrupoleIsolationScheme,
     RingShape,
 };
-use timscentroid::indexing::IndexedPeakGroup;
+use timscentroid::indexing::{
+    IndexedPeakGroup,
+    Ms2WindowGroup,
+};
 use timscentroid::rt_mapping::WindowCycleIndex;
 
 const MAX_SHAPES_PER_GROUP: usize = 8;
@@ -28,17 +31,17 @@ struct MzEntry {
 }
 
 pub(super) struct WindowMap<'a> {
-    groups: &'a [(
-        QuadrupoleIsolationScheme,
-        IndexedPeakGroup<WindowCycleIndex>,
-    )],
+    groups: &'a [Ms2WindowGroup],
     by_mz: Vec<MzEntry>,
     pub(super) mobility: bool,
 }
 
 impl<'a> WindowMap<'a> {
-    pub(super) fn new(index: &'a IndexedTimstofPeaks) -> Result<Self, TimsSeekError> {
+    pub(super) fn new(index: &'a impl Ms2WindowAccess) -> Result<Self, TimsSeekError> {
         let groups = index.ms2_window_groups();
+        if groups.is_empty() {
+            return Err(bounds("no MS2 window groups"));
+        }
         if groups.len() > usize::from(u16::MAX) {
             return Err(bounds("too many MS2 groups"));
         }
@@ -49,7 +52,16 @@ impl<'a> WindowMap<'a> {
             if shapes.len() > MAX_SHAPES_PER_GROUP {
                 return Err(bounds("too many isolation shapes in one group"));
             }
+            if shapes.is_empty() {
+                return Err(bounds("empty MS2 group m/z coverage"));
+            }
+            let mut intervals = SmallVec::<[Span; MAX_SHAPES_PER_GROUP]>::new();
             for shape in shapes {
+                intervals.push(
+                    shape
+                        .mz_range()
+                        .ok_or_else(|| bounds("invalid MS2 group m/z bounds"))?,
+                );
                 if let RingShape::Polygon(poly) = shape {
                     let vertices = std::iter::once(poly.exterior())
                         .chain(poly.interiors())
@@ -60,17 +72,10 @@ impl<'a> WindowMap<'a> {
                     }
                 }
             }
-            let mz = if mobility {
-                geometry.fragmented_range()
-            } else if let [RingShape::Aabb { mz, .. }] = shapes {
-                Some(*mz)
-            } else {
-                None
-            };
-            if let Some((lower, upper)) = mz {
-                if !(lower.is_finite() && upper.is_finite() && lower <= upper) {
-                    return Err(bounds("invalid MS2 group m/z bounds"));
-                }
+            // Preserve gaps while treating touching or overlapping projections
+            // as one window for the nearest-centre rule.
+            let count = merge_spans(&mut intervals);
+            for &(lower, upper) in &intervals[..count] {
                 by_mz.push(MzEntry {
                     id: u16::try_from(id).expect("checked group count"),
                     lower,
@@ -94,10 +99,6 @@ impl<'a> WindowMap<'a> {
             by_mz,
             mobility,
         })
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.by_mz.is_empty()
     }
 
     pub(super) fn group_count(&self) -> usize {
@@ -142,6 +143,11 @@ impl<'a> WindowMap<'a> {
         let mut best_width = -1.0;
         let mut spans = Intervals::new();
         for entry in self.overlapping(mz) {
+            // A broad precursor band can cross several disjoint intervals of
+            // one group. project() already evaluates every shape in that group.
+            if groups.contains(&entry.id) {
+                continue;
+            }
             self.project(entry.id, mz, mobility, &mut spans);
             if spans.is_empty() {
                 continue;

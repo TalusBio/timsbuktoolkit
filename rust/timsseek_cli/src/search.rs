@@ -227,16 +227,15 @@ fn write_config_used(
 fn get_frag_range_from_index(
     index: &IndexedTimstofPeaks,
 ) -> Result<TupleRange<f64>, errors::CliError> {
-    // `fragmented_range` panics only when there are no ms2 window groups --
-    // catch it and surface a readable "not a DIA run" error instead.
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| index.fragmented_range()));
-    match result {
-        Ok(r) => Ok(r),
-        Err(_) => Err(errors::CliError::DataReading {
-            source: "Index has no MS2 window groups -- is this a DIA run?".to_string(),
-        }),
-    }
+    index
+        .fragmented_range()
+        .ok_or_else(|| errors::CliError::DataReading {
+            source: if index.n_ms2_window_groups() == 0 {
+                "Index has no MS2 window groups -- is this a DIA run?".to_owned()
+            } else {
+                "Index contains an MS2 window group with empty or invalid m/z coverage".to_owned()
+            },
+        })
 }
 
 pub(super) struct SearchSetup<'a> {
@@ -313,14 +312,14 @@ impl SearchSetup<'_> {
         }
         alloc_track::snap!("Loading index");
 
+        let fragmented_range = get_frag_range_from_index(&index)?;
+
         // On-disk caches use `bucket_size=4096`, too large for the tight mz
         // tolerances of Phase 1 / Phase 3 (measured: ~−24% wall at 256).
         const REBUCKET_LEN: usize = 256;
         let step = TimedStep::begin(format_args!("Rebucket at {}", REBUCKET_LEN));
         let index = index.rebucket(REBUCKET_LEN);
         step.finish();
-
-        let fragmented_range = get_frag_range_from_index(&index)?;
 
         let scorer = Scorer {
             index,

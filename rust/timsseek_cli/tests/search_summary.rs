@@ -283,13 +283,37 @@ fn write_search_inputs(root: &Path, library: &str, trace: &str) -> String {
     mzml
 }
 
-fn run_search(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) {
+#[test]
+fn ms1_only_exits_with_a_dia_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_search_inputs(root, LIBRARY, "modified\tcharge\nPEPTIDEK\t2\n");
+    let ms1 = synthetic_mzml::spectrum(0, "scan=1", 1, 0.1, None, &[(500.0, 1000.0)]);
+    fs::write(
+        root.join("ms1.mzML"),
+        synthetic_mzml::mzml_document(&ms1, 1),
+    )
+    .unwrap();
+    let run = search_command(root, &root.join("output"), "0", &["ms1.mzML"])
+        .output()
+        .unwrap();
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.status.code().is_some_and(|code| code != 0), "{log}");
+    assert!(log.contains("is this a DIA run?"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
+}
+
+fn search_command(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_timsseek"));
     command.current_dir(root).env("RAYON_NUM_THREADS", "2");
     for input in inputs {
         command.arg("--raw-inputs").arg(root.join(input));
     }
-    let run = command
+    command
         .arg("--speclib-uri")
         .arg(root.join("summary.mzspeclib.txt"))
         .arg("--output-uri")
@@ -302,7 +326,12 @@ fn run_search(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) {
             "--rescore-model",
             "lda",
         ])
-        .args(["--no-feature-stats", "--overwrite", "--max-qvalue", cutoff])
+        .args(["--no-feature-stats", "--overwrite", "--max-qvalue", cutoff]);
+    command
+}
+
+fn run_search(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) {
+    let run = search_command(root, output, cutoff, inputs)
         .output()
         .unwrap();
     assert!(
