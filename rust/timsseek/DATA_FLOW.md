@@ -89,6 +89,12 @@ rows through one fold-fitted input transform. A row's score is the members' mean
 logit. Member *m* of fold *f* is seeded from (seed, *f*, *m*); member 0 keeps the
 single-net seed, and the salt moves every member.
 
+Feature projection checks the missing-value contract in
+[`ScoreBlock`](../timsseek_macros/src/lib.rs). The MLP's
+[`ColumnTransform`](src/ml/mlp.rs) handles declared absences, then
+[`transform_row`](src/ml/mlp_fold.rs) asserts every model input is finite
+in both training and prediction, including release builds.
+
 Features are extracted by a **lane walk**, not a per-result method. GBM retains
 the resulting flat row-major frame; LDA streams the same row projection through
 scratch buffers. The MLP projects each fold model's fit and stopping rows once,

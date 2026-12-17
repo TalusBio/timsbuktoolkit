@@ -555,6 +555,12 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
             match shape {
                 FieldShape::Scalar(scalar) => {
                     let value = generator.apply(scalar.to_f64_expr(ident));
+                    if generator == Generator::Isna && generators.len() == 1 {
+                        let source = scalar.to_f64_expr(ident);
+                        code.fills.push(quote! {
+                            assert!(!(#source).is_infinite(), "infinite observation {}", #name);
+                        });
+                    }
                     // One name, computed once here, used by the name walk; the
                     // value walk is positional, so it cannot name anything
                     // differently -- there is nothing to name.
@@ -580,7 +586,12 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
                     let (elem, suffix) = match generator {
                         Generator::Raw => (quote! { *v as f64 }, ""),
                         Generator::Isna => {
-                            (quote! { if v.is_finite() { 0.0 } else { 1.0 } }, "_isna")
+                            let check = (generators.len() == 1).then(|| {
+                                quote! {
+                                    assert!(!v.is_infinite(), "infinite observation {}", #name);
+                                }
+                            });
+                            (quote! { { #check f64::from(v.is_nan()) } }, "_isna")
                         }
                         _ => {
                             let written = &spec.ident;
@@ -855,7 +866,7 @@ pub(crate) fn derive_score_block(input: DeriveInput) -> Result<TokenStream> {
 /// | `ln1p`    | `{field}_ln1p`    | `x.ln_1p()`                            |
 /// | `abs`     | `{field}_abs`     | `x.abs()` (NaN preserved)              |
 /// | `round`   | `{field}_round`   | `x.round()`                            |
-/// | `isna`    | `{field}_isna`    | `1.0` if non-finite, else `0.0`        |
+/// | `isna`    | `{field}_isna`    | `1.0` if absent, else `0.0`        |
 ///
 /// Values are pushed as `f64`. A `bool` field is widened through `u8`, so it
 /// lands as the usual 0.0/1.0 indicator.

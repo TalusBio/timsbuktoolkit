@@ -1514,15 +1514,36 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "feature feature_2: raw=NaN")]
-    fn missing_without_a_companion_fails_before_prediction() {
-        let (mut feat, y) = toy(150, 7, 0.0);
-        let (train, held) = split(300);
-        feat[held[0] * 3 + 2] = f64::NAN;
-        let data = dataset(feat, 3, y);
-        let model = MlpFoldModel::fit(&cfg(7), &data, 0, &train, &[]).unwrap();
-        assert_eq!(model.transform().width(), 3);
-        let _ = model.predict(&data, &held);
+    fn optional_poisson_measurement_first_missing_at_prediction_is_neutral() {
+        use crate::scoring::blocks::poisson::PoissonEvidence;
+        let names = [Arc::from("llr"), Arc::from("ratio"), Arc::from("missing")];
+        let observed = [1., 2., 3., 4., 5., 6.];
+        let transform = ColumnTransform::fit(&observed, 3, &[0, 1]);
+        assert_eq!(transform.width(), 3);
+        let absent = PoissonEvidence::MISSING.linear_feature_array();
+        let mut out = [f32::NAN; 3];
+        transform_row(&transform, &names, 2, &absent, &mut out);
+        assert_eq!(out, [0.0; 3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-finite MLP input at row 3, feature x")]
+    fn an_infinite_observation_cannot_be_imputed_even_with_a_companion() {
+        let transform = ColumnTransform::fit(&[0., 1., f64::NAN], 1, &[0, 1, 2]);
+        assert_eq!(transform.width(), 2);
+        transform_row(
+            &transform,
+            &[Arc::from("x")],
+            3,
+            &[f64::INFINITY],
+            &mut [0.; 2],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "infinite MLP input at training row 0, lane 0")]
+    fn infinity_cannot_be_culled_as_an_absent_column() {
+        let _ = ColumnTransform::fit(&[f64::NEG_INFINITY], 1, &[0]);
     }
 
     #[test]

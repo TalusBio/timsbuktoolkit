@@ -811,7 +811,7 @@ pub struct TrainOutcome {
 /// What the column stats pass decided about one lane column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ColKind {
-    /// Always finite. No missingness companion.
+    /// Observed throughout training. No missingness effect could be learned.
     Clean,
     /// Sometimes absent: standardize, impute NaN to the train-fold mean (i.e.
     /// 0 post-standardization), and emit an `_isna` companion.
@@ -951,9 +951,10 @@ impl ColumnTransform {
         self.ncols_lane
     }
 
-    /// A missing value is represented by zero and its companion bit. Leave
-    /// all other inputs on the arithmetic path, including non-finite values,
-    /// so a missing companion or overflow cannot silently look like a mean.
+    /// Feature projection has already rejected NaNs outside declared optional
+    /// observations. A held-out ion can be absent even when every training row
+    /// observed it. Its neutral value is still the training mean. A companion
+    /// is learned only if missingness varied in training. Never impute infinity.
     pub fn apply(&self, row: &[f64], out: &mut [f32]) {
         assert_eq!(row.len(), self.ncols_lane);
         assert_eq!(out.len(), self.width());
@@ -963,12 +964,12 @@ impl ColumnTransform {
             if spec.kind == ColKind::Missable {
                 out[isna_at] = f32::from(v.is_nan());
                 isna_at += 1;
-                if v.is_nan() {
-                    out[k] = 0.0;
-                    continue;
-                }
             }
-            out[k] = ((v - spec.mean) * spec.inv_std) as f32;
+            out[k] = if v.is_nan() {
+                0.0
+            } else {
+                ((v - spec.mean) * spec.inv_std) as f32
+            };
         }
         assert_eq!(isna_at, out.len());
     }
