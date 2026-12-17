@@ -811,9 +811,9 @@ pub struct TrainOutcome {
 /// What the column stats pass decided about one lane column.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ColKind {
-    /// Never non-finite on the training rows: standardize, no companion.
+    /// Always finite. No missingness companion.
     Clean,
-    /// Sometimes non-finite: standardize, impute to the train-fold mean (i.e.
+    /// Sometimes absent: standardize, impute NaN to the train-fold mean (i.e.
     /// 0 post-standardization), and emit an `_isna` companion.
     Missable,
 }
@@ -833,7 +833,7 @@ struct ColSpec {
 ///     or below `MIN_STD`.
 ///  2. **Standardize** the survivors, which is what lets the default
 ///     architecture skip BatchNorm entirely.
-///  3. **Impute** non-finite values to the column mean and emit an `_isna`
+///  3. **Impute** missing observations (NaN) to the column mean and emit an `_isna`
 ///     companion, so missingness survives as signal instead of being laundered
 ///     into the mean.
 ///
@@ -872,7 +872,7 @@ impl ColumnTransform {
         let mut mean = vec![0.0f64; ncols_lane];
         let mut m2 = vec![0.0f64; ncols_lane];
         let mut finite = vec![0u64; ncols_lane];
-        let mut nonfinite = vec![0u64; ncols_lane];
+        let mut missing = vec![false; ncols_lane];
         let mut row = vec![0.0f64; ncols_lane];
 
         for i in rows {
@@ -885,7 +885,11 @@ impl ColumnTransform {
                     mean[j] += delta / n;
                     m2[j] += delta * (v - mean[j]);
                 } else {
-                    nonfinite[j] += 1;
+                    assert!(
+                        v.is_nan(),
+                        "infinite MLP input at training row {i}, lane {j}: {v}"
+                    );
+                    missing[j] = true;
                 }
             }
         }
@@ -900,11 +904,15 @@ impl ColumnTransform {
             }
             let var = m2[j] / finite[j] as f64;
             let std = var.sqrt();
+            assert!(
+                std.is_finite(),
+                "non-finite standard deviation at MLP lane {j}: {std}"
+            );
             if std <= MIN_STD {
                 culled.push(j);
                 continue;
             }
-            let kind = if nonfinite[j] > 0 {
+            let kind = if missing[j] {
                 n_isna += 1;
                 ColKind::Missable
             } else {
@@ -943,41 +951,26 @@ impl ColumnTransform {
         self.ncols_lane
     }
 
-    /// Mark clean-at-fit lane columns that are non-finite in this one row.
-    /// Streaming inference accumulates these marks while transforming rows,
-    /// avoiding the old gather + diagnostic pass over a raw matrix.
-    pub fn mark_dirty_clean(&self, row: &[f64], dirty: &mut [bool]) {
-        debug_assert_eq!(row.len(), self.ncols_lane);
-        debug_assert_eq!(dirty.len(), self.ncols_lane);
-        for spec in self.cols.iter().filter(|c| c.kind == ColKind::Clean) {
-            if !row[spec.lane].is_finite() {
-                dirty[spec.lane] = true;
-            }
-        }
-    }
-
-    /// Transform one lane row into `out` (`out.len() == self.width()`).
+    /// A missing value is represented by zero and its companion bit. Leave
+    /// all other inputs on the arithmetic path, including non-finite values,
+    /// so a missing companion or overflow cannot silently look like a mean.
     pub fn apply(&self, row: &[f64], out: &mut [f32]) {
-        debug_assert_eq!(row.len(), self.ncols_lane);
-        debug_assert_eq!(out.len(), self.width());
+        assert_eq!(row.len(), self.ncols_lane);
+        assert_eq!(out.len(), self.width());
         let mut isna_at = self.cols.len();
         for (k, spec) in self.cols.iter().enumerate() {
             let v = row[spec.lane];
-            if v.is_finite() {
-                out[k] = ((v - spec.mean) * spec.inv_std) as f32;
-                if spec.kind == ColKind::Missable {
-                    out[isna_at] = 0.0;
-                    isna_at += 1;
-                }
-            } else {
-                // Impute to the mean, i.e. exactly 0 in standardized space.
-                out[k] = 0.0;
-                if spec.kind == ColKind::Missable {
-                    out[isna_at] = 1.0;
-                    isna_at += 1;
+            if spec.kind == ColKind::Missable {
+                out[isna_at] = f32::from(v.is_nan());
+                isna_at += 1;
+                if v.is_nan() {
+                    out[k] = 0.0;
+                    continue;
                 }
             }
+            out[k] = ((v - spec.mean) * spec.inv_std) as f32;
         }
+        assert_eq!(isna_at, out.len());
     }
 
     /// Map a transformed-input index back to its lane column, if it is a

@@ -4,13 +4,14 @@ use timsseek_macros::ScoreBlock;
 
 /// Stage: apex (main_score is the weighted product at the joint apex;
 /// deltas compare against the 2nd/3rd global peaks).
+/// A zero score and tied peaks are legitimate. ln(1+x) maps both to zero.
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct PrimaryScores {
-    #[feat(log2)]
+    #[feat(ln1p)]
     pub main_score: f32,
-    #[feat(log2)]
+    #[feat(ln1p)]
     pub delta_next: f32,
-    #[feat(log2)]
+    #[feat(ln1p)]
     pub delta_second_next: f32,
 }
 
