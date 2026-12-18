@@ -162,7 +162,7 @@ pub(crate) fn compute_apex_evidence<T: KeyLike>(
 /// `apex` is the argmax index within `signal`.
 /// `hw` is the half-width of the peak window (typically 5).
 ///
-/// AU = peak_area * (1 + 200 * peak_area / total_area)
+/// AU = peak_area * (1 + 200 * peak_area / total_area) when both areas are positive.
 fn area_uniqueness(signal: &[f32], apex: usize, hw: usize) -> AreaUniquenessResult {
     let n = signal.len();
     if n == 0 {
@@ -174,7 +174,9 @@ fn area_uniqueness(signal: &[f32], apex: usize, hw: usize) -> AreaUniquenessResu
     let peak_area: f32 = signal[lo..hi].iter().sum();
     let total: f32 = signal.iter().sum();
 
-    if total <= 0.0 {
+    // Scribe is signed. A negative window can yield negative evidence or
+    // flip both factors negative and reward a deficit. Check before scaling.
+    if peak_area <= 0.0 || total <= 0.0 {
         return AreaUniquenessResult { au_score: 0.0 };
     }
 
@@ -371,6 +373,45 @@ mod tests {
         // uniqueness = 22/22 = 1.0
         // au_score = 22 * (1 + 200*1.0) = 22 * 201 = 4422
         assert!((result.au_score - 4422.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn negative_scribe_window_contributes_no_evidence() {
+        // Positive total in both cases. The old multiplier stayed positive
+        // for the small deficit and flipped sign for the larger deficit.
+        let mut scribe = [0.5; 17];
+        let cosine = [1.0; 17];
+        let fragments = make_fragments(vec![(0usize, 100.0, cosine.to_vec())]);
+        let mut scratch = CoelutionScratch::with_frag_capacity(1);
+        for flank in [-0.101, -0.2] {
+            scribe[..11].fill(flank);
+            scribe[5] = 1.0;
+            let evidence = compute_apex_evidence(
+                &cosine,
+                &scribe,
+                &fragments,
+                &fragments.arr,
+                &[(0, 1.0)],
+                &mut scratch,
+            );
+            assert!(evidence.cosine_au > 0.0);
+            assert_eq!(evidence.scribe_au, 0.0, "flank={flank}");
+            assert_eq!(evidence.apex_evidence, 0.0);
+        }
+    }
+
+    #[test]
+    fn signed_area_requires_positive_window_and_total() {
+        // The first three cycles form the peak window. Preserve signed
+        // cancellation within the window when it still has positive area.
+        for (signal, expected) in [
+            ([-0.5, 1.0, -0.5, 0.5], 0.0),
+            ([0.0, 1.0, 0.0, -1.0], 0.0),
+            ([0.0, 1.0, 0.0, -2.0], 0.0),
+            ([-0.25, 1.0, -0.25, 0.5], 50.5),
+        ] {
+            assert_eq!(area_uniqueness(&signal, 1, 1).au_score, expected);
+        }
     }
 
     #[test]
