@@ -5,13 +5,13 @@ use timsseek_macros::ScoreBlock;
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ShadowScores {
     /// Cosine of predicted and residual fragment intensities at the apex.
-    #[feat(raw)]
+    #[feat(raw, optional)]
     pub shadow_cosine: f32,
     /// Sum of residual matched intensity divided by the original matched sum.
-    #[feat(raw)]
+    #[feat(raw, optional)]
     pub shadow_retained: f32,
     /// Fraction of observed subject channels whose residual intensity is zero.
-    #[feat(raw)]
+    #[feat(raw, optional)]
     pub shadow_lost: f32,
 }
 

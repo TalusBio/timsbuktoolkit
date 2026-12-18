@@ -12,11 +12,11 @@ use crate::scoring::offsets::MzMobilityOffsets;
 /// Stage: spectrum (from `MzMobilityOffsets`).
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Mobility {
-    #[feat(raw, linear = false)]
+    #[feat(raw, linear = false, optional)]
     pub obs_mobility: f32,
     #[feat(raw, isna)]
     pub delta_ms1_ms2_mobility: f32,
-    #[feat(raw)]
+    #[feat(raw, optional)]
     pub sq_delta_ms1_ms2_mobility: f32,
 }
 

@@ -293,6 +293,42 @@ struct FoldMatrix {
     w: Vec<f32>,
 }
 
+/// Both training and prediction must feed finite f32 values to the MLP.
+/// A non-short-circuit reduction lets LLVM check a whole vector at once.
+/// Find the offending lane and format a diagnostic only on failure.
+fn transform_row(
+    transform: &ColumnTransform,
+    names: &[std::sync::Arc<str>],
+    row: usize,
+    raw: &[f64],
+    out: &mut [f32],
+) {
+    transform.apply(raw, out);
+    let finite = out.iter().fold(true, |ok, value| ok & value.is_finite());
+    assert!(finite, "{}", invalid_input(transform, names, row, raw, out));
+}
+
+#[cold]
+fn invalid_input(
+    transform: &ColumnTransform,
+    names: &[std::sync::Arc<str>],
+    row: usize,
+    raw: &[f64],
+    out: &[f32],
+) -> String {
+    let k = out
+        .iter()
+        .position(|x| !x.is_finite())
+        .expect("invalid MLP input");
+    let j = transform
+        .lane_of_input(k)
+        .expect("indicator bits are always finite");
+    format!(
+        "non-finite MLP input at row {row}, feature {}: raw={}, transformed={}",
+        names[j], raw[j], out[k]
+    )
+}
+
 impl FoldMatrix {
     fn build<D: FoldDataset>(data: &D, rows: &[usize], transform: &ColumnTransform) -> Self {
         let width = transform.width();
@@ -307,7 +343,7 @@ impl FoldMatrix {
         let mut raw = vec![0.0f64; data.column_names().len()];
         for (&i, out) in rows.iter().zip(x.chunks_exact_mut(width)) {
             data.get_values(i, &mut raw);
-            transform.apply(&raw, out);
+            transform_row(transform, data.column_names(), i, &raw, out);
             let decoy = data.is_decoy(i);
             y.push(if decoy { 0.0 } else { 1.0 });
             w.push(class_weight(decoy));
@@ -768,13 +804,6 @@ impl MlpFoldModel {
         let width = self.transform.width();
         assert!(width > 0, "a fitted fold model has at least one input");
 
-        // A column the TRAIN rows never saw a non-finite value in has no
-        // `_isna` companion, so a NaN arriving here is imputed to the train
-        // mean and becomes indistinguishable from an average row. That is a
-        // train/score distribution mismatch worth knowing about, and it is
-        // reported at runtime rather than asserted: `debug_assert!` compiles
-        // out in release, which is exactly where a production run would hit it.
-        let mut dirty_flags = vec![false; ncols];
         let x = {
             let len = rows
                 .len()
@@ -784,27 +813,10 @@ impl MlpFoldModel {
             let mut row = vec![0.0f64; ncols];
             for (&i, out) in rows.iter().zip(x.chunks_exact_mut(width)) {
                 data.get_values(i, &mut row);
-                self.transform.mark_dirty_clean(&row, &mut dirty_flags);
-                self.transform.apply(&row, out);
+                transform_row(&self.transform, names, i, &row, out);
             }
             x
         };
-        let dirty: Vec<usize> = dirty_flags
-            .iter()
-            .enumerate()
-            .filter_map(|(j, &hit)| hit.then_some(j))
-            .collect();
-        if !dirty.is_empty() {
-            let dirty_names: Vec<&str> = dirty.iter().map(|&j| &*names[j]).collect();
-            tracing::warn!(
-                "MLP predict: {} scored rows carried non-finite values in {} column(s) that were \
-                 clean on the train rows, so they impute to the train mean with no _isna flag: \
-                 {:?}",
-                rows.len(),
-                dirty.len(),
-                dirty_names,
-            );
-        }
 
         let mut nets = self.nets.borrow_mut();
         let nets = &mut nets[members];
@@ -1502,35 +1514,43 @@ mod test {
     }
 
     #[test]
-    fn a_nan_only_in_a_scored_row_is_imputed_to_a_finite_score() {
-        for seed in [7u64, 13, 42] {
-            let (mut feat, y) = toy(150, seed, 0.0);
-            let (train, held) = split(300);
+    fn optional_poisson_measurement_first_missing_at_prediction_is_neutral() {
+        use crate::scoring::blocks::poisson::PoissonEvidence;
+        let names = [Arc::from("llr"), Arc::from("ratio"), Arc::from("missing")];
+        let observed = [1., 2., 3., 4., 5., 6.];
+        let transform = ColumnTransform::fit(&observed, 3, &[0, 1]);
+        assert_eq!(transform.width(), 3);
+        let absent = PoissonEvidence::MISSING.linear_feature_array();
+        let mut out = [f32::NAN; 3];
+        transform_row(&transform, &names, 2, &absent, &mut out);
+        assert_eq!(out, [0.0; 3]);
+    }
 
-            for &i in &[held[0], held[1]] {
-                feat[i * 3 + 2] = f64::NAN;
-            }
-            let data = dataset(feat, 3, y);
+    #[test]
+    #[should_panic(expected = "non-finite MLP input at row 3, feature x")]
+    fn an_infinite_observation_cannot_be_imputed_even_with_a_companion() {
+        let transform = ColumnTransform::fit(&[0., 1., f64::NAN], 1, &[0, 1, 2]);
+        assert_eq!(transform.width(), 2);
+        transform_row(
+            &transform,
+            &[Arc::from("x")],
+            3,
+            &[f64::INFINITY],
+            &mut [0.; 2],
+        );
+    }
 
-            let model = MlpFoldModel::fit(&cfg(seed), &data, 0, &train, &[]).unwrap();
-            assert!(
-                model.transform().culled().is_empty(),
-                "seed {seed}: a culled column has no clean/dirty distinction to report"
-            );
-            assert_eq!(
-                model.transform().width(),
-                3,
-                "seed {seed}: three survivors and NO companion -- a companion would mean the \
-                 fit saw the column as missable, outside the clean-column diagnostic path"
-            );
+    #[test]
+    #[should_panic(expected = "infinite MLP input at training row 0, lane 0")]
+    fn infinity_cannot_be_culled_as_an_absent_column() {
+        let _ = ColumnTransform::fit(&[f64::NEG_INFINITY], 1, &[0]);
+    }
 
-            let scores = model.predict(&data, &held).unwrap();
-            assert_eq!(scores.len(), held.len());
-            assert!(
-                scores.iter().all(|s| s.is_finite()),
-                "seed {seed}: the imputed rows must still score finitely"
-            );
-        }
+    #[test]
+    #[should_panic(expected = "non-finite MLP input at row 2, feature x")]
+    fn finite_f64_that_overflows_standardized_f32_fails() {
+        let transform = ColumnTransform::fit(&[0., 1.], 1, &[0, 1]);
+        transform_row(&transform, &[Arc::from("x")], 2, &[f64::MAX], &mut [0.]);
     }
 
     #[test]

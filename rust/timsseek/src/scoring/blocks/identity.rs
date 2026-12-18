@@ -79,6 +79,15 @@ impl Identity {
 
     /// Values for [`Identity::nonlinear_feature_names`], same order.
     pub fn nonlinear_feature_array(&self) -> [f64; Self::NONLINEAR_LEN] {
+        assert!(
+            self.precursor_mz.is_finite(),
+            "invalid precursor m/z: {}",
+            self.precursor_mz
+        );
+        assert!(
+            !self.precursor_mobility.is_infinite(),
+            "infinite precursor mobility"
+        );
         [
             (self.precursor_mz / 5.0).round(),
             self.precursor_charge as f64,

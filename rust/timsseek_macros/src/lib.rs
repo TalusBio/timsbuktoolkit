@@ -248,6 +248,7 @@ struct GeneratorSpec {
 /// Parsed `#[feat(...)]` attribute contents: the requested generators plus
 /// the optional `linear = <bool>` lane override.
 struct FeatureAttr {
+    optional: bool,
     generators: Vec<GeneratorSpec>,
     linear: bool,
     names: Option<syn::Path>,
@@ -258,12 +259,20 @@ struct FeatureAttr {
 /// list of distinct generator names plus an optional `linear = <bool>` item,
 /// which may appear anywhere in the list.
 fn parse_feature_attr(attr: &syn::Attribute) -> Result<FeatureAttr> {
+    let mut optional = false;
     let mut generators: Vec<GeneratorSpec> = Vec::new();
     let mut linear: Option<bool> = None;
     let mut names = None;
     let mut indices = None;
 
     attr.parse_nested_meta(|meta| {
+        if meta.path.is_ident("optional") {
+            if optional {
+                return Err(meta.error("duplicate optional"));
+            }
+            optional = true;
+            return Ok(());
+        }
         if meta.path.is_ident("indices") {
             if indices.is_some() {
                 return Err(meta.error("duplicate indices"));
@@ -306,7 +315,14 @@ fn parse_feature_attr(attr: &syn::Attribute) -> Result<FeatureAttr> {
         Ok(())
     })?;
 
+    if optional && generators.is_empty() {
+        return Err(syn::Error::new(
+            attr.span(),
+            "optional requires a feature generator",
+        ));
+    }
     Ok(FeatureAttr {
+        optional: optional || generators.iter().any(|g| g.generator == Generator::Isna),
         generators,
         linear: linear.unwrap_or(true),
         names,
@@ -495,7 +511,7 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
 
         // A `#[block]` field contributes to BOTH lanes (its own type decides
         // what lands in each), so it is handled before the lane filter.
-        let (shape, generators, names, indices) = match &field.kind {
+        let (shape, generators, names, indices, optional) = match &field.kind {
             FieldKind::Block { ty } => {
                 let (len_const, array_method, names_method) = lane.members();
                 let prior = &code.len_terms;
@@ -524,7 +540,13 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
                 if feature.linear != (lane == Lane::Linear) {
                     continue;
                 }
-                (shape, &feature.generators, &feature.names, &feature.indices)
+                (
+                    shape,
+                    &feature.generators,
+                    &feature.names,
+                    &feature.indices,
+                    feature.optional,
+                )
             }
         };
 
@@ -533,6 +555,12 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
             match shape {
                 FieldShape::Scalar(scalar) => {
                     let value = generator.apply(scalar.to_f64_expr(ident));
+                    if generator == Generator::Isna && generators.len() == 1 {
+                        let source = scalar.to_f64_expr(ident);
+                        code.fills.push(quote! {
+                            assert!(!(#source).is_infinite(), "infinite observation {}", #name);
+                        });
+                    }
                     // One name, computed once here, used by the name walk; the
                     // value walk is positional, so it cannot name anything
                     // differently -- there is nothing to name.
@@ -542,13 +570,28 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
                         out[at] = #value;
                         at += 1;
                     });
+                    // NaN can only propagate from a deliberately absent observation.
+                    // A finite source producing NaN (e.g. a negative logarithm) is a bug.
+                    if matches!(scalar, Scalar::F32 | Scalar::F64) {
+                        code.fills.push(quote! {
+                            assert!(
+                                out[at - 1].is_finite() || (#optional && self.#ident.is_nan()),
+                                "invalid feature {} from {}", #feat_name, self.#ident
+                            );
+                        });
+                    }
                     code.name_calls.push(quote! { out.push(#feat_name); });
                 }
                 FieldShape::Array { len, .. } => {
                     let (elem, suffix) = match generator {
                         Generator::Raw => (quote! { *v as f64 }, ""),
                         Generator::Isna => {
-                            (quote! { if v.is_finite() { 0.0 } else { 1.0 } }, "_isna")
+                            let check = (generators.len() == 1).then(|| {
+                                quote! {
+                                    assert!(!v.is_infinite(), "infinite observation {}", #name);
+                                }
+                            });
+                            (quote! { { #check f64::from(v.is_nan()) } }, "_isna")
                         }
                         _ => {
                             let written = &spec.ident;
@@ -595,6 +638,16 @@ fn lane_code(fields: &[Field], lane: Lane) -> Result<LaneCode> {
                             at += #len;
                         }
                     });
+                    if generator == Generator::Raw {
+                        code.fills.push(quote! {
+                            for (slot, value) in out[at - #width..at].iter().enumerate() {
+                                assert!(
+                                    value.is_finite() || (#optional && value.is_nan()),
+                                    "invalid feature {} slot {}: {}", #name, slot, value
+                                );
+                            }
+                        });
+                    }
                     code.name_calls.push(if let Some(names) = names {
                         quote! { for name in #names { out.push(&format!("{}{}", name, #suffix)); } }
                     } else if let Some(indices) = indices {
@@ -813,10 +866,14 @@ pub(crate) fn derive_score_block(input: DeriveInput) -> Result<TokenStream> {
 /// | `ln1p`    | `{field}_ln1p`    | `x.ln_1p()`                            |
 /// | `abs`     | `{field}_abs`     | `x.abs()` (NaN preserved)              |
 /// | `round`   | `{field}_round`   | `x.round()`                            |
-/// | `isna`    | `{field}_isna`    | `1.0` if non-finite, else `0.0`        |
+/// | `isna`    | `{field}_isna`    | `1.0` if absent, else `0.0`        |
 ///
 /// Values are pushed as `f64`. A `bool` field is widened through `u8`, so it
 /// lands as the usual 0.0/1.0 indicator.
+///
+/// A feature must be finite. `optional` allows an absent observation (NaN)
+/// to propagate. Requesting an `isna` indicator also declares the field
+/// optional. Neither declaration allows infinities or invalid arithmetic.
 ///
 /// ## Lanes
 ///
@@ -1022,9 +1079,9 @@ mod tests {
         assert!(f.contains(r#"out[at]=(self.aasf64).log2();at+=1;"#), "{ts}");
         assert!(f.contains(r#"out.push("a_log2");"#), "{ts}");
         // The bare `"a"` survives only as the Parquet column (schema + value);
-        // `"a_log2"` exists exactly once, in the name walk.
+        // The name walk pushes the suffix once. Diagnostics also use it.
         assert_eq!(f.matches(r#""a""#).count(), 2, "{ts}");
-        assert_eq!(f.matches(r#""a_log2""#).count(), 1, "{ts}");
+        assert_eq!(f.matches(r#"out.push("a_log2");"#).count(), 1, "{ts}");
     }
 
     /// `Generator::Raw`'s empty suffix must still yield the bare name, and a
@@ -1039,10 +1096,9 @@ mod tests {
         let ts = derive_score_block(di).unwrap().to_string();
         let f = flat(&ts);
         assert!(
-            f.contains(
-                "out[at]=self.xasf64;at+=1;\
-                 out[at]=if(self.xasf64).is_finite(){0.0}else{1.0};at+=1;"
-            ),
+            f.find("out[at]=self.xasf64;at+=1;").unwrap()
+                < f.find("out[at]=if(self.xasf64).is_finite(){0.0}else{1.0};at+=1;")
+                    .unwrap(),
             "{ts}"
         );
         assert!(f.contains(r#"out.push("x");out.push("x_isna");"#), "{ts}");

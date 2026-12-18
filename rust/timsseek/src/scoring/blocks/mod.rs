@@ -411,13 +411,39 @@ impl<const N: usize> BlockFixture for [f64; N] {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[should_panic(expected = "invalid feature main_score_ln1p")]
+    fn a_required_feature_cannot_be_missing_at_fit() {
+        let mut scores = primary::PrimaryScores::sample_default();
+        scores.main_score = f32::NAN;
+        scores.linear_feature_array();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid feature ms2_poisson_llr_ln1p")]
+    fn optional_input_does_not_excuse_undefined_arithmetic() {
+        let mut scores = poisson::PoissonEvidence::MISSING;
+        scores.ms2_poisson_llr = -2.0;
+        scores.linear_feature_array();
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid feature ms1_mz_errors slot 1")]
+    fn an_absent_ion_is_allowed_but_infinite_error_is_not() {
+        let mut errors = ion_errors::IonErrors::sample_default();
+        errors.ms1_mz_errors[0] = f32::NAN;
+        assert!(errors.linear_feature_array().iter().any(|v| v.is_nan()));
+        errors.ms1_mz_errors[1] = f32::INFINITY;
+        errors.linear_feature_array();
+    }
+
+    #[test]
     fn lane_membership_and_transforms_are_independent_of_array_storage() {
         use super::*;
         const SELECTED: [usize; 2] = [3, 0];
         const NAMES: [&str; 2] = ["last", "first"];
         #[derive(timsseek_macros::ScoreBlock)]
         struct Linear {
-            #[feat(raw, indices = SELECTED, names = NAMES)]
+            #[feat(raw, optional, indices = SELECTED, names = NAMES)]
             values: [f64; 4],
         }
         #[derive(timsseek_macros::ScoreBlock)]

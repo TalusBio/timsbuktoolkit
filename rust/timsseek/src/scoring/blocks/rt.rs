@@ -7,10 +7,10 @@ use timsseek_macros::ScoreBlock;
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Rt {
     pub library_rt: f32,
-    #[feat(round, linear = false)]
+    #[feat(round, linear = false, optional)]
     pub calibrated_rt_seconds: f32,
     pub obs_rt_seconds: f32,
-    #[feat(raw, abs, linear = true)]
+    #[feat(raw, abs, linear = true, optional)]
     pub calibrated_delta_rt: f32,
 }
 

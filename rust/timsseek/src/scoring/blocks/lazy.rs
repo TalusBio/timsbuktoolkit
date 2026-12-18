@@ -42,9 +42,9 @@ pub struct SecondaryLazyScores {
 /// Requires a usable fragment charge and representable +1 isotope for every peak.
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct FragmentIsotopeScores {
-    #[feat(ln1p)]
+    #[feat(ln1p, optional)]
     pub ms2_isotope_lazyscore: f32,
-    #[feat(raw)]
+    #[feat(raw, optional)]
     pub ms2_isotope_lazyscore_log_diff: f32,
 }
 
