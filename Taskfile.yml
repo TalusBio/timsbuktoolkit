@@ -122,6 +122,7 @@ tasks:
       - uv run --dev  bumpver update --minor --allow-dirty --no-commit
       - cargo b
       - uv lock
+      - uv lock --project python/timsquery_pyo3
 
   docker:
     cmds:

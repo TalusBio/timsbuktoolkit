@@ -1,45 +1,9 @@
-//! Smart index loading with automatic format detection and cloud support
-//!
-//! This module provides a unified API for loading timsTOF data from any source:
-//! local .d files, cached .idx directories, or cloud storage (S3, GCS, Azure).
-//!
-//! # Quick Start
-//!
-//! ## Automatic Loading (Detects Format)
+//! Build an in-memory index from local raw data or load a local or cloud cache.
 //!
 //! ```no_run
 //! use timsquery::serde::load_index_auto;
 //!
-//! // Works with any input - auto-detects format and location
-//! let index = load_index_auto("data.d", None).unwrap().0.into_eager().unwrap();              // Local raw
-//! let index = load_index_auto("data.d.idx", None).unwrap().0.into_eager().unwrap();          // Local cached
-//! let index = load_index_auto("s3://bucket/exp.d", None).unwrap().0.into_eager().unwrap();   // Cloud raw
-//! let index = load_index_auto("s3://bucket/exp.idx", None).unwrap().0.into_eager().unwrap(); // Cloud cached
-//! ```
-//!
-//! ## Lazy Loading (For Large Datasets)
-//!
-//! ```no_run
-//! use timsquery::serde::{load_index_auto, IndexLoadConfig, IndexedPeaksHandle};
-//! use timsquery::{TupleRange, OptionallyRestricted};
-//!
-//! // Prefer lazy loading when possible (faster initialization, less memory)
-//! let config = IndexLoadConfig {
-//!     prefer_lazy: true,
-//!     ..Default::default()
-//! };
-//!
-//! let (handle, _source) = load_index_auto("experiment.d.idx", Some(config)).unwrap();
-//!
-//! // Query directly on lazy handle (loads data on-demand)
-//! if let IndexedPeaksHandle::Lazy(lazy) = handle {
-//!     let mz_range = TupleRange::try_new(400.0, 500.0).unwrap();
-//!     let peaks: Vec<_> = lazy.query_peaks_ms1(
-//!         mz_range,
-//!         OptionallyRestricted::Unrestricted,  // No cycle restriction
-//!         OptionallyRestricted::Unrestricted,  // No IM restriction
-//!     ).collect();
-//! }
+//! let (index, source) = load_index_auto("experiment.d.idx", None).unwrap();
 //! ```
 //!
 //! ## Custom Cache Configuration
@@ -53,7 +17,7 @@
 //! };
 //!
 //! // Process raw data and cache to S3
-//! let index = load_index_auto("data.d", Some(config)).unwrap().0.into_eager().unwrap();
+//! let index = load_index_auto("data.d", Some(config)).unwrap().0;
 //! ```
 //!
 //! # Cache Workflow
@@ -117,137 +81,12 @@ use std::path::{
     PathBuf,
 };
 use timscentroid::StorageLocation;
-use timscentroid::lazy::LazyIndexedTimstofPeaks;
 use timscentroid::serialization::SerializationConfig;
 use tracing::{
     debug,
     error,
     info,
 };
-
-/// Handle to indexed peaks - can be lazy or materialized (eager)
-///
-/// This enum allows applications to work with either lazy-loaded or fully materialized
-/// index data. Lazy loading is faster to initialize and uses less memory, while eager
-/// loading provides faster queries and is required for some operations.
-#[derive(Debug, Clone)]
-pub enum IndexedPeaksHandle {
-    /// Lazy loading - queries fetch data on-demand from parquet files
-    Lazy(LazyIndexedTimstofPeaks),
-    /// Eager/materialized - all data loaded in memory
-    Eager(IndexedTimstofPeaks),
-}
-
-impl IndexedPeaksHandle {
-    /// The run's mobility-axis kind, delegating to the wrapped index.
-    pub fn mobility_kind(&self) -> &timscentroid::MobilityKind {
-        match self {
-            Self::Eager(e) => e.mobility_kind(),
-            Self::Lazy(l) => l.mobility_kind(),
-        }
-    }
-
-    /// Materialize to eager if needed (no-op if already eager)
-    ///
-    /// This loads all parquet data into memory if the handle is lazy.
-    pub fn into_eager(self) -> Result<IndexedTimstofPeaks, crate::errors::DataReadingError> {
-        match self {
-            Self::Eager(peaks) => Ok(peaks),
-            Self::Lazy(_lazy) => {
-                // Materialize: load all data from parquet files into memory
-                // We need to get the storage location from lazy and reload as eager
-                info!("Materializing lazy index to eager (loading all data into memory)");
-
-                // TODO: Implement lazy -> eager materialization
-                // The lazy type needs to expose its storage location so we can reload as eager
-                Err(crate::errors::DataReadingError::UnsupportedDataError(
-                    crate::errors::UnsupportedDataError::LazyMaterializationUnsupported,
-                ))
-            }
-        }
-    }
-
-    /// Try to convert to lazy loading
-    ///
-    /// If already lazy, returns self unchanged. If eager, saves to cache and reloads as lazy.
-    /// Returns error if caching is disabled or save/load fails.
-    ///
-    /// # Arguments
-    /// * `cache_location` - Where to save the cache (must not be Disabled)
-    /// * `serialization_config` - Configuration for saving (if needed)
-    ///
-    /// # Example
-    /// ```no_run
-    /// use timsquery::serde::{load_index_auto, CacheLocation};
-    /// use timscentroid::serialization::SerializationConfig;
-    ///
-    /// let (handle, _source) = load_index_auto("data.d", None).unwrap();
-    /// let lazy = handle.try_into_lazy(
-    ///     CacheLocation::Local("/tmp/cache".into()),
-    ///     SerializationConfig::default()
-    /// ).unwrap();
-    /// ```
-    pub fn try_into_lazy(
-        self,
-        cache_location: CacheLocation,
-        serialization_config: SerializationConfig,
-    ) -> Result<LazyIndexedTimstofPeaks, crate::errors::DataReadingError> {
-        match self {
-            Self::Lazy(lazy) => Ok(lazy),
-            Self::Eager(eager) => {
-                if matches!(cache_location, CacheLocation::Disabled) {
-                    return Err(crate::errors::DataReadingError::UnsupportedDataError(
-                        crate::errors::UnsupportedDataError::CacheDisabled,
-                    ));
-                }
-
-                let cache_url_repr = match &cache_location {
-                    CacheLocation::Url(u) => u.clone(),
-                    CacheLocation::Local(p) => p.display().to_string(),
-                    CacheLocation::Auto | CacheLocation::Disabled => String::new(),
-                };
-                let storage_location = match cache_location.to_storage_location() {
-                    Some(Ok(loc)) => loc,
-                    Some(Err(_)) | None => {
-                        return Err(crate::errors::DataReadingError::UnsupportedDataError(
-                            crate::errors::UnsupportedDataError::InvalidCacheUrl {
-                                url: cache_url_repr,
-                            },
-                        ));
-                    }
-                };
-
-                info!("Saving eager index to cache for lazy loading");
-                eager
-                    .save_to_storage(storage_location.clone(), serialization_config)
-                    .map_err(crate::errors::DataReadingError::SerializationError)?;
-
-                info!("Loading saved index as lazy");
-                LazyIndexedTimstofPeaks::load_from_storage(storage_location)
-                    .map_err(crate::errors::DataReadingError::SerializationError)
-            }
-        }
-    }
-
-    /// Check if this handle is lazy
-    pub fn is_lazy(&self) -> bool {
-        matches!(self, Self::Lazy(_))
-    }
-
-    /// Check if this handle is eager
-    pub fn is_eager(&self) -> bool {
-        matches!(self, Self::Eager(_))
-    }
-
-    pub fn ms1_cycle_mapping(
-        &self,
-    ) -> &timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex> {
-        match self {
-            Self::Lazy(lazy) => &lazy.ms1_metadata().cycle_to_rt_ms,
-            Self::Eager(eager) => eager.ms1_cycle_mapping(),
-        }
-    }
-}
 
 /// Configuration for smart index loading
 #[derive(Debug, Clone)]
@@ -261,12 +100,6 @@ pub struct IndexLoadConfig {
     /// Serialization configuration
     pub serialization_config: SerializationConfig,
 
-    /// Prefer lazy loading when possible (default: false)
-    ///
-    /// When true, cached indexes will be loaded lazily for faster initialization
-    /// and lower memory usage. Raw .d files still require eager loading.
-    pub prefer_lazy: bool,
-
     /// Allow writing cache if missing (default: true)
     pub write_missing_cache: bool,
 }
@@ -277,7 +110,6 @@ impl Default for IndexLoadConfig {
             cache_location: CacheLocation::Auto,
             centroiding_config: None,
             serialization_config: SerializationConfig::default(),
-            prefer_lazy: false,
             write_missing_cache: true,
         }
     }
@@ -669,58 +501,14 @@ fn sniff_cached_index(location: &str) -> Result<bool, crate::errors::DataReading
     }
 }
 
-/// Smart index loader - auto-detects input type and loads appropriately
-///
-/// This is the unified entry point for loading indexed peaks from any source.
-/// It automatically detects:
-/// - Local vs cloud storage (by checking for "://" in path)
-/// - Raw .d files vs cached .idx files (by sniffing directory contents)
-/// - Whether to load lazily or eagerly (based on config)
-///
-/// # Format Detection
-///
-/// The function intelligently detects the input format by:
-/// 1. Checking for cached index: Looks for `metadata.json` file
-/// 2. Checking for raw data: Looks for `analysis.tdf` and `analysis.tdf_bin` files
-/// 3. Falling back to path-based heuristics for cloud URLs
-///
-/// This is more robust than just checking file extensions, especially for
-/// cloud URLs where paths may not follow standard naming conventions.
-///
-/// # Arguments
-///
-/// * `path_or_url` - Can be:
-///   - "/path/to/experiment.d" - Local raw data
-///   - "/path/to/experiment.d.idx" - Local cached index
-///   - "s3://bucket/experiment.d" - Cloud raw data
-///   - "s3://bucket/experiment.idx" - Cloud cached index
-///   - Any directory containing the appropriate files (extension-agnostic)
-/// * `config` - Optional configuration (uses defaults if None)
-///
-/// # Returns
-///
-/// `IndexedPeaksHandle` - Either lazy or eager depending on config and input type
-///
-/// # Examples
-///
-/// ```no_run
-/// use timsquery::serde::load_index_auto;
-///
-/// // Simple usage - auto-detects everything
-/// let index = load_index_auto("data.d", None).unwrap().0.into_eager().unwrap();
-///
-/// // Load from cloud (works without .idx extension if metadata.json exists)
-/// let index = load_index_auto("s3://bucket/my_experiment", None).unwrap().0.into_eager().unwrap();
-///
-/// // Prefer lazy loading
-/// use timsquery::serde::IndexLoadConfig;
-/// let config = IndexLoadConfig { prefer_lazy: true, ..Default::default() };
-/// let (handle, _source) = load_index_auto("data.d.idx", Some(config)).unwrap();
-/// ```
+/// Load the entire index and report its source. Recognizes saved indexes
+/// by their metadata, including cloud URLs with no `.idx` suffix. Raw input
+/// must be local. The optional configuration controls raw processing and
+/// cache creation. Opening an existing index leaves its contents unchanged.
 pub fn load_index_auto(
     path_or_url: impl AsRef<str>,
     config: Option<IndexLoadConfig>,
-) -> Result<(IndexedPeaksHandle, IndexSource), crate::errors::DataReadingError> {
+) -> Result<(IndexedTimstofPeaks, IndexSource), crate::errors::DataReadingError> {
     let input = path_or_url.as_ref();
     let config = config.unwrap_or_default();
 
@@ -772,51 +560,23 @@ pub fn load_index_auto(
         ));
     }
 
-    match (is_cached, config.prefer_lazy) {
-        (true, true) => {
-            // Cached index + prefer lazy = load lazy
-            info!("Loading as lazy (cached index)");
-            let location = if is_cloud {
-                StorageLocation::from_url(input).map_err(|e| {
-                    crate::errors::DataReadingError::SerializationError(
-                        timscentroid::serialization::SerializationError::UrlParse(e),
-                    )
-                })?
-            } else {
-                StorageLocation::from_path(input)
-            };
-            let lazy = LazyIndexedTimstofPeaks::load_from_storage(location)
-                .map_err(crate::errors::DataReadingError::SerializationError)?;
-            Ok((IndexedPeaksHandle::Lazy(lazy), IndexSource::CachedIdx))
-        }
-        (true, false) => {
-            // Cached index + prefer eager = load eager
-            info!("Loading as eager (cached index)");
-            let eager = if is_cloud {
-                TimsIndexReader::from_cache_url(input)?
-            } else {
-                TimsIndexReader::from_cache_path(input)?
-            };
-            Ok((IndexedPeaksHandle::Eager(eager), IndexSource::CachedIdx))
-        }
-        (false, _) => {
-            // Raw file/dir - need to centroid/index (always eager)
-            info!("Loading as eager (raw input - requires centroiding)");
-
-            let mut reader = TimsIndexReader::new()
-                .with_cache_location(config.cache_location)
-                .with_write_missing_cache(config.write_missing_cache)
-                .with_serialization_config(config.serialization_config);
-
-            if let Some(centroid_cfg) = config.centroiding_config {
-                reader = reader.with_centroiding_config(centroid_cfg);
-            }
-
-            // Raw always returns eager (can't lazy-load raw -- needs centroiding).
-            let (eager, source) = reader.read_index(input)?;
-            Ok((IndexedPeaksHandle::Eager(eager), source))
-        }
+    if is_cached {
+        let index = if is_cloud {
+            TimsIndexReader::from_cache_url(input)?
+        } else {
+            TimsIndexReader::from_cache_path(input)?
+        };
+        return Ok((index, IndexSource::CachedIdx));
     }
+
+    let mut reader = TimsIndexReader::new()
+        .with_cache_location(config.cache_location)
+        .with_write_missing_cache(config.write_missing_cache)
+        .with_serialization_config(config.serialization_config);
+    if let Some(centroid_cfg) = config.centroiding_config {
+        reader = reader.with_centroiding_config(centroid_cfg);
+    }
+    reader.read_index(input)
 }
 
 // ---------------------------------------------------------------------------

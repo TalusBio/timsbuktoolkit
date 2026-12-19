@@ -9,12 +9,14 @@ use std::path::{
     PathBuf,
 };
 use std::sync::Arc;
-use timsquery::OwnedTarget;
 use timsquery::ion::IonAnnot;
 use timsquery::models::FlatIdx;
 use timsquery::models::tolerance::Tolerance;
-use timsquery::serde::IndexedPeaksHandle;
 use timsquery::traits::Target;
+use timsquery::{
+    IndexedTimstofPeaks,
+    OwnedTarget,
+};
 use timsseek::data_sources::reference_library::ScoredIdentity;
 use timsseek::{
     ExpectedIntensities,
@@ -123,7 +125,7 @@ impl FileLoader {
     pub fn load_raw_data_from_location(
         &self,
         location: &str,
-    ) -> Result<Arc<IndexedPeaksHandle>, ViewerError> {
+    ) -> Result<Arc<IndexedTimstofPeaks>, ViewerError> {
         FileService::load_raw_data_from_location(location)
     }
 

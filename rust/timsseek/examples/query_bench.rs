@@ -37,10 +37,7 @@ use timsquery::models::aggregators::{
     SpectralCollector,
 };
 use timsquery::models::tolerance::Tolerance;
-use timsquery::serde::{
-    IndexedPeaksHandle,
-    load_index_auto,
-};
+use timsquery::serde::load_index_auto;
 use timsquery::traits::queriable_data::{
     PeakAddable,
     QueriableData,
@@ -86,11 +83,7 @@ fn main() {
 
     eprintln!("Loading index from {dotd}...");
     let t0 = Instant::now();
-    let (handle, _source) = load_index_auto(&dotd, None).expect("load index");
-    let index = match handle {
-        IndexedPeaksHandle::Eager(eager) => eager,
-        IndexedPeaksHandle::Lazy(_) => panic!("lazy index not supported by this bench"),
-    };
+    let (index, _source) = load_index_auto(&dotd, None).expect("load index");
     eprintln!("  index ready in {:?}", t0.elapsed());
 
     let index = if bucket_size > 0 {

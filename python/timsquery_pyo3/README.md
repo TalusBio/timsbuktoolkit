@@ -169,17 +169,12 @@ tol = tol.with_mobility(tq.PyMobilityTolerance.absolute(0.05, 0.05))
 tol = tol.with_quad(tq.PyQuadTolerance.absolute(0.2, 0.2))
 ```
 
-## Lazy vs eager loading
+## Loading a saved index
 
-```python
-# Eager (default): loads entire index into memory -- faster queries
-index = tq.PyTimsIndex("experiment.d")
-
-# Lazy: loads from cached .idx on demand -- faster startup, lower memory
-index = tq.PyTimsIndex("experiment.d.idx", prefer_lazy=True)
-
-index.is_lazy  # bool
-```
+`tq.PyTimsIndex("experiment.d.idx")` reads all peak data into memory once.
+Reuse this index across queries. Iterators share its storage.
+When migrating, remove the `prefer_lazy` argument and any `is_lazy` checks.
+Existing caches still work.
 
 ## RT / cycle mapping
 

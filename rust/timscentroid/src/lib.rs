@@ -4,7 +4,6 @@ pub mod dimension;
 pub mod geometry;
 pub mod indexing;
 pub mod instrumentation;
-pub mod lazy;
 pub mod reader;
 pub mod rt_mapping;
 pub mod serialization;

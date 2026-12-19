@@ -67,11 +67,9 @@ use crate::models::aggregators::spectrum_agg::{
 };
 use crate::models::aggregators::{
     ChromatogramCollector,
-    MzMobilityStatsCollector,
     PointIntensityAggregator,
     SpectralCollector,
 };
-use crate::serde::IndexedPeaksHandle;
 use crate::traits::queriable_data::HasQueryData;
 use crate::traits::{
     PeakAddable,
@@ -331,17 +329,17 @@ impl<FH: KeyLike, V: PeakAddable<MS1CycleIndex> + PeakAddable<WindowCycleIndex>>
     QueriableData<SpectralCollector<FH, V>> for IndexedTimstofPeaks
 {
     fn add_query(&self, aggregator: &mut SpectralCollector<FH, V>, tolerance: &PeakTolerance) {
-        add_eager_spectral_query(self, aggregator, tolerance, |_, _, _| {});
+        add_spectral_query(self, aggregator, tolerance, |_, _, _| {});
     }
 }
 
 impl<FH: KeyLike> QueriableData<ObservedSpectrum<'_, FH>> for IndexedTimstofPeaks {
     fn add_query(&self, query: &mut ObservedSpectrum<'_, FH>, tolerance: &PeakTolerance) {
-        add_eager_spectral_query(self, query.spectrum, tolerance, &mut *query.observe_peak);
+        add_spectral_query(self, query.spectrum, tolerance, &mut *query.observe_peak);
     }
 }
 
-fn add_eager_spectral_query<
+fn add_spectral_query<
     FH: KeyLike,
     V: PeakAddable<MS1CycleIndex> + PeakAddable<WindowCycleIndex>,
 >(
@@ -402,221 +400,6 @@ fn ms1_to_ms2_cycle_range(
             .unwrap(),
         ),
         Unrestricted => Unrestricted,
-    }
-}
-
-impl<FH: KeyLike> QueriableData<ChromatogramCollector<FH, f32>> for IndexedPeaksHandle {
-    fn add_query(
-        &self,
-        aggregator: &mut ChromatogramCollector<FH, f32>,
-        tolerance: &PeakTolerance,
-    ) {
-        match self {
-            IndexedPeaksHandle::Eager(eager) => {
-                // Delegate to existing implementation
-                eager.add_query(aggregator, tolerance)
-            }
-            IndexedPeaksHandle::Lazy(lazy) => {
-                // Use QueryRanges to compute common tolerances, then convert to u32 for lazy API
-                let ranges = QueryRanges::from_query_data(
-                    aggregator,
-                    tolerance,
-                    lazy.mobility_kind(),
-                    |rt| lazy.rt_ms_to_cycle_index(rt),
-                );
-
-                // Convert MS1CycleIndex ranges to u32 for lazy API
-                let cycle_range_u32 = match ranges.ms1_cycle_range {
-                    Restricted(x) => Restricted(
-                        TupleRange::try_new(x.start().as_u32(), x.end().as_u32()).unwrap(),
-                    ),
-                    Unrestricted => Unrestricted,
-                };
-
-                // TODO: The queries can happen in parallel since they are independent
-                // And the lazy index can handle concurrent requests safely.
-                // The eager implementation does not because it is usually used in already parallel contexts.
-                // (other 10 queries running in parallel..)
-
-                // See the eager impl above: local counters avoid the
-                // `iter_mut_*` mutable-borrow conflict, written back at end.
-                let mut local_ms1_peaks: u64 = 0;
-                let mut local_ms2_peaks: u64 = 0;
-                let mut local_quads: u32 = 0;
-
-                // Query MS1 precursors
-                aggregator
-                    .iter_mut_precursors()
-                    .for_each(|((_idx, mz), mut chr)| {
-                        let mz_range = tolerance.ms1.mz_range_f32(*mz as f32);
-                        lazy.query_peaks_ms1(mz_range, cycle_range_u32, ranges.im_range)
-                            .for_each(|peak| {
-                                chr.add_at_index(peak.cycle_index.as_u32(), peak.intensity);
-                                local_ms1_peaks += 1;
-                            });
-                    });
-
-                // Query MS2 fragments
-                // LazyIndexedTimstofPeaks::query_peaks_ms2 already handles precursor filtering
-                aggregator
-                    .iter_mut_fragments()
-                    .for_each(|((_idx, mz), mut chr)| {
-                        let mz_range = tolerance.ms2.mz_range_f32(*mz as f32);
-                        let results = lazy.query_peaks_ms2(
-                            ranges.quad_range,
-                            mz_range,
-                            cycle_range_u32,
-                            ranges.im_range,
-                        );
-
-                        // Iterate through all matching window groups and their peaks
-                        for (_isolation_scheme, peaks) in results {
-                            local_quads += 1;
-                            for peak in peaks {
-                                chr.add_at_index(peak.cycle_index.as_u32(), peak.intensity);
-                                local_ms2_peaks += 1;
-                            }
-                        }
-                    });
-
-                aggregator.n_precursor_peaks_added = aggregator
-                    .n_precursor_peaks_added
-                    .saturating_add(local_ms1_peaks);
-                aggregator.n_fragment_peaks_added = aggregator
-                    .n_fragment_peaks_added
-                    .saturating_add(local_ms2_peaks);
-                aggregator.n_quad_windows_matched = aggregator
-                    .n_quad_windows_matched
-                    .saturating_add(local_quads);
-            }
-        }
-    }
-}
-
-impl<FH: KeyLike> QueriableData<SpectralCollector<FH, f32>> for IndexedPeaksHandle {
-    fn add_query(&self, aggregator: &mut SpectralCollector<FH, f32>, tolerance: &PeakTolerance) {
-        match self {
-            IndexedPeaksHandle::Eager(eager) => eager.add_query(aggregator, tolerance),
-            IndexedPeaksHandle::Lazy(lazy) => {
-                let ranges = QueryRanges::from_query_data(
-                    aggregator,
-                    tolerance,
-                    lazy.mobility_kind(),
-                    |rt| lazy.rt_ms_to_cycle_index(rt),
-                );
-
-                let cycle_range_u32 = match ranges.ms1_cycle_range {
-                    Restricted(x) => Restricted(
-                        TupleRange::try_new(x.start().as_u32(), x.end().as_u32()).unwrap(),
-                    ),
-                    Unrestricted => Unrestricted,
-                };
-
-                aggregator
-                    .iter_mut_precursors()
-                    .for_each(|((_idx, mz), ion)| {
-                        let mz_range = tolerance.ms1.mz_range_f32(mz as f32);
-                        lazy.query_peaks_ms1(mz_range, cycle_range_u32, ranges.im_range)
-                            .for_each(|peak| {
-                                *ion += peak.intensity;
-                            });
-                    });
-
-                aggregator
-                    .iter_mut_fragments()
-                    .for_each(|((_idx, mz), ion)| {
-                        let mz_range = tolerance.ms2.mz_range_f32(*mz as f32);
-                        let results = lazy.query_peaks_ms2(
-                            ranges.quad_range,
-                            mz_range,
-                            cycle_range_u32,
-                            ranges.im_range,
-                        );
-                        for (_isolation_scheme, peaks) in results {
-                            for peak in peaks {
-                                *ion += peak.intensity;
-                            }
-                        }
-                    });
-            }
-        }
-    }
-}
-
-impl<FH: KeyLike> QueriableData<SpectralCollector<FH, MzMobilityStatsCollector>>
-    for IndexedPeaksHandle
-{
-    fn add_query(
-        &self,
-        aggregator: &mut SpectralCollector<FH, MzMobilityStatsCollector>,
-        tolerance: &PeakTolerance,
-    ) {
-        add_indexed_spectral_query(self, aggregator, tolerance, |_, _, _| {});
-    }
-}
-
-impl<FH: KeyLike> QueriableData<ObservedSpectrum<'_, FH>> for IndexedPeaksHandle {
-    fn add_query(&self, query: &mut ObservedSpectrum<'_, FH>, tolerance: &PeakTolerance) {
-        add_indexed_spectral_query(self, query.spectrum, tolerance, &mut *query.observe_peak);
-    }
-}
-
-fn add_indexed_spectral_query<FH: KeyLike>(
-    index: &IndexedPeaksHandle,
-    aggregator: &mut SpectralCollector<FH, MzMobilityStatsCollector>,
-    tolerance: &PeakTolerance,
-    mut observe_peak: impl FnMut(MsLevel, f64, f32),
-) {
-    match index {
-        IndexedPeaksHandle::Eager(eager) => {
-            add_eager_spectral_query(eager, aggregator, tolerance, observe_peak)
-        }
-        IndexedPeaksHandle::Lazy(lazy) => {
-            let ranges =
-                QueryRanges::from_query_data(aggregator, tolerance, lazy.mobility_kind(), |rt| {
-                    lazy.rt_ms_to_cycle_index(rt)
-                });
-
-            let cycle_range_u32 = match ranges.ms1_cycle_range {
-                Restricted(x) => {
-                    Restricted(TupleRange::try_new(x.start().as_u32(), x.end().as_u32()).unwrap())
-                }
-                Unrestricted => Unrestricted,
-            };
-
-            aggregator
-                .iter_mut_precursors()
-                .for_each(|((label, mz), ion)| {
-                    let mz_range = tolerance.ms1.mz_range_f32(mz as f32);
-                    lazy.query_peaks_ms1(mz_range, cycle_range_u32, ranges.im_range)
-                        .for_each(|peak| {
-                            *ion += peak;
-                            if label >= 0 && peak.intensity > 0.0 {
-                                observe_peak(MsLevel::Ms1, mz, peak.mz);
-                            }
-                        });
-                });
-
-            aggregator
-                .iter_mut_fragments()
-                .for_each(|((_idx, mz), ion)| {
-                    let mz_range = tolerance.ms2.mz_range_f32(*mz as f32);
-                    let results = lazy.query_peaks_ms2(
-                        ranges.quad_range,
-                        mz_range,
-                        cycle_range_u32,
-                        ranges.im_range,
-                    );
-                    for (_isolation_scheme, peaks) in results {
-                        for peak in peaks {
-                            *ion += peak;
-                            if peak.intensity > 0.0 {
-                                observe_peak(MsLevel::Ms2, *mz, peak.mz);
-                            }
-                        }
-                    }
-                });
-        }
     }
 }
 
@@ -771,6 +554,7 @@ mod mobility_gate_tests {
 #[cfg(test)]
 mod mz_tolerance_tests {
     use super::*;
+    use crate::models::aggregators::MzMobilityStatsCollector;
     use crate::models::tolerance::{
         MzTolerance,
         RtTolerance,
@@ -815,7 +599,7 @@ mod mz_tolerance_tests {
         );
         let isolation =
             QuadrupoleIsolationScheme::from_xxyy([(450.0, 550.0, 0.5, 1.5)].into_iter());
-        let eager = IndexedTimstofPeaks::from_parts(ms1, vec![(isolation, ms2)]);
+        let built = IndexedTimstofPeaks::from_parts(ms1, vec![(isolation, ms2)]);
         let source = OwnedTarget::<usize>::builder()
             .id(1)
             .mobility_ook0(1.0)
@@ -829,7 +613,7 @@ mod mz_tolerance_tests {
         let rt = ResolvedRt::from_mapping(
             RtSelection::FullRun,
             &RtTolerance::Unrestricted,
-            eager.ms1_cycle_mapping(),
+            built.ms1_cycle_mapping(),
         )
         .unwrap();
         let query = ExtractionQuery::new(&source, rt);
@@ -839,21 +623,18 @@ mod mz_tolerance_tests {
             ..PeakTolerance::default()
         };
 
-        let mut point = PointIntensityAggregator::new(&query);
-        eager.add_query(&mut point, &tolerance);
-        assert_eq!(point.intensity, 13.0);
-
         let cache = tempfile::tempdir().unwrap();
-        let lazy = IndexedPeaksHandle::Eager(eager.clone())
-            .try_into_lazy(
-                crate::serde::CacheLocation::Local(cache.path().join("index")),
-                timscentroid::serialization::SerializationConfig::default(),
-            )
-            .unwrap();
-        for index in [
-            IndexedPeaksHandle::Eager(eager),
-            IndexedPeaksHandle::Lazy(lazy),
-        ] {
+        let path = cache.path().join("index");
+        built.save_to_directory(&path).unwrap();
+        let (cached, origin) = crate::serde::load_index_auto(path.to_str().unwrap(), None).unwrap();
+        assert_eq!(origin, crate::serde::IndexSource::CachedIdx);
+        // No subsequent query should need the backing files.
+        cache.close().unwrap();
+        for index in [&built, &cached] {
+            let mut point = PointIntensityAggregator::new(&query);
+            index.add_query(&mut point, &tolerance);
+            assert_eq!(point.intensity, 13.0);
+
             let mut chrom =
                 ChromatogramCollector::<usize, f32>::new(&query, index.ms1_cycle_mapping())
                     .unwrap();

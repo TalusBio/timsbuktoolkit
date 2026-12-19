@@ -107,15 +107,3 @@ impl MappableRTCycles for timscentroid::IndexedTimstofPeaks {
         self.mobility_kind()
     }
 }
-
-impl MappableRTCycles for timsquery::serde::IndexedPeaksHandle {
-    fn ms1_cycle_mapping(
-        &self,
-    ) -> &timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex> {
-        self.ms1_cycle_mapping()
-    }
-
-    fn mobility_kind(&self) -> &timscentroid::MobilityKind {
-        self.mobility_kind()
-    }
-}

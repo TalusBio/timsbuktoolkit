@@ -3,7 +3,6 @@ pub mod base;
 pub mod capabilities;
 pub mod extraction_query;
 pub mod indexed_data;
-mod lazy;
 pub mod precursor_filter;
 pub mod query_handle;
 pub mod retention_time;
