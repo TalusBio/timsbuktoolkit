@@ -70,6 +70,7 @@ use crate::models::aggregators::{
     PointIntensityAggregator,
     SpectralCollector,
 };
+use crate::models::tolerance::MzTolerance;
 use crate::traits::queriable_data::HasQueryData;
 use crate::traits::{
     PeakAddable,
@@ -81,6 +82,10 @@ use crate::{
     PeakTolerance,
 };
 use half::f16;
+use timscentroid::indexing::{
+    IndexedPeak,
+    IndexedPeakGroup,
+};
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
@@ -94,6 +99,7 @@ use timscentroid::utils::TupleRange;
 use timscentroid::{
     IndexedTimstofPeaks,
     MobilityKind,
+    QuadrupoleIsolationScheme,
 };
 
 /// Encapsulates the query ranges computed from an elution group and tolerance.
@@ -101,6 +107,7 @@ use timscentroid::{
 /// This struct centralizes the tolerance-to-range conversion logic that's used
 /// across all aggregator implementations, reducing code duplication.
 struct QueryRanges {
+    ms2_mz: MzTolerance,
     quad_range: TupleRange<f32>,
     im_range: OptionallyRestricted<TupleRange<f16>>,
     ms1_cycle_range: OptionallyRestricted<TupleRange<MS1CycleIndex>>,
@@ -159,6 +166,7 @@ impl QueryRanges {
         let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
 
         Self {
+            ms2_mz: tolerance.ms2,
             quad_range,
             im_range,
             ms1_cycle_range,
@@ -166,14 +174,32 @@ impl QueryRanges {
         }
     }
 
+    /// Visit every matching isolation group once, in index order, even if no
+    /// fragment peaks match. The collector can initialize window-local state
+    /// on entry and finalize it before returning, including for the last group.
+    fn for_each_ms2_window(
+        &self,
+        index: &IndexedTimstofPeaks,
+        mut visit: impl FnMut(&QuadrupoleIsolationScheme, FragmentScan<'_>),
+    ) {
+        for (geometry, peaks) in index.filter_precursor_ranges(self.quad_range, self.im_range) {
+            let scan = FragmentScan {
+                peaks,
+                mz: self.ms2_mz,
+                cycles: self.ms2_cycle_range,
+                mobility: self.constrain_im_for_quadrupole(geometry),
+            };
+            visit(geometry, scan);
+        }
+    }
+
     /// Constrain the IM range based on quadrupole isolation geometry.
     ///
     /// For MS2 queries, the ion mobility range must be further constrained to the
     /// intersection of the original IM tolerance and the quadrupole isolation window.
-    /// This is the repeated pattern in all MS2 query implementations.
     fn constrain_im_for_quadrupole(
         &self,
-        quad_info: &timscentroid::geometry::QuadrupoleIsolationScheme,
+        quad_info: &QuadrupoleIsolationScheme,
     ) -> OptionallyRestricted<TupleRange<f16>> {
         self.im_range.map(|x| {
             let tmp = quad_info.intersects_ranges(
@@ -186,6 +212,25 @@ impl QueryRanges {
                 .try_into()
                 .unwrap()
         })
+    }
+}
+
+/// Fragment lookup within one isolation group, using its clipped mobility range.
+struct FragmentScan<'a> {
+    peaks: &'a IndexedPeakGroup<WindowCycleIndex>,
+    mz: MzTolerance,
+    cycles: OptionallyRestricted<TupleRange<WindowCycleIndex>>,
+    mobility: OptionallyRestricted<TupleRange<f16>>,
+}
+
+impl FragmentScan<'_> {
+    fn for_each_peak(&self, mz: f64, add: impl FnMut(&IndexedPeak<WindowCycleIndex>)) {
+        self.peaks.for_each_peak(
+            self.mz.mz_range_f32(mz as f32),
+            self.cycles,
+            self.mobility,
+            add,
+        );
     }
 }
 
@@ -209,16 +254,13 @@ impl<FH: KeyLike> QueriableData<PointIntensityAggregator<FH>> for IndexedTimstof
             });
         });
 
-        self.filter_precursor_ranges(ranges.quad_range, ranges.im_range)
-            .for_each(|(quad_info, peaks)| {
-                let constrained_im = ranges.constrain_im_for_quadrupole(quad_info);
-                frag_mzs.iter().for_each(|&mz| {
-                    let mz_range = tolerance.ms2.mz_range_f32(mz as f32);
-                    peaks.for_each_peak(mz_range, ranges.ms2_cycle_range, constrained_im, |peak| {
-                        aggregator.intensity += peak.intensity as f64;
-                    });
+        ranges.for_each_ms2_window(self, |_, scan| {
+            for &mz in &frag_mzs {
+                scan.for_each_peak(mz, |peak| {
+                    aggregator.intensity += peak.intensity as f64;
                 });
-            })
+            }
+        });
     }
 }
 
@@ -250,29 +292,15 @@ impl<FH: KeyLike> QueriableData<ChromatogramCollector<FH, f32>> for IndexedTimst
                 });
             });
 
-        self.filter_precursor_ranges(ranges.quad_range, ranges.im_range)
-            .for_each(|(quad_info, peaks)| {
-                local_quads += 1;
-                let constrained_im = ranges.constrain_im_for_quadrupole(quad_info);
-                aggregator
-                    .iter_mut_fragments()
-                    .for_each(|((_idx, mz), mut chr)| {
-                        // there is a bit of repeated work here ...
-                        // calculating the mz range for each quad instead of once per ion ...
-                        // TODO: fix later ...
-
-                        let mz_range = tolerance.ms2.mz_range_f32(*mz as f32);
-                        peaks.for_each_peak(
-                            mz_range,
-                            ranges.ms2_cycle_range,
-                            constrained_im,
-                            |x| {
-                                chr.add_at_index(x.cycle_index.as_u32(), x.intensity);
-                                local_ms2_peaks += 1;
-                            },
-                        );
-                    });
-            });
+        ranges.for_each_ms2_window(self, |_, scan| {
+            local_quads += 1;
+            for ((_, mz), mut chr) in aggregator.iter_mut_fragments() {
+                scan.for_each_peak(*mz, |peak| {
+                    chr.add_at_index(peak.cycle_index.as_u32(), peak.intensity);
+                    local_ms2_peaks += 1;
+                });
+            }
+        });
 
         aggregator.n_precursor_peaks_added = aggregator
             .n_precursor_peaks_added
@@ -302,26 +330,11 @@ impl<FH: KeyLike> QueriableData<SpectralCollector<FH, f32>> for IndexedTimstofPe
                 });
             });
 
-        self.filter_precursor_ranges(ranges.quad_range, ranges.im_range)
-            .for_each(|(quad_info, peaks)| {
-                let constrained_im = ranges.constrain_im_for_quadrupole(quad_info);
-                aggregator
-                    .iter_mut_fragments()
-                    .for_each(|((_idx, mz), ion)| {
-                        // There is a bit of repeated work here ...
-                        // calculating the mz range for each quad instead of once per ion ...
-                        // TODO: Fix later ...
-                        let mz_range = tolerance.ms2.mz_range_f32(*mz as f32);
-                        peaks.for_each_peak(
-                            mz_range,
-                            ranges.ms2_cycle_range,
-                            constrained_im,
-                            |x| {
-                                *ion += x.intensity;
-                            },
-                        );
-                    });
-            });
+        ranges.for_each_ms2_window(self, |_, scan| {
+            for ((_, mz), ion) in aggregator.iter_mut_fragments() {
+                scan.for_each_peak(*mz, |peak| *ion += peak.intensity);
+            }
+        });
     }
 }
 
@@ -364,25 +377,16 @@ fn add_spectral_query<
             });
         });
 
-    index
-        .filter_precursor_ranges(ranges.quad_range, ranges.im_range)
-        .for_each(|(quad_info, peaks)| {
-            let constrained_im = ranges.constrain_im_for_quadrupole(quad_info);
-            aggregator
-                .iter_mut_fragments()
-                .for_each(|((_idx, mz), ion)| {
-                    // There is a bit of repeated work here ...
-                    // calculating the mz range for each quad instead of once per ion ...
-                    // TODO: Fix later ...
-                    let mz_range = tolerance.ms2.mz_range_f32(*mz as f32);
-                    peaks.for_each_peak(mz_range, ranges.ms2_cycle_range, constrained_im, |x| {
-                        *ion += *x;
-                        if x.intensity > 0.0 {
-                            observe_peak(MsLevel::Ms2, *mz, x.mz);
-                        }
-                    });
-                });
-        });
+    ranges.for_each_ms2_window(index, |_, scan| {
+        for ((_, mz), ion) in aggregator.iter_mut_fragments() {
+            scan.for_each_peak(*mz, |peak| {
+                *ion += *peak;
+                if peak.intensity > 0.0 {
+                    observe_peak(MsLevel::Ms2, *mz, peak.mz);
+                }
+            });
+        }
+    });
 }
 
 fn ms1_to_ms2_cycle_range(
@@ -555,20 +559,12 @@ mod mobility_gate_tests {
 mod mz_tolerance_tests {
     use super::*;
     use crate::models::aggregators::MzMobilityStatsCollector;
-    use crate::models::tolerance::{
-        MzTolerance,
-        RtTolerance,
-    };
+    use crate::models::tolerance::RtTolerance;
     use crate::{
         ExtractionQuery,
         OwnedTarget,
         ResolvedRt,
         RtSelection,
-    };
-    use timscentroid::geometry::QuadrupoleIsolationScheme;
-    use timscentroid::indexing::{
-        IndexedPeak,
-        IndexedPeakGroup,
     };
     use timscentroid::rt_mapping::CycleToRTMapping;
 
@@ -579,6 +575,85 @@ mod mz_tolerance_tests {
             mobility_ook0: f16::from_f32(1.0),
             cycle_index: T::new(1),
         }
+    }
+
+    #[test]
+    fn overlapping_windows_count_once_each_even_without_matching_fragments() {
+        let (ms1, _) = IndexedPeakGroup::testing_new(
+            vec![peak::<MS1CycleIndex>(500.0, 1.0)],
+            CycleToRTMapping::new(vec![0, 1000, 2000]),
+            4,
+        );
+        let group = |low: f64, mz: f32, intensity: f32| {
+            let scheme =
+                QuadrupoleIsolationScheme::from_xxyy([(low, low + 10.0, 0.99, 1.01)].into_iter());
+            // Inside the target mobility tolerance but outside the isolation window.
+            let mut outside = peak::<WindowCycleIndex>(300.0, 128.0);
+            outside.mobility_ook0 = f16::from_f32(1.02);
+            let (peaks, _) = IndexedPeakGroup::testing_new(
+                vec![peak(mz, intensity), outside],
+                CycleToRTMapping::new(vec![0, 1000, 2000]),
+                4,
+            );
+            (scheme, peaks)
+        };
+        let index = IndexedTimstofPeaks::from_parts(
+            ms1,
+            vec![
+                group(495.0, 300.0, 2.0),
+                group(520.0, 300.0, 4.0), // outside the precursor window
+                group(496.0, 350.0, 8.0), // no matching fragment
+                group(497.0, 300.0, 16.0),
+            ],
+        );
+        let source = OwnedTarget::<usize>::builder()
+            .id(1)
+            .mobility_ook0(1.0)
+            .rt_value(1.0)
+            .precursor(500.0, 2)
+            .precursor_labels(tinyvec::tiny_vec!(0))
+            .fragment_labels(tinyvec::tiny_vec!(0usize, 1usize))
+            .fragment_mzs(vec![300.0, 400.0])
+            .try_build()
+            .unwrap();
+        let rt = ResolvedRt::from_mapping(
+            RtSelection::FullRun,
+            &RtTolerance::Unrestricted,
+            index.ms1_cycle_mapping(),
+        )
+        .unwrap();
+        let query = ExtractionQuery::new(&source, rt);
+        let tolerance = PeakTolerance::default();
+        let mut chrom =
+            ChromatogramCollector::<usize, f32>::new(&query, index.ms1_cycle_mapping()).unwrap();
+        index.add_query(&mut chrom, &tolerance);
+        assert_eq!(chrom.n_quad_windows_matched, 3);
+        assert_eq!(chrom.n_fragment_peaks_added, 2);
+        let mut rows = chrom.fragments.iter_mzs();
+        assert_eq!(rows.next().unwrap().1, &[0.0, 18.0, 0.0]);
+        assert_eq!(rows.next().unwrap().1, &[0.0, 0.0, 0.0]);
+
+        // The same trace reduced by geometry must retain the empty middle group.
+        let ranges =
+            QueryRanges::from_query_data(&chrom, &tolerance, index.mobility_kind(), |rt| {
+                index.rt_ms_to_cycle_index(rt)
+            });
+        let mut windows = Vec::new();
+        ranges.for_each_ms2_window(&index, |geometry, scan| {
+            let mut intensity = 0.0;
+            for (_, mz) in chrom.iter_fragments() {
+                scan.for_each_peak(mz, |peak| intensity += peak.intensity);
+            }
+            windows.push((geometry.fragmented_range().unwrap(), intensity));
+        });
+        assert_eq!(
+            windows,
+            [
+                ((495.0, 505.0), 2.0),
+                ((496.0, 506.0), 0.0),
+                ((497.0, 507.0), 16.0)
+            ]
+        );
     }
 
     #[test]
