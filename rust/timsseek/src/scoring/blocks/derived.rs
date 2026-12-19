@@ -8,6 +8,8 @@
 //! these stay ML-only (no parquet column). Emitted after the per-block
 //! features, before the sequence block.
 
+mod mobility_pairs;
+use mobility_pairs::MobilityPairs;
 use timsseek_macros::ScoreBlock;
 
 use crate::scoring::results::ScoringFields;
@@ -33,6 +35,8 @@ pub struct Derived {
     pub ms1_mz_mean_abs_error: f64,
     #[feat(raw, optional)]
     pub ms1_mob_mean_abs_error: f64,
+    #[block]
+    pub mobility_pairs: MobilityPairs,
 }
 
 impl Derived {
@@ -57,6 +61,7 @@ impl Derived {
             ms2_mob_mean_abs_error: mean_abs_error(&s.ion_errors.ms2_mobility_errors),
             ms1_mz_mean_abs_error: mean_abs_error(&s.ion_errors.ms1_mz_errors),
             ms1_mob_mean_abs_error: mean_abs_error(&s.ion_errors.ms1_mobility_errors),
+            mobility_pairs: MobilityPairs::compute(&s.ion_errors),
         }
     }
 }
