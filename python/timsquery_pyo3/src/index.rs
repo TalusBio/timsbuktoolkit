@@ -380,8 +380,4 @@ impl PyTimsIndex {
     fn rt_range_ms(&self) -> (u32, u32) {
         self.handle.ms1_cycle_mapping().range_milis()
     }
-
-    fn __repr__(&self) -> &'static str {
-        "TimsIndex(mode=eager)"
-    }
 }
