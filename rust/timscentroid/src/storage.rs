@@ -548,11 +548,6 @@ impl StorageProvider {
         .map_err(|error| with_key(error, key))
     }
 
-    /// Get the underlying ObjectStore
-    pub(crate) fn as_object_store(&self) -> Arc<dyn ObjectStore> {
-        self.store.clone()
-    }
-
     /// Ensure directory exists (no-op for object stores, but kept for API consistency)
     pub fn ensure_directory(&self, _path: &str) -> Result<(), SerializationError> {
         // Object stores don't have directories, so this is a no-op

@@ -59,7 +59,7 @@ pub fn main_query_index(args: QueryIndexArgs) -> Result<(), CliError> {
     );
     let arena: TargetTable = read_query_elution_groups(&elution_groups_path)?;
 
-    let (handle, index_source) = load_index_auto(
+    let (index, index_source) = load_index_auto(
         raw_file_path
             .to_str()
             .ok_or_else(|| CliError::DataReading("Invalid path encoding".to_string()))?,
@@ -67,10 +67,6 @@ pub fn main_query_index(args: QueryIndexArgs) -> Result<(), CliError> {
     )
     .map_err(|e| CliError::DataReading(format!("{:?}", e)))?;
     info!("Index source: {index_source}");
-    let index = handle
-        .into_eager()
-        .map_err(|e| CliError::DataReading(format!("{:?}", e)))?;
-
     let output_path = args.output_path;
     let serialization_format = args.format;
     let batch_size = args.batch_size;

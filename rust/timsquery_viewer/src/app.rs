@@ -9,9 +9,9 @@ use egui_dock::{
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+use timsquery::IndexedTimstofPeaks;
 use timsquery::ion::IonAnnot;
 use timsquery::models::tolerance::Tolerance;
-use timsquery::serde::IndexedPeaksHandle;
 
 use crate::calibration::ViewerCalibration;
 use crate::chromatogram_processor::SmoothingMethod;
@@ -175,7 +175,7 @@ pub enum IndexedDataState {
     Failed(String, String),
     /// Data successfully loaded
     Loaded {
-        index: Arc<IndexedPeaksHandle>,
+        index: Arc<IndexedTimstofPeaks>,
         source: String,
     },
 }
@@ -619,7 +619,7 @@ impl ViewerApp {
         observed_rt: Option<timsquery::ObservedRTSeconds<f32>>,
         expected_intensities: timsseek::ExpectedIntensities<IonAnnot>,
         selected_idx: usize,
-        index: Arc<IndexedPeaksHandle>,
+        index: Arc<IndexedTimstofPeaks>,
         settings: ChromatogramSettings,
         cancel_token: CancellationToken,
     ) -> ChromatogramComputeResult {
@@ -830,7 +830,8 @@ impl ViewerApp {
                     RawDataInputMode::Cloud => {
                         // URL input field
                         ui.vertical(|ui| {
-                            ui.label("Enter cloud storage URL:");
+                            ui.label("Cloud index URL");
+                            ui.weak("The viewer loads the full index into memory before querying.");
                             let mut url_buffer =
                                 file_loader.raw_data_url.clone().unwrap_or_default();
                             let response = ui.add(

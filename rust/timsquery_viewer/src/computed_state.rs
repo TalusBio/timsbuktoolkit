@@ -35,7 +35,7 @@ use timscentroid::rt_mapping::{
     RTIndex,
 };
 use timscentroid::utils::OptionallyRestricted;
-use timsquery::serde::IndexedPeaksHandle;
+use timsquery::IndexedTimstofPeaks;
 use timsseek::scoring::apex_finding::{
     ApexScratch,
     Extraction,
@@ -282,7 +282,7 @@ impl ComputedState {
     }
 
     pub(crate) fn build_collector(
-        index: &IndexedPeaksHandle,
+        index: &IndexedTimstofPeaks,
         elution_group: &timsquery::ExtractionQuery<'_, impl timsquery::Target<Label = IonAnnot>>,
     ) -> Result<ChromatogramCollector<IonAnnot, f32>, ViewerError> {
         let collector = ChromatogramCollector::new(elution_group, index.ms1_cycle_mapping())
@@ -294,7 +294,7 @@ impl ComputedState {
     pub(crate) fn generate_chromatogram(
         collector: &mut ChromatogramCollector<IonAnnot, f32>,
         elution_group: &OwnedTarget<IonAnnot>,
-        index: &IndexedPeaksHandle,
+        index: &IndexedTimstofPeaks,
         tolerance: &Tolerance,
         smoothing: &SmoothingMethod,
     ) -> Result<ChromatogramOutput, ViewerError> {
@@ -333,7 +333,7 @@ impl ComputedState {
         scratch: &mut ScratchBuffers,
         num_cycles: usize,
         context: &Extraction<IonAnnot>,
-        index: &IndexedPeaksHandle,
+        index: &IndexedTimstofPeaks,
         source_id: timsquery::models::SourceId<'_>,
     ) -> Result<(Pick, ScoreLines), ViewerError> {
         // Viewer is interactive, not a hot path -- a conservative default
@@ -448,7 +448,7 @@ impl ComputedState {
 
     fn try_score(
         scratch: &mut ScratchBuffers,
-        index: &IndexedPeaksHandle,
+        index: &IndexedTimstofPeaks,
         output: &ChromatogramOutput,
         expected_intensities: &ExpectedIntensities<IonAnnot>,
         collector: &ChromatogramCollector<IonAnnot, f32>,
@@ -488,7 +488,7 @@ impl ComputedState {
     pub(crate) fn complete_chromatogram_computation(
         &mut self,
         computation: ChromatogramComputationResult,
-        index: &IndexedPeaksHandle,
+        index: &IndexedTimstofPeaks,
         tolerance: &Tolerance,
         smoothing: SmoothingMethod,
     ) {
@@ -554,7 +554,7 @@ impl ComputedState {
     pub fn generate_mobility_at_rt(
         &mut self,
         rt_seconds: f64,
-        index: &IndexedPeaksHandle,
+        index: &IndexedTimstofPeaks,
         tolerance: &Tolerance,
     ) -> bool {
         const RT_TOLERANCE_SECONDS: f64 = 1e-6;

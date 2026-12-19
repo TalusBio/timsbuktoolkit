@@ -2,10 +2,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use timsquery::serde::IndexedPeaksHandle;
 use timsquery::traits::queriable_data::QueriableData;
 use timsquery::{
     ChromatogramCollector,
+    IndexedTimstofPeaks,
     Tolerance,
 };
 
@@ -100,7 +100,7 @@ fn extract_arrays(
 /// Streaming chromatogram iterator with internal collector reuse.
 #[pyclass]
 pub struct PyChromatogramIterator {
-    handle: Arc<IndexedPeaksHandle>,
+    handle: Arc<IndexedTimstofPeaks>,
     tol_source: ToleranceSource,
     target_source: Py<PyAny>,
     pool: Vec<ChromatogramCollector<usize, f32>>,
@@ -112,7 +112,7 @@ pub struct PyChromatogramIterator {
 
 impl PyChromatogramIterator {
     pub fn new(
-        handle: Arc<IndexedPeaksHandle>,
+        handle: Arc<IndexedTimstofPeaks>,
         tol_source: ToleranceSource,
         target_source: Py<PyAny>,
         chunk_size: usize,

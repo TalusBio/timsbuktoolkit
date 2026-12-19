@@ -556,7 +556,7 @@ where
 }
 
 /// Expected schema for IndexedPeak parquet files
-pub(crate) struct PeakSchema {
+struct PeakSchema {
     mz_idx: usize,
     intensity_idx: usize,
     mobility_idx: usize,
@@ -564,26 +564,8 @@ pub(crate) struct PeakSchema {
 }
 
 impl PeakSchema {
-    pub(crate) fn mz_idx(&self) -> usize {
-        self.mz_idx
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn intensity_idx(&self) -> usize {
-        self.intensity_idx
-    }
-
-    pub(crate) fn mobility_idx(&self) -> usize {
-        self.mobility_idx
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn cycle_idx(&self) -> usize {
-        self.cycle_idx
-    }
-
     /// Create the canonical Arrow schema for IndexedPeak data
-    pub(crate) fn canonical() -> Schema {
+    fn canonical() -> Schema {
         Schema::new(vec![
             Field::new("mz", DataType::Float32, false),
             Field::new("intensity", DataType::Float32, false),
@@ -593,7 +575,7 @@ impl PeakSchema {
     }
 
     /// Validate that a schema matches our expected format and return column indices
-    pub(crate) fn validate(schema: &Schema) -> Result<Self, SerializationError> {
+    fn validate(schema: &Schema) -> Result<Self, SerializationError> {
         let field_names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
 
         let find_col =

@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use timscentroid::rt_mapping::RTIndex;
-use timsquery::serde::IndexedPeaksHandle;
 use timsquery::traits::queriable_data::QueriableData;
 use timsquery::{
     ChromatogramCollector,
+    IndexedTimstofPeaks,
     MzMobilityStatsCollector,
     SpectralCollector,
     Tolerance,
@@ -24,7 +24,7 @@ use crate::tolerance::PyTolerance;
 pub(crate) fn resolve_query_rt(
     tol: &Tolerance,
     rt_seconds: f32,
-    handle: &IndexedPeaksHandle,
+    handle: &IndexedTimstofPeaks,
 ) -> PyResult<timsquery::ResolvedRt> {
     timsquery::ResolvedRt::from_mapping(
         timsquery::RtSelection::Centered(timsquery::ObservedRTSeconds(rt_seconds)),
@@ -83,11 +83,10 @@ impl ResolvedTolerances {
 
 /// A loaded timsTOF index, ready for querying.
 ///
-/// Wraps either an eager (fully in-memory) or lazy (on-demand parquet)
-/// indexed peaks handle.
+/// The full index is resident in memory and shared with query iterators.
 #[pyclass]
 pub struct PyTimsIndex {
-    pub(crate) handle: Arc<IndexedPeaksHandle>,
+    pub(crate) handle: Arc<IndexedTimstofPeaks>,
 }
 
 #[pymethods]
@@ -96,15 +95,9 @@ impl PyTimsIndex {
     ///
     /// Args:
     ///     path: Path to the .d file or .d.idx cached index.
-    ///     prefer_lazy: If True, prefer lazy loading for cached indexes (default: False).
     #[new]
-    #[pyo3(signature = (path, prefer_lazy=false))]
-    fn new(path: &str, prefer_lazy: bool) -> PyResult<Self> {
-        let config = timsquery::serde::IndexLoadConfig {
-            prefer_lazy,
-            ..Default::default()
-        };
-        let (handle, _source) = timsquery::serde::load_index_auto(path, Some(config))
+    fn new(path: &str) -> PyResult<Self> {
+        let (handle, _source) = timsquery::serde::load_index_auto(path, None)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("{:?}", e)))?;
         Ok(Self {
             handle: Arc::new(handle),
@@ -388,18 +381,7 @@ impl PyTimsIndex {
         self.handle.ms1_cycle_mapping().range_milis()
     }
 
-    /// Whether this index is lazily loaded.
-    #[getter]
-    fn is_lazy(&self) -> bool {
-        self.handle.is_lazy()
-    }
-
-    fn __repr__(&self) -> String {
-        let mode = if self.handle.is_lazy() {
-            "lazy"
-        } else {
-            "eager"
-        };
-        format!("TimsIndex(mode={})", mode)
+    fn __repr__(&self) -> &'static str {
+        "TimsIndex(mode=eager)"
     }
 }
