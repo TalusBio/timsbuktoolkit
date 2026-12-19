@@ -55,13 +55,8 @@ pub struct ChromatogramCollector<T: KeyLike, V: ArrayElement + ValueLike> {
     /// `find_apex` work for peptides that did not match any MS2 signal.
     pub n_fragment_peaks_added: u64,
 
-    /// Quad isolation windows that intersected the query's precursor range
-    /// during the most recent `add_query`. Distinguishes "fragments fall
-    /// outside the run's quad schedule entirely" (counter == 0) from
-    /// "fragments in window but no observed peaks" (counter > 0 &&
-    /// n_fragment_peaks_added == 0). Note: exact value is impl-defined
-    /// (eager counts windows once, lazy counts windows×fragments); only
-    /// the zero / nonzero distinction is meaningful.
+    /// Isolation window groups matched since reset. Each matching group
+    /// counts once, even when none of the queried fragments have peaks.
     pub n_quad_windows_matched: u32,
 }
 
