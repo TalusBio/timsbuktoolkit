@@ -100,7 +100,7 @@ impl RunInput<'_> {
     /// A failed serialization or write.
     pub(crate) fn write(
         &self,
-        index: &IndexedTimstofPeaks,
+        acquisition: Acquisition,
         report: &PipelineReport,
         output_dir: &Path,
     ) -> Result<(), TimsSeekError> {
@@ -108,7 +108,6 @@ impl RunInput<'_> {
             InputChecksum::Raw(digest) => (digest.as_str(), ChecksumKind::Raw),
             InputChecksum::Index(digest) => (digest.as_str(), ChecksumKind::Index),
         };
-        let acquisition = Acquisition::of(index);
         let summary = RunSummary {
             run_name: self.run_name,
             input_uri: self.input_uri,
@@ -341,7 +340,7 @@ fn millis(duration: std::time::Duration) -> u64 {
 }
 
 /// The acquisition facts read off the index.
-struct Acquisition {
+pub(crate) struct Acquisition {
     kind: AcquisitionKind,
     faims_present: bool,
     cycle_count: u32,
@@ -349,7 +348,7 @@ struct Acquisition {
 }
 
 impl Acquisition {
-    fn of(index: &IndexedTimstofPeaks) -> Self {
+    pub(crate) fn of(index: &IndexedTimstofPeaks) -> Self {
         let cycle_map = index.ms1_cycle_mapping();
         let (rt_start_ms, rt_end_ms) = cycle_map.range_milis();
         let cycle_count = u32::try_from(cycle_map.len()).expect("a cycle count fits u32");
@@ -643,9 +642,9 @@ mod tests {
             config_hash: "config-digest",
             library_provenance: &library_provenance,
         };
-        let index = overlapping_dia([[true; 4]; 2]);
+        let acquisition = Acquisition::of(&overlapping_dia([[true; 4]; 2]));
         let dir = tempfile::tempdir().unwrap();
-        input.write(&index, report, dir.path()).unwrap();
+        input.write(acquisition, report, dir.path()).unwrap();
         let actual: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("summary.json")).unwrap())
                 .unwrap();
