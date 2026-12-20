@@ -409,6 +409,19 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
             } else if !in_core {
                 return;
             }
+            // Profile-only windows need no peak materialization, RT interval
+            // or mobility checks on a sweep without a mobility dimension.
+            if !in_core
+                && matches!(core.im_range, Unrestricted)
+                && let Some(row) = profile.as_deref_mut()
+            {
+                for (value, &mz) in row.iter_mut().zip(&spectrum.fragment_mzs) {
+                    *value += scan
+                        .peaks
+                        .frame_intensity(cycle, scan.mz.mz_range_f32(mz as f32));
+                }
+                return;
+            }
             // For a diagonal isolation the wider quad range can also widen
             // the projected mobility interval. Clip each output separately.
             let narrow = in_core.then(|| core.constrain_im_for_quadrupole(geometry));

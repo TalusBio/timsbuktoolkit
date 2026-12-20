@@ -993,6 +993,34 @@ pub struct IndexedPeakGroup<T: RTIndex> {
 }
 
 impl IndexedPeakGroup<WindowCycleIndex> {
+    /// Sum intensity in one acquired frame across all mobilities. Narrow
+    /// profile queries usually find zero or one row per m/z bucket.
+    #[inline]
+    pub fn frame_intensity(&self, cycle: WindowCycleIndex, mz: TupleRange<f32>) -> f64 {
+        let mut total = 0.0;
+        let first = self
+            .bucket_mz_ranges
+            .partition_point(|r| r.end() < mz.start());
+        for (i, bounds) in self.bucket_mz_ranges.iter().enumerate().skip(first) {
+            if bounds.start() > mz.end() {
+                break;
+            }
+            let start = i * self.bucket_size;
+            let end = (start + self.bucket_size).min(self.num_peaks());
+            let cycles = &self.cols.cycle_index[start..end];
+            let offset = cycles.partition_point(|&c| c < cycle);
+            for row in start + offset..end {
+                if self.cols.cycle_index[row] != cycle {
+                    break;
+                }
+                if mz.contains(self.cols.mz[row]) {
+                    total += f64::from(self.cols.intensity[row]);
+                }
+            }
+        }
+        total
+    }
+
     /// Whether a frame was acquired in this group at the given cycle.
     pub fn has_frame(&self, cycle: WindowCycleIndex) -> bool {
         let index = cycle.index();
@@ -2815,6 +2843,41 @@ mod tests {
                             "bucket_size={bs} mz=({lo},{hi}) changed the matched-peak set",
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_intensity_matches_the_generic_scan_at_bucket_and_cycle_boundaries() {
+        let peaks = tuples_to_peaks::<WindowCycleIndex>(&[
+            (100., 1., 0.9, 0),
+            (100., 8., 1., 1),
+            (100., 4., 1., 1),
+            (100., 16., 1., 1),
+            (100., 2., 1., 3),
+            (101., 32., 1., 1),
+            (102., 64., 1., 3),
+        ]);
+        for size in [1, 2, 4, 8] {
+            let mapping = CycleToRTMapping::new(vec![0, 1000, 2000, 3000]);
+            let (group, _) = IndexedPeakGroup::new(peaks.clone(), mapping, size);
+            for i in 0..4 {
+                let cycle = WindowCycleIndex::new(i);
+                let cycles = Restricted(TupleRange::try_new(cycle, cycle).unwrap());
+                for (lo, hi) in [
+                    (99., 99.),
+                    (100., 100.),
+                    (100., 101.),
+                    (100.5, 102.),
+                    (103., 104.),
+                ] {
+                    let mz = TupleRange::try_new(lo, hi).unwrap();
+                    let mut expected = 0.0;
+                    group.for_each_peak(mz, cycles, Unrestricted, |p| {
+                        expected += f64::from(p.intensity)
+                    });
+                    assert_eq!(group.frame_intensity(cycle, mz), expected);
                 }
             }
         }
