@@ -116,7 +116,7 @@ impl SearchSetup<'_> {
             ))
             .as_millis() as u64;
         alloc_track::snap!("Phase 1: Prescore");
-        mem_log::log_phase("prescore", library, &scorer.index, Candidates::None);
+        mem_log::log_phase("prescore", library, Some(&scorer.index), Candidates::None);
         timscentroid::indexing::dump_for_each_peak_funnel("Phase 1");
         timscentroid::indexing::reset_for_each_peak_funnel();
         info!(
@@ -146,7 +146,7 @@ impl SearchSetup<'_> {
             ))
             .as_millis() as u64;
         alloc_track::snap!("Phase 2: Calibrate");
-        mem_log::log_phase("calibrate", library, &scorer.index, Candidates::None);
+        mem_log::log_phase("calibrate", library, Some(&scorer.index), Candidates::None);
         if let Some(summary) = calibration.ridge_width_summary() {
             println!(
                 "  RT tolerance (ridge): avg {:.0}s, min {:.0}s, max {:.0}s ({} cols, {:.0}% in-ridge)",

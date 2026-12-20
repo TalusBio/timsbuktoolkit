@@ -39,6 +39,7 @@ use crate::run_inputs::{
     resolve_run_inputs,
 };
 use crate::run_summary::{
+    Acquisition,
     LibraryProvenance,
     RunInput,
 };
@@ -346,12 +347,15 @@ impl SearchSetup<'_> {
             library_provenance: self.library_provenance,
             config_hash: self.config_hash,
         };
+        // Keep only the acquisition metadata needed by the summary after extraction.
+        let acquisition = Acquisition::of(&scorer.index);
+        let dropped_cycles = scorer.index.dropped_cycles().to_vec();
         let report = self
-            .search_sample(&scorer, &file_output_dir)
+            .search_sample(scorer, &file_output_dir)
             .and_then(|mut report| {
                 report.load_index_ms = load_index_ms;
-                report.dropped_cycles = scorer.index.dropped_cycles().to_vec();
-                input.write(&scorer.index, &report, &file_output_dir)?;
+                report.dropped_cycles = dropped_cycles;
+                input.write(acquisition, &report, &file_output_dir)?;
                 Ok(report)
             })
             .map_err(|error| errors::CliError::DataReading {

@@ -21,7 +21,7 @@ pub(crate) enum Candidates<'a> {
 pub(crate) fn log_phase(
     phase: &str,
     speclib: &ReferenceLibrary,
-    index: &impl HeapSize,
+    index: Option<&dyn HeapSize>,
     candidates: Candidates<'_>,
 ) {
     if !tracing::enabled!(target: "timsseek::mem", tracing::Level::DEBUG) {
@@ -35,7 +35,7 @@ pub(crate) fn log_phase(
     let line = MemLine {
         phase,
         speclib_bytes: speclib.heap_bytes(),
-        index_bytes: index.heap_bytes(),
+        index_bytes: index.map_or(0, HeapSize::heap_bytes),
         results_bytes,
         competed_bytes,
         process: process_memory(),
