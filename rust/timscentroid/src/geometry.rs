@@ -356,10 +356,8 @@ impl QuadrupoleIsolationScheme {
         false
     }
 
-    /// Returns the im sub-range where the query rectangle overlaps any
-    /// ring. Conservative over-approximation for the AABB and Trapezoid
-    /// fast paths (returns the clamped im span; narrower than strictly
-    /// necessary only in degenerate trapezoid cases, never wider).
+    /// Mobility bounds covering the intersection with all rings. This can
+    /// include gaps between rings and uses a conservative span for trapezoids.
     pub fn intersects_ranges(
         &self,
         mz_range: (f64, f64),
@@ -388,14 +386,21 @@ impl QuadrupoleIsolationScheme {
                     if !poly.intersects(&rect) {
                         continue;
                     }
-                    for box_line in rect.to_lines() {
+                    // Extrema of the clipped polygon come from query corners,
+                    // enclosed polygon vertices and edge crossings. A fully
+                    // enclosed polygon has no crossings.
+                    let edges = rect.to_lines();
+                    for box_line in edges {
                         if poly.intersects(&box_line.start_point()) {
                             out.update(box_line.start.y);
                         }
-                        if poly.intersects(&box_line.end_point()) {
-                            out.update(box_line.end.y);
+                    }
+                    let rings = std::iter::once(poly.exterior()).chain(poly.interiors());
+                    for poly_line in rings.flat_map(|ring| ring.lines()) {
+                        if rect.intersects(&poly_line.start_point()) {
+                            out.update(poly_line.start.y);
                         }
-                        for poly_line in poly.exterior().lines() {
+                        for box_line in edges {
                             match line_intersection(poly_line, box_line) {
                                 None => continue,
                                 Some(LineIntersection::Collinear { intersection }) => {
@@ -453,7 +458,14 @@ impl QuadrupoleIsolationScheme {
 fn connect_edges(left: &[(f64, f64)], right: &[(f64, f64)]) -> Polygon<f64> {
     let mut all_points = left.to_vec();
     all_points.extend(right.iter().rev());
-    Polygon::new(all_points.into(), vec![])
+    let ring = Polygon::new(all_points.into(), vec![]);
+    // A single isolation rectangle is already exact. An area threshold can
+    // delete a corner when either dimension is narrow.
+    if left.len() == 2 {
+        ring
+    } else {
+        ring.simplify_vw_preserve(0.01)
+    }
 }
 
 fn quad_to_xxyy(
@@ -475,9 +487,7 @@ fn quad_to_xxyy(
     result
 }
 
-// We let geo-rs do the heavy lifting of geometry operations at build
-// time so we just make possibly a lot of boxes and then let it simplify
-// the geometry for us.
+// Join adjacent overlapping isolation steps before simplifying each ramp.
 fn xxyys_to_geometry(xxyys: &[(f64, f64, f64, f64)]) -> MultiPolygon<f64> {
     if xxyys.is_empty() {
         return MultiPolygon(vec![]);
@@ -533,10 +543,7 @@ fn xxyys_to_geometry(xxyys: &[(f64, f64, f64, f64)]) -> MultiPolygon<f64> {
         polygons.push(connect_edges(&curr_left_edge, &curr_right_edge));
     }
 
-    // Here we could merge overlapping polygons if needed.
-    // For simplicity, we return the list of polygons as is.
-    let multy_poly = geo::MultiPolygon(polygons);
-    multy_poly.simplify_vw_preserve(0.01)
+    MultiPolygon(polygons)
 }
 
 /// Counts the shape buffer only. A `Polygon` ring's `geo` vertex buffers are
@@ -567,6 +574,47 @@ mod tests {
 
     fn isolation(center: f64, width: f64, collision_energy: f64) -> IsolationWindow {
         IsolationWindow::new_from_center(Mz::from(center), Mz::from(width), collision_energy)
+    }
+
+    #[test]
+    fn narrow_windows_keep_all_four_corners() {
+        // The area of a corner triangle is below the ramp simplification threshold.
+        let scheme = QuadrupoleIsolationScheme::from_xxyy(
+            [(499.9, 500.1, 0.98, 1.01), (501.9, 502.1, 1.03, 1.01)].into_iter(),
+        );
+        assert_eq!(
+            scheme.shapes(),
+            &[
+                RingShape::Aabb {
+                    mz: (499.9, 500.1),
+                    im: (0.98, 1.01)
+                },
+                RingShape::Aabb {
+                    mz: (501.9, 502.1),
+                    im: (1.01, 1.03)
+                },
+            ]
+        );
+        assert!(scheme.intersects((499.91, 499.92), (1.00, 1.01)));
+    }
+
+    #[test]
+    fn cached_polygon_projects_enclosed_and_partly_clipped_vertices() {
+        let json = r#"[{"Polygon":{"exterior":[
+            {"x":499.9,"y":0.98},{"x":500.1,"y":1.01},
+            {"x":500.1,"y":0.98},{"x":499.9,"y":0.98}
+        ],"interiors":[]}}]"#;
+        let scheme: QuadrupoleIsolationScheme = serde_json::from_str(json).unwrap();
+        for (im, expected) in [
+            ((0.97, 1.02), (0.98, 1.01)),
+            ((0.99, 1.02), (0.99, 1.01)),
+            ((0.97, 1.00), (0.98, 1.00)),
+        ] {
+            let mz = (499.8, 500.2);
+            assert!(scheme.intersects(mz, im));
+            assert_eq!(scheme.intersects_ranges(mz, im), Some(expected));
+        }
+        assert_eq!(scheme.intersects_ranges((502.0, 503.0), (0.97, 1.02)), None);
     }
 
     #[test]
