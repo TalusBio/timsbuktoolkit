@@ -12,6 +12,7 @@ use crate::search::SearchSetup;
 use indicatif::ProgressIterator;
 use std::path::Path;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
+use timsseek::IonAnnot;
 use timsseek::errors::TimsSeekError;
 use timsseek::ml::qvalues::{
     ThresholdCounts,
@@ -38,10 +39,6 @@ use timsseek::scoring::{
     ScoreTimings,
     ScoredCandidate,
     TargetDecoyCounts,
-};
-use timsseek::{
-    IonAnnot,
-    ScorerQueriable,
 };
 use tracing::{
     debug,
