@@ -83,8 +83,13 @@ impl IonGroup {
             }
         }
         // Score abundance on the original signal, shape on the residual.
-        let p = f64::from(expected);
-        debug_assert!(p.is_finite() && p >= 0.0);
+        // Imported predictions can be invalid. Keep the observed area in
+        // the spectrum norm, but give such ions no prediction weight.
+        let p = if expected.is_finite() && expected > 0.0 {
+            f64::from(expected)
+        } else {
+            0.0
+        };
         let area = center(&trace);
         self.prediction += p;
         self.area += area;
@@ -185,6 +190,18 @@ mod tests {
         assert_eq!(zero.profile_envelope_cosine, 0.);
         assert_eq!(zero.profile_fragment_concentration, 0.);
         assert_eq!(zero.profile_fragment_cosine, 0.);
+    }
+
+    #[test]
+    fn invalid_predictions_have_zero_weight_but_keep_observed_area() {
+        for expected in [-1.0, f32::NAN, f32::INFINITY] {
+            let mut ions = IonGroup::default();
+            ions.add(&[1.0], 0, 1.0);
+            ions.add(&[3.0], 0, expected);
+            assert_eq!(ions.area_cosine(), 0.5);
+            assert_eq!(ions.coincidence(), 0.0);
+            assert_eq!(ions.profile[RADIUS], 1.0);
+        }
     }
 
     #[test]
