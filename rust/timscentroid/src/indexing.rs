@@ -990,6 +990,26 @@ pub struct IndexedPeakGroup<T: RTIndex> {
     /// Absent for dense groups and older indices without frame presence data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) frame_present: Option<Vec<bool>>,
+    // Only single-cycle profile queries need this derived, per-frame filter.
+    #[serde(skip)]
+    frame_mz: std::sync::OnceLock<Vec<FrameMz>>,
+}
+
+/// One bit per integer m/z, wrapping every 1024 Th. A collision only
+/// causes an extra exact lookup. An empty bit rules out a peak.
+#[derive(Clone, Copy, Debug, Default)]
+struct FrameMz([u64; 16]);
+
+impl FrameMz {
+    fn mark(&mut self, mz: f32) {
+        let bin = mz as usize;
+        self.0[bin / 64 % self.0.len()] |= 1 << (bin % 64);
+    }
+
+    fn possible(&self, mz: TupleRange<f32>) -> bool {
+        let bin = mz.start() as usize;
+        bin != mz.end() as usize || self.0[bin / 64 % self.0.len()] & (1 << (bin % 64)) != 0
+    }
 }
 
 impl IndexedPeakGroup<WindowCycleIndex> {
@@ -997,6 +1017,16 @@ impl IndexedPeakGroup<WindowCycleIndex> {
     /// profile queries usually find zero or one row per m/z bucket.
     #[inline]
     pub fn frame_intensity(&self, cycle: WindowCycleIndex, mz: TupleRange<f32>) -> f64 {
+        let frames = self.frame_mz.get_or_init(|| {
+            let mut frames = vec![FrameMz::default(); self.cycle_to_rt_ms.len()];
+            for (&c, &mass) in self.cols.cycle_index.iter().zip(&self.cols.mz) {
+                frames[c.index()].mark(mass);
+            }
+            frames
+        });
+        if !frames.get(cycle.index()).is_some_and(|f| f.possible(mz)) {
+            return 0.0;
+        }
         let mut total = 0.0;
         let first = self
             .bucket_mz_ranges
@@ -1871,6 +1901,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             bucket_mz_ranges,
             cycle_to_rt_ms,
             frame_present: None,
+            frame_mz: std::sync::OnceLock::new(),
         };
         let stats = IndexedPeakGroupStats {
             num_peaks: tmp.num_peaks(),
@@ -1913,6 +1944,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             cols,
             cycle_to_rt_ms,
             frame_present,
+            frame_mz,
             bucket_mz_ranges: _,
             bucket_size: _,
         } = self;
@@ -1933,6 +1965,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             bucket_size: new_bucket_size,
             cycle_to_rt_ms,
             frame_present,
+            frame_mz,
         }
     }
 
@@ -1971,7 +2004,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             std::mem::size_of::<TupleRange<f32>>() * (self.bucket_mz_ranges.capacity());
         // All columns have equal length; use the row count × per-peak bytes.
         let col_mem = self.cols.len() * self.cols.bytes_per_peak();
-        self_mem + bucket_mem + col_mem
+        self_mem + bucket_mem + col_mem + self.frame_mz.get().map_or(0, alloc_track::flat_vec_bytes)
     }
 
     /// Return a vec of tuples, where each tuple is (frame_index, cycle_index, rt_ms)
@@ -2368,6 +2401,7 @@ impl<T: RTIndex> alloc_track::HeapSize for IndexedPeakGroup<T> {
             bucket_size: _,
             cycle_to_rt_ms,
             frame_present,
+            frame_mz,
         } = self;
         let frame_present = frame_present
             .as_ref()
@@ -2376,6 +2410,7 @@ impl<T: RTIndex> alloc_track::HeapSize for IndexedPeakGroup<T> {
             + alloc_track::flat_vec_bytes(bucket_mz_ranges)
             + cycle_to_rt_ms.heap_bytes()
             + frame_present
+            + frame_mz.get().map_or(0, alloc_track::flat_vec_bytes)
     }
 }
 
@@ -2846,6 +2881,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mass_filter_defers_collisions_and_bin_boundaries_to_exact_lookup() {
+        let mut frame = FrameMz::default();
+        frame.mark(1124.25);
+        assert!(frame.possible(TupleRange::try_new(1124.2, 1124.3).unwrap()));
+        assert!(frame.possible(TupleRange::try_new(100.0, 100.5).unwrap()));
+        assert!(frame.possible(TupleRange::try_new(99.9, 100.0).unwrap()));
+        assert!(!frame.possible(TupleRange::try_new(99.1, 99.9).unwrap()));
     }
 
     #[test]
