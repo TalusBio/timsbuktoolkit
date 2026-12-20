@@ -59,7 +59,7 @@ impl SearchSetup<'_> {
     /// Score one sample and write its search artifacts.
     pub(super) fn search_sample<I>(
         &self,
-        scorer: &Scorer<I>,
+        scorer: Scorer<I>,
         output_dir: &Path,
     ) -> Result<PipelineReport, TimsSeekError>
     where
@@ -87,7 +87,7 @@ impl SearchSetup<'_> {
                 broad
             }
             ResultMode::Rescored => {
-                self.calibrate_sample(scorer, broad.bounds(), output_dir, &mut report)?
+                self.calibrate_sample(&scorer, broad.bounds(), output_dir, &mut report)?
             }
         };
         let path = output_dir.join(RESULTS_PARQUET);
@@ -114,7 +114,7 @@ impl SearchSetup<'_> {
             mem_log::log_phase(
                 "score",
                 library,
-                &scorer.index,
+                Some(&scorer.index),
                 Candidates::Scored(&results),
             );
             timscentroid::indexing::dump_for_each_peak_funnel("Phase 3");
@@ -123,6 +123,9 @@ impl SearchSetup<'_> {
         let step = TimedStep::begin("Phase 3.5: Shadow scores");
         batches.score_shadows(&mut results)?;
         step.finish();
+        // Shadow scoring is the last index query. Free the peaks before
+        // competition and rescoring allocate their working buffers.
+        drop(scorer);
         if mode == ResultMode::Rescored {
             timscentroid::indexing::reset_for_each_peak_funnel();
         }
@@ -141,14 +144,8 @@ impl SearchSetup<'_> {
                 (writer, None)
             }
             ResultMode::Rescored => {
-                let (data, feature_stats) = compete_and_rescore(
-                    results,
-                    &plan,
-                    scorer,
-                    analysis,
-                    trace.as_mut(),
-                    &mut report,
-                )?;
+                let (data, feature_stats) =
+                    compete_and_rescore(results, &plan, analysis, trace.as_mut(), &mut report)?;
                 let _thresholds = record_qvalues(&mut report, &data);
 
                 // The dashboard needs the full population before the writer consumes it.
@@ -172,7 +169,7 @@ impl SearchSetup<'_> {
         if let Some((step, feature_stats)) = rescored_output {
             report.phase6_output_ms = step.finish().as_millis() as u64;
             alloc_track::snap!("Phase 6: Write output");
-            mem_log::log_phase("write", library, &scorer.index, Candidates::None);
+            mem_log::log_phase("write", library, None, Candidates::None);
             info!("Wrote final results to {:?}", path);
 
             if !self.no_feature_stats
@@ -200,10 +197,9 @@ impl SearchSetup<'_> {
     }
 }
 
-fn compete_and_rescore<I: ScorerQueriable + alloc_track::HeapSize>(
+fn compete_and_rescore(
     results: Vec<ScoredCandidate>,
     plan: &RunPlan<'_>,
-    scorer: &Scorer<I>,
     analysis: &AnalysisConfig,
     trace: Option<&mut PrecursorTrace<'_>>,
     report: &mut PipelineReport,
@@ -211,12 +207,7 @@ fn compete_and_rescore<I: ScorerQueriable + alloc_track::HeapSize>(
     let library = plan.library();
     let rescore_model = analysis.rescore_model;
     let rescore_seed_salt = analysis.rescore_seed_salt;
-    mem_log::log_phase(
-        "compete_start",
-        library,
-        &scorer.index,
-        Candidates::Scored(&results),
-    );
+    mem_log::log_phase("compete_start", library, None, Candidates::Scored(&results));
     let step = TimedStep::begin("Phase 4: Compete");
     let competed = timsseek::scoring::competition::compete(results, library, trace);
     let competed_count = competed.len();
@@ -227,12 +218,7 @@ fn compete_and_rescore<I: ScorerQueriable + alloc_track::HeapSize>(
         .finish_with(format_args!("{competed_count} candidates"))
         .as_millis() as u64;
     alloc_track::snap!("Phase 4: Compete");
-    mem_log::log_phase(
-        "compete",
-        library,
-        &scorer.index,
-        Candidates::Competed(&competed),
-    );
+    mem_log::log_phase("compete", library, None, Candidates::Competed(&competed));
 
     let step = TimedStep::begin("Phase 5: Rescore");
     info!(
@@ -242,7 +228,7 @@ fn compete_and_rescore<I: ScorerQueriable + alloc_track::HeapSize>(
     let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, plan)?;
     report.phase5_rescore_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
-    mem_log::log_phase("rescore", library, &scorer.index, Candidates::None);
+    mem_log::log_phase("rescore", library, None, Candidates::None);
 
     Ok((data, feature_stats))
 }
