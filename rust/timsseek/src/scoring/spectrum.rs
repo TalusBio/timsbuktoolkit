@@ -110,12 +110,12 @@ impl SpectrumScratch {
         let profile = profile.get_or_insert_with(Profile::new);
         profile.reset(sweep, query.mono_precursor_mz(), query.fragment_count());
         let cycle = located.extraction().chromatograms.cycle_offset() + pick.cycle();
-        let cycle = WindowCycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle"));
+        let apex_cycle = WindowCycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle"));
         self.requery(index, query, rt, bounds, |spectrum, peak| {
             index.add_query(
                 &mut ProfiledSpectrum {
                     spectrum,
-                    cycle,
+                    apex_cycle,
                     profile,
                 },
                 peak,

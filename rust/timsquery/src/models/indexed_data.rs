@@ -265,19 +265,22 @@ impl FragmentScan<'_> {
     }
 
     /// Profile-only windows need intensities from just the selected frame.
-    fn add_profile(mut self, mzs: &[f64], row: &mut [f64], cycle: WindowCycleIndex) {
-        assert_eq!(row.len(), mzs.len());
+    fn add_profile(mut self, fragment_mzs: &[f64], sums: WindowFragmentSums<'_>) {
+        let WindowFragmentSums {
+            apex_cycle,
+            intensities,
+        } = sums;
         if matches!(self.mobility, Unrestricted) {
-            for (value, &mz) in row.iter_mut().zip(mzs) {
-                *value += self
+            for (sum, &mz) in intensities.iter_mut().zip(fragment_mzs) {
+                *sum += self
                     .peaks
-                    .frame_intensity(cycle, self.mz.mz_range_f32(mz as f32));
+                    .frame_intensity(apex_cycle, self.mz.mz_range_f32(mz as f32));
             }
             return;
         }
-        self.cycles = Restricted(TupleRange::try_new(cycle, cycle).unwrap());
-        for (value, &mz) in row.iter_mut().zip(mzs) {
-            self.for_each_peak(mz, |peak| *value += f64::from(peak.intensity));
+        self.cycles = Restricted(TupleRange::try_new(apex_cycle, apex_cycle).unwrap());
+        for (sum, &mz) in intensities.iter_mut().zip(fragment_mzs) {
+            self.for_each_peak(mz, |peak| *sum += f64::from(peak.intensity));
         }
     }
 
@@ -286,21 +289,19 @@ impl FragmentScan<'_> {
     fn add_shared_window<FH: KeyLike>(
         &self,
         spectrum: &mut SpectralCollector<FH, MzMobilityStatsCollector>,
-        row: &mut [f64],
-        cycle: WindowCycleIndex,
+        sums: WindowFragmentSums<'_>,
         spectrum_im: OptionallyRestricted<TupleRange<f16>>,
         profile_im: OptionallyRestricted<TupleRange<f16>>,
     ) {
-        assert_eq!(row.len(), spectrum.fragment_mzs.len());
-        for (((_, mz), ion), value) in spectrum.iter_mut_fragments().zip(row) {
+        for (((_, mz), ion), sum) in spectrum.iter_mut_fragments().zip(sums.intensities) {
             self.for_each_peak(*mz, |peak| {
                 if spectrum_im.is_unrestricted_or(|r| r.contains(peak.mobility_ook0)) {
                     *ion += *peak;
                 }
-                if peak.cycle_index == cycle
+                if peak.cycle_index == sums.apex_cycle
                     && profile_im.is_unrestricted_or(|r| r.contains(peak.mobility_ook0))
                 {
-                    *value += f64::from(peak.intensity);
+                    *sum += f64::from(peak.intensity);
                 }
             });
         }
@@ -438,8 +439,15 @@ impl<FH: KeyLike> QueriableData<ObservedSpectrum<'_, FH>> for IndexedTimstofPeak
 /// its original RT window. Both use the same fragment mass tolerance.
 pub struct ProfiledSpectrum<'a, FH: KeyLike> {
     pub spectrum: &'a mut SpectralCollector<FH, MzMobilityStatsCollector>,
-    pub cycle: WindowCycleIndex,
+    pub apex_cycle: WindowCycleIndex,
     pub profile: &'a mut dyn WindowProfile,
+}
+
+/// One acquired isolation window at the apex. The profile owns the storage
+/// and lends one intensity sum per fragment, in library order.
+struct WindowFragmentSums<'a> {
+    apex_cycle: WindowCycleIndex,
+    intensities: &'a mut [f64],
 }
 
 pub trait WindowProfile: Send + Sync {
@@ -451,7 +459,7 @@ pub trait WindowProfile: Send + Sync {
     /// Called once per acquired window intersecting the interval, even
     /// without matching peaks. Return one accumulator per fragment in
     /// library order, or None to skip the window.
-    fn window(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]>;
+    fn fragment_sums(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]>;
 }
 
 impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeaks {
@@ -460,8 +468,8 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
         let core = QueryRanges::from_query_data(spectrum, tolerance, self.mobility_kind(), |rt| {
             self.rt_ms_to_cycle_index(rt)
         });
-        let cycle = query.cycle;
-        assert!(matches!(core.ms2_cycle_range, Restricted(rt) if rt.contains(cycle)));
+        let apex_cycle = query.apex_cycle;
+        assert!(matches!(core.ms2_cycle_range, Restricted(rt) if rt.contains(apex_cycle)));
         add_spectral_precursors(self, spectrum, &core, tolerance, |_, _, _| {});
 
         let profile = QueryRanges {
@@ -470,16 +478,21 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
         };
         core.covering_quad_range(profile.quad_range)
             .for_each_ms2_window(self, |geometry, mut scan| {
-                let row = if scan.peaks.has_frame(cycle) && profile.intersects(geometry) {
-                    query.profile.window(geometry)
+                let sums = if scan.peaks.has_frame(apex_cycle) && profile.intersects(geometry) {
+                    query.profile.fragment_sums(geometry).map(|intensities| {
+                        assert_eq!(intensities.len(), spectrum.fragment_mzs.len());
+                        WindowFragmentSums {
+                            apex_cycle,
+                            intensities,
+                        }
+                    })
                 } else {
                     None
                 };
-                match (core.intersects(geometry), row) {
-                    (true, Some(row)) => scan.add_shared_window(
+                match (core.intersects(geometry), sums) {
+                    (true, Some(sums)) => scan.add_shared_window(
                         spectrum,
-                        row,
-                        cycle,
+                        sums,
                         core.constrain_im_for_quadrupole(geometry),
                         profile.constrain_im_for_quadrupole(geometry),
                     ),
@@ -487,9 +500,9 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
                         scan.mobility = core.constrain_im_for_quadrupole(geometry);
                         scan.add_spectrum(spectrum, |_, _, _| {});
                     }
-                    (false, Some(row)) => {
+                    (false, Some(sums)) => {
                         scan.mobility = profile.constrain_im_for_quadrupole(geometry);
-                        scan.add_profile(&spectrum.fragment_mzs, row, cycle);
+                        scan.add_profile(&spectrum.fragment_mzs, sums);
                     }
                     (false, None) => {}
                 }
@@ -734,7 +747,7 @@ mod mz_tolerance_tests {
                 self.quad_mz
             }
 
-            fn window(&mut self, _: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
+            fn fragment_sums(&mut self, _: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
                 self.values.push([0.0]);
                 Some(self.values.last_mut().unwrap())
             }
@@ -799,7 +812,7 @@ mod mz_tolerance_tests {
         index.add_query(
             &mut ProfiledSpectrum {
                 spectrum: &mut dual,
-                cycle: WindowCycleIndex::new(1),
+                apex_cycle: WindowCycleIndex::new(1),
                 profile: &mut rows,
             },
             &tolerance,
@@ -821,7 +834,7 @@ mod mz_tolerance_tests {
         index.add_query(
             &mut ProfiledSpectrum {
                 spectrum: &mut disjoint,
-                cycle: WindowCycleIndex::new(1),
+                apex_cycle: WindowCycleIndex::new(1),
                 profile: &mut rows,
             },
             &tolerance,

@@ -256,7 +256,7 @@ impl WindowProfile for Profile {
         TupleRange::try_new(self.first as f32, last as f32).expect("positive sweep step")
     }
 
-    fn window(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
+    fn fragment_sums(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
         let (lo, hi) = geometry
             .fragmented_range()
             .expect("validated sweep geometry");
@@ -361,9 +361,9 @@ mod tests {
         let sweep = Sweep::from_sorted(&windows(0.34)).unwrap();
         profile.reset(sweep, 500.0, 2);
         for i in (-10..=10).rev() {
-            let row = profile.window(&bin(i)).unwrap();
-            row[0] = 2.0 + if i == -1 { 9.0 } else { 0.0 };
-            row[1] = 1.0 + if i == 1 { 1.0 } else { 0.0 };
+            let sums = profile.fragment_sums(&bin(i)).unwrap();
+            sums[0] = 2.0 + if i == -1 { 9.0 } else { 0.0 };
+            sums[1] = 1.0 + if i == 1 { 1.0 } else { 0.0 };
         }
         let scores = profile.measure([9., 1.].into_iter());
         assert!((scores.quad_signed + 0.272).abs() < 1e-6);
@@ -377,7 +377,7 @@ mod tests {
         // even at an edge, and the previous two-ion profile must be gone.
         profile.reset(sweep, 500.0, 1);
         for i in 0..=10 {
-            profile.window(&bin(i)).unwrap()[0] = 1.0;
+            profile.fragment_sums(&bin(i)).unwrap()[0] = 1.0;
         }
         let empty = profile.measure([1.].into_iter());
         assert!(empty.quad_signed.is_nan());
