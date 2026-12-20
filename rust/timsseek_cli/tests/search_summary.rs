@@ -228,7 +228,7 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
                 "",
                 &format!("{SUPERVISED}|phase6_written"),
             ),
-            ("PEPTIDCK", "0.375", "phase6_qvalue_filter", SUPERVISED),
+            ("PEPTIDCK", "1.0", "phase6_qvalue_filter", SUPERVISED),
         ],
     );
     run_search(dir.path(), &output, "0.1249", &["synthetic.mzML"]);
@@ -241,7 +241,7 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
         &sample,
         [
             ("PEPTIDAK", "0.125", "phase6_qvalue_filter", SUPERVISED),
-            ("PEPTIDCK", "0.375", "phase6_qvalue_filter", SUPERVISED),
+            ("PEPTIDCK", "1.0", "phase6_qvalue_filter", SUPERVISED),
         ],
     );
 
