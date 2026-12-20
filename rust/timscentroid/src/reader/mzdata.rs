@@ -420,9 +420,8 @@ fn window_key(mz_start: f32, mz_end: f32) -> (i64, i64) {
     )
 }
 
-/// A single isolation window → one ring, with a non-degenerate IM AABB strictly
-/// enclosing the sentinel so `simplify_vw_preserve` cannot collapse coincident
-/// IM corners.
+/// A single isolation rectangle with a non-degenerate mobility range
+/// enclosing the sentinel.
 fn window_scheme(mz_start: f32, mz_end: f32) -> QuadrupoleIsolationScheme {
     QuadrupoleIsolationScheme::from_xxyy(std::iter::once((
         mz_start as f64,
