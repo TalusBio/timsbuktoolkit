@@ -176,6 +176,29 @@ impl QueryRanges {
         }
     }
 
+    fn covering_quad_range(self, other: TupleRange<f32>) -> Self {
+        Self {
+            quad_range: TupleRange::try_new(
+                self.quad_range.start().min(other.start()),
+                self.quad_range.end().max(other.end()),
+            )
+            .expect("union of ordered quadrupole ranges"),
+            ..self
+        }
+    }
+
+    fn intersects(&self, geometry: &QuadrupoleIsolationScheme) -> bool {
+        geometry.intersects(
+            (
+                f64::from(self.quad_range.start()),
+                f64::from(self.quad_range.end()),
+            ),
+            self.im_range
+                .map(|r| (r.start().to_f64(), r.end().to_f64()))
+                .unwrap_or((f64::MIN, f64::MAX)),
+        )
+    }
+
     /// Visit every matching isolation group once, in index order, even if no
     /// fragment peaks match. The collector can initialize window-local state
     /// on entry and finalize it before returning, including for the last group.
@@ -226,6 +249,63 @@ struct FragmentScan<'a> {
 }
 
 impl FragmentScan<'_> {
+    fn add_spectrum<FH: KeyLike, V: PeakAddable<WindowCycleIndex>>(
+        &self,
+        spectrum: &mut SpectralCollector<FH, V>,
+        mut observe_peak: impl FnMut(MsLevel, f64, f32),
+    ) {
+        for ((_, mz), ion) in spectrum.iter_mut_fragments() {
+            self.for_each_peak(*mz, |peak| {
+                *ion += *peak;
+                if peak.intensity > 0.0 {
+                    observe_peak(MsLevel::Ms2, *mz, peak.mz);
+                }
+            });
+        }
+    }
+
+    /// Profile-only windows need intensities from just the selected frame.
+    fn add_profile(mut self, mzs: &[f64], row: &mut [f64], cycle: WindowCycleIndex) {
+        assert_eq!(row.len(), mzs.len());
+        if matches!(self.mobility, Unrestricted) {
+            for (value, &mz) in row.iter_mut().zip(mzs) {
+                *value += self
+                    .peaks
+                    .frame_intensity(cycle, self.mz.mz_range_f32(mz as f32));
+            }
+            return;
+        }
+        self.cycles = Restricted(TupleRange::try_new(cycle, cycle).unwrap());
+        for (value, &mz) in row.iter_mut().zip(mzs) {
+            self.for_each_peak(mz, |peak| *value += f64::from(peak.intensity));
+        }
+    }
+
+    /// Visit shared peaks once. A diagonal window can project to different
+    /// mobility bounds for the spectrum and the wider profile.
+    fn add_shared_window<FH: KeyLike>(
+        &self,
+        spectrum: &mut SpectralCollector<FH, MzMobilityStatsCollector>,
+        row: &mut [f64],
+        cycle: WindowCycleIndex,
+        spectrum_im: OptionallyRestricted<TupleRange<f16>>,
+        profile_im: OptionallyRestricted<TupleRange<f16>>,
+    ) {
+        assert_eq!(row.len(), spectrum.fragment_mzs.len());
+        for (((_, mz), ion), value) in spectrum.iter_mut_fragments().zip(row) {
+            self.for_each_peak(*mz, |peak| {
+                if spectrum_im.is_unrestricted_or(|r| r.contains(peak.mobility_ook0)) {
+                    *ion += *peak;
+                }
+                if peak.cycle_index == cycle
+                    && profile_im.is_unrestricted_or(|r| r.contains(peak.mobility_ook0))
+                {
+                    *value += f64::from(peak.intensity);
+                }
+            });
+        }
+    }
+
     fn for_each_peak(&self, mz: f64, add: impl FnMut(&IndexedPeak<WindowCycleIndex>)) {
         self.peaks.for_each_peak(
             self.mz.mz_range_f32(mz as f32),
@@ -354,20 +434,23 @@ impl<FH: KeyLike> QueriableData<ObservedSpectrum<'_, FH>> for IndexedTimstofPeak
     }
 }
 
-/// A single-cycle MS2 profile alongside the ordinary spectrum. The wider
-/// precursor interval affects only the profile. Both use the same fragment
-/// mass tolerance, and the spectrum keeps its full RT window.
+/// Measure a quadrupole profile at one cycle alongside a spectrum over
+/// its original RT window. Both use the same fragment mass tolerance.
 pub struct ProfiledSpectrum<'a, FH: KeyLike> {
     pub spectrum: &'a mut SpectralCollector<FH, MzMobilityStatsCollector>,
     pub cycle: WindowCycleIndex,
-    pub context: TupleRange<f32>,
     pub profile: &'a mut dyn WindowProfile,
 }
 
-/// Called once for each acquired window in the context, including windows
-/// with no matching peaks. Return one accumulator per fragment in library
-/// order, or None to skip the window. The slice is released on window exit.
 pub trait WindowProfile: Send + Sync {
+    /// Precursor m/z interval to sample along the quadrupole sweep.
+    /// The interval belongs to the profile and leaves the spectrum's
+    /// isolation tolerance unchanged.
+    fn quadrupole_mz_range(&self) -> TupleRange<f32>;
+
+    /// Called once per acquired window intersecting the interval, even
+    /// without matching peaks. Return one accumulator per fragment in
+    /// library order, or None to skip the window.
     fn window(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]>;
 }
 
@@ -380,80 +463,37 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
         let cycle = query.cycle;
         assert!(matches!(core.ms2_cycle_range, Restricted(rt) if rt.contains(cycle)));
         add_spectral_precursors(self, spectrum, &core, tolerance, |_, _, _| {});
-        let context = query.context;
-        let union = QueryRanges {
-            quad_range: TupleRange::try_new(
-                core.quad_range.start().min(context.start()),
-                core.quad_range.end().max(context.end()),
-            )
-            .expect("union of ordered quadrupole ranges"),
+
+        let profile = QueryRanges {
+            quad_range: query.profile.quadrupole_mz_range(),
             ..core
         };
-        let intersects = |geometry: &QuadrupoleIsolationScheme, quad: TupleRange<f32>| {
-            geometry.intersects(
-                (f64::from(quad.start()), f64::from(quad.end())),
-                core.im_range
-                    .map(|r| (r.start().to_f64(), r.end().to_f64()))
-                    .unwrap_or((f64::MIN, f64::MAX)),
-            )
-        };
-        union.for_each_ms2_window(self, |geometry, mut scan| {
-            let in_core = intersects(geometry, core.quad_range);
-            let mut profile = if scan.peaks.has_frame(cycle) && intersects(geometry, context) {
-                query.profile.window(geometry)
-            } else {
-                None
-            };
-            if let Some(row) = &profile {
-                assert_eq!(row.len(), spectrum.fragment_mzs.len());
-            } else if !in_core {
-                return;
-            }
-            // Profile-only windows need no peak materialization, RT interval
-            // or mobility checks on a sweep without a mobility dimension.
-            if !in_core
-                && matches!(core.im_range, Unrestricted)
-                && let Some(row) = profile.as_deref_mut()
-            {
-                for (value, &mz) in row.iter_mut().zip(&spectrum.fragment_mzs) {
-                    *value += scan
-                        .peaks
-                        .frame_intensity(cycle, scan.mz.mz_range_f32(mz as f32));
+        core.covering_quad_range(profile.quad_range)
+            .for_each_ms2_window(self, |geometry, mut scan| {
+                let row = if scan.peaks.has_frame(cycle) && profile.intersects(geometry) {
+                    query.profile.window(geometry)
+                } else {
+                    None
+                };
+                match (core.intersects(geometry), row) {
+                    (true, Some(row)) => scan.add_shared_window(
+                        spectrum,
+                        row,
+                        cycle,
+                        core.constrain_im_for_quadrupole(geometry),
+                        profile.constrain_im_for_quadrupole(geometry),
+                    ),
+                    (true, None) => {
+                        scan.mobility = core.constrain_im_for_quadrupole(geometry);
+                        scan.add_spectrum(spectrum, |_, _, _| {});
+                    }
+                    (false, Some(row)) => {
+                        scan.mobility = profile.constrain_im_for_quadrupole(geometry);
+                        scan.add_profile(&spectrum.fragment_mzs, row, cycle);
+                    }
+                    (false, None) => {}
                 }
-                return;
-            }
-            // For a diagonal isolation the wider quad range can also widen
-            // the projected mobility interval. Clip each output separately.
-            let narrow = in_core.then(|| core.constrain_im_for_quadrupole(geometry));
-            let wide = profile.as_ref().map(|_| {
-                QueryRanges {
-                    quad_range: context,
-                    ..core
-                }
-                .constrain_im_for_quadrupole(geometry)
             });
-            if !in_core {
-                scan.cycles = Restricted(TupleRange::try_new(cycle, cycle).unwrap());
-            }
-            for (i, ((_, mz), ion)) in spectrum.iter_mut_fragments().enumerate() {
-                scan.for_each_peak(*mz, |peak| {
-                    let accepts = |range: OptionallyRestricted<TupleRange<f16>>| {
-                        range
-                            .map(|r| r.contains(peak.mobility_ook0))
-                            .unwrap_or(true)
-                    };
-                    if narrow.is_some_and(accepts) {
-                        *ion += *peak;
-                    }
-                    if peak.cycle_index == cycle
-                        && wide.is_some_and(accepts)
-                        && let Some(row) = profile.as_deref_mut()
-                    {
-                        row[i] += f64::from(peak.intensity);
-                    }
-                });
-            }
-        });
     }
 }
 
@@ -472,14 +512,7 @@ fn add_spectral_query<
 
     add_spectral_precursors(index, aggregator, &ranges, tolerance, &mut observe_peak);
     ranges.for_each_ms2_window(index, |_, scan| {
-        for ((_, mz), ion) in aggregator.iter_mut_fragments() {
-            scan.for_each_peak(*mz, |peak| {
-                *ion += *peak;
-                if peak.intensity > 0.0 {
-                    observe_peak(MsLevel::Ms2, *mz, peak.mz);
-                }
-            });
-        }
+        scan.add_spectrum(aggregator, &mut observe_peak);
     });
 }
 
@@ -692,11 +725,18 @@ mod mz_tolerance_tests {
 
     #[test]
     fn profile_keeps_the_apex_cycle_and_respects_both_mobility_projections() {
-        struct Rows(Vec<[f64; 1]>);
+        struct Rows {
+            quad_mz: TupleRange<f32>,
+            values: Vec<[f64; 1]>,
+        }
         impl WindowProfile for Rows {
+            fn quadrupole_mz_range(&self) -> TupleRange<f32> {
+                self.quad_mz
+            }
+
             fn window(&mut self, _: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
-                self.0.push([0.0]);
-                Some(self.0.last_mut().unwrap())
+                self.values.push([0.0]);
+                Some(self.values.last_mut().unwrap())
             }
         }
         let (ms1, _) = IndexedPeakGroup::testing_new(
@@ -752,23 +792,42 @@ mod mz_tolerance_tests {
         index.add_query(&mut original, &tolerance);
         assert_eq!(original.iter_fragments().next().unwrap().1.weight(), 10.0);
         let mut dual = SpectralCollector::new(&query);
-        let mut rows = Rows(Vec::new());
+        let mut rows = Rows {
+            quad_mz: TupleRange::try_new(497.0, 503.0).unwrap(),
+            values: Vec::new(),
+        };
         index.add_query(
             &mut ProfiledSpectrum {
                 spectrum: &mut dual,
                 cycle: WindowCycleIndex::new(1),
-                context: TupleRange::try_new(497.0, 503.0).unwrap(),
                 profile: &mut rows,
             },
             &tolerance,
         );
         // The acquired empty window contributes zero. The unacquired one
         // must not dilute the profile's background estimate.
-        assert_eq!(rows.0, [[6.0], [16.0], [0.0]]);
+        assert_eq!(rows.values, [[6.0], [16.0], [0.0]]);
         assert_eq!(
             serde_json::to_value(&original).unwrap(),
             serde_json::to_value(&dual).unwrap()
         );
+
+        // Disjoint windows without mobility exercise the ordinary spectrum
+        // path and the profile's direct frame lookup in the same query.
+        let index = index.with_mobility_kind(MobilityKind::Absent);
+        rows.quad_mz = TupleRange::try_new(502.4, 502.6).unwrap();
+        rows.values.clear();
+        let mut disjoint = SpectralCollector::new(&query);
+        index.add_query(
+            &mut ProfiledSpectrum {
+                spectrum: &mut disjoint,
+                cycle: WindowCycleIndex::new(1),
+                profile: &mut rows,
+            },
+            &tolerance,
+        );
+        assert_eq!(rows.values, [[16.0]]);
+        assert_eq!(disjoint.iter_fragments().next().unwrap().1.weight(), 14.0);
     }
 
     #[test]

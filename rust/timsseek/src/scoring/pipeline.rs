@@ -19,7 +19,7 @@
 //!    and the [`calibrant_rank`] at the pick.
 //! 2. **Main scoring**, one kernel per query: [`Scorer::admits`], extraction
 //!    within the bounds, fill, [`profile_argmax`], [`measure_apex`], Poisson
-//!    evidence on the raw pick, [`QueryBounds::at_apex`], [`measure_spectrum`]
+//!    evidence on the raw pick, the apex spectrum and optional transmission,
 //!    and `assemble_row`; or a reject with its stage.
 
 use super::blocks::transmission::{
@@ -33,10 +33,7 @@ use crate::data_sources::reference_library::{
     ReferenceLibrary,
 };
 use crate::errors::TimsSeekError;
-use crate::rt_calibration::{
-    ObservedRTSeconds,
-    ScoringCalibration,
-};
+use crate::rt_calibration::ScoringCalibration;
 use crate::scoring::query_bounds::QueryBounds;
 use crate::traits::BatchIndex;
 use crate::utils::maybe_par::BlockWorkers;
@@ -52,7 +49,6 @@ use timscentroid::rt_mapping::{
     RTIndex,
 };
 use timsquery::models::FlatIdx;
-use timsquery::models::indexed_data::ProfiledSpectrum;
 use timsquery::traits::{
     KeyLike,
     Target,
@@ -100,7 +96,6 @@ use super::skip::{
 use super::spectrum::{
     SpectralBlocks,
     SpectrumScratch,
-    measure_spectrum,
 };
 use super::timings::{
     PrescoreTimings,
@@ -342,6 +337,7 @@ fn assemble_row<K: KeyLike>(
     apex: ApexBlocks,
     poisson: PoissonEvidence,
     spectral: SpectralBlocks,
+    transmission: Transmission,
     mobility_scoreable: bool,
 ) -> ScoringFields {
     let ApexBlocks {
@@ -381,7 +377,7 @@ fn assemble_row<K: KeyLike>(
         ion_errors,
         rel_intensities,
         shadow: ShadowScores::default(),
-        transmission: Transmission::MISSING,
+        transmission,
         poisson,
     };
     if !mobility_scoreable {
@@ -532,36 +528,12 @@ impl<I: ScorerQueriable> Scorer<I> {
         })?;
         let pick = *located.pick();
 
-        let (spectral, transmission) = timed!(timings.spectral_query, {
-            let rt = bounds.at_apex(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
+        let (spectral, transmission) = timed!(
+            timings.spectral_query,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum").in_scope(|| {
-                let Some(sweep) = batch.sweep else {
-                    return (
-                        measure_spectrum(&self.index, query, rt, bounds, spectrum),
-                        Transmission::MISSING,
-                    );
-                };
-                let profile = profile.get_or_insert_with(Profile::new);
-                let context =
-                    profile.reset(sweep, query.mono_precursor_mz(), query.fragment_count());
-                let cycle = extraction.chromatograms.cycle_offset() + pick.cycle();
-                let cycle =
-                    MS1CycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle")).into();
-                spectrum.requery(&self.index, query, rt, bounds, |collector, peak| {
-                    self.index.add_query(
-                        &mut ProfiledSpectrum {
-                            spectrum: collector,
-                            cycle,
-                            context,
-                            profile,
-                        },
-                        peak,
-                    );
-                });
-                let scores = profile.measure(query.iter_expected_fragments().map(|(_, p)| p));
-                (spectrum.blocks(query), scores)
+                spectrum.measure_at_apex(&self.index, query, &located, bounds, batch.sweep, profile)
             })
-        });
+        );
 
         let shadow_context = batch.shadow.context(
             query,
@@ -570,7 +542,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             pick.cycle(),
             apex.peak_width_cycles,
         );
-        let mut scoring = timed!(
+        let scoring = timed!(
             timings.assembly,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
                 || {
@@ -580,12 +552,12 @@ impl<I: ScorerQueriable> Scorer<I> {
                         apex,
                         poisson,
                         spectral,
+                        transmission,
                         self.index.mobility_kind().is_scoreable(),
                     )
                 }
             )
         );
-        scoring.transmission = transmission;
         Ok(ScoredCandidate {
             scoring,
             shadow_context,
@@ -804,6 +776,7 @@ mod tests {
             apex,
             PoissonEvidence::MISSING,
             spectral,
+            Transmission::MISSING,
             mobility_scoreable,
         )
     }

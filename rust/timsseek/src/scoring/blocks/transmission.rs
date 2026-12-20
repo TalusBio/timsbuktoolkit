@@ -166,7 +166,7 @@ impl Profile {
         }
     }
 
-    pub(crate) fn reset(&mut self, sweep: Sweep, precursor: f64, ions: usize) -> TupleRange<f32> {
+    pub(crate) fn reset(&mut self, sweep: Sweep, precursor: f64, ions: usize) {
         assert!((1..=MAX_FRAGMENTS).contains(&ions));
         self.ions = ions;
         self.bins = 2 * sweep.radius + 1;
@@ -177,8 +177,6 @@ impl Profile {
         self.offsets[..self.bins].fill(None);
         self.values.resize(self.bins * ions, 0.0);
         self.values.fill(0.0);
-        let last = self.first + (self.bins - 1) as f64 * self.step;
-        TupleRange::try_new(self.first as f32, last as f32).expect("positive sweep step")
     }
 
     pub(crate) fn measure(&self, predictions: impl Iterator<Item = f32>) -> Transmission {
@@ -252,6 +250,12 @@ impl Profile {
 }
 
 impl WindowProfile for Profile {
+    fn quadrupole_mz_range(&self) -> TupleRange<f32> {
+        assert!(self.bins > 0, "reset the profile before querying");
+        let last = self.first + (self.bins - 1) as f64 * self.step;
+        TupleRange::try_new(self.first as f32, last as f32).expect("positive sweep step")
+    }
+
     fn window(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
         let (lo, hi) = geometry
             .fragmented_range()
@@ -333,6 +337,22 @@ mod tests {
         let mut gap = windows(0.34);
         gap[4].0 += 0.15;
         assert!(Sweep::from_sorted(&gap).is_none());
+    }
+
+    #[test]
+    fn profile_range_follows_the_nearest_window_center_on_reset() {
+        let sweep = Sweep::from_sorted(&windows(0.34)).unwrap();
+        let mut profile = Profile::new();
+        profile.reset(sweep, 500.1, 1);
+        assert_eq!(
+            profile.quadrupole_mz_range(),
+            TupleRange::try_new(496.6, 503.4).unwrap()
+        );
+        profile.reset(sweep, 500.3, 1);
+        assert_eq!(
+            profile.quadrupole_mz_range(),
+            TupleRange::try_new(496.94, 503.74).unwrap()
+        );
     }
 
     #[test]
