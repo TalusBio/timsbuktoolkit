@@ -47,6 +47,15 @@ pub enum ResultMode {
 }
 
 impl ResultMode {
+    #[must_use]
+    pub fn for_library(library: &ReferenceLibrary) -> Self {
+        if library.has_decoys() {
+            Self::Rescored
+        } else {
+            Self::Raw
+        }
+    }
+
     /// The `result_mode` Parquet metadata value.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -93,15 +102,19 @@ impl<'a> RunPlan<'a> {
     /// has decoys.
     #[must_use]
     pub fn new(library: &'a ReferenceLibrary) -> Self {
-        let mode = if library.has_decoys() {
-            ResultMode::Rescored
-        } else {
-            ResultMode::Raw
-        };
+        Self::with_transmission(library, false)
+    }
+
+    pub(crate) fn with_transmission(library: &'a ReferenceLibrary, enabled: bool) -> Self {
+        let mode = ResultMode::for_library(library);
         let has_rt = library.geometry().rt_axis() != &timsquery::RtAxis::Absent;
         let isotopes = library.scoring_plan().fragment_isotopes().enabled;
-        let mut linear_dropped = Vec::with_capacity(2);
-        let mut nonlinear_dropped = Vec::with_capacity(2);
+        let mut linear_dropped = Vec::with_capacity(3);
+        let mut nonlinear_dropped = Vec::with_capacity(3);
+        if !enabled {
+            linear_dropped.push(ScoringFields::TRANSMISSION_LINEAR);
+            nonlinear_dropped.push(ScoringFields::TRANSMISSION_NONLINEAR);
+        }
         if !has_rt {
             linear_dropped.push(ScoringFields::RT_LINEAR);
             nonlinear_dropped.push(ScoringFields::RT_NONLINEAR);

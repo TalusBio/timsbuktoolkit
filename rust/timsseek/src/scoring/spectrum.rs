@@ -65,7 +65,9 @@ pub fn measure_spectrum<I: ScorerQueriable>(
     bounds: &QueryBounds,
     scratch: &mut SpectrumScratch,
 ) -> SpectralBlocks {
-    scratch.requery(index, query, rt, bounds);
+    scratch.requery(index, query, rt, bounds, |spectrum, peak| {
+        index.add_query(spectrum, peak)
+    });
     scratch.blocks(query)
 }
 
@@ -77,6 +79,10 @@ impl SpectrumScratch {
         query: &RefQuery<'_>,
         rt: ResolvedRt,
         bounds: &QueryBounds,
+        primary: impl FnOnce(
+            &mut SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
+            &timsquery::PeakTolerance,
+        ),
     ) {
         let (center, peak) = bounds.primary_peak(query);
         let spectral_query = ExtractionQuery::new(query, rt).with_mobility(center);
@@ -84,7 +90,7 @@ impl SpectrumScratch {
             .refined
             .get_or_insert_with(|| SpectralCollector::new(&spectral_query));
         refined.reset_with(&spectral_query);
-        index.add_query(refined, &peak);
+        primary(refined, &peak);
         let mobility = recentering_mobility(refined);
         let refined_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
         refined.reset_with(&refined_query);

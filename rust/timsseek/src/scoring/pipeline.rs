@@ -22,6 +22,11 @@
 //!    evidence on the raw pick, [`QueryBounds::at_apex`], [`measure_spectrum`]
 //!    and `assemble_row`; or a reject with its stage.
 
+use super::blocks::transmission::{
+    Profile,
+    Sweep,
+    Transmission,
+};
 use crate::data_sources::reference_library::{
     ExpectedIntensity,
     RefQuery,
@@ -33,7 +38,10 @@ use crate::rt_calibration::{
     ScoringCalibration,
 };
 use crate::scoring::query_bounds::QueryBounds;
-use crate::traits::Ms2WindowAccess;
+use crate::traits::{
+    Ms2WindowAccess,
+    ProfiledIndex,
+};
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
     IonAnnot,
@@ -47,6 +55,7 @@ use timscentroid::rt_mapping::{
     RTIndex,
 };
 use timsquery::models::FlatIdx;
+use timsquery::models::indexed_data::ProfiledSpectrum;
 use timsquery::traits::{
     KeyLike,
     Target,
@@ -164,6 +173,7 @@ impl Rejected {
 
 struct BatchScoring<'a> {
     calibration: &'a ScoringCalibration,
+    sweep: Option<Sweep>,
     shadow: ShadowRun<'a>,
 }
 
@@ -178,7 +188,7 @@ pub struct BatchScorer<'a, I: ScorerQueriable> {
     workers: BlockWorkers<MainWorker>,
 }
 
-impl<'a, I: ScorerQueriable> BatchScorer<'a, I> {
+impl<'a, I: ProfiledIndex> BatchScorer<'a, I> {
     pub fn library(&self) -> &'a ReferenceLibrary {
         self.library
     }
@@ -287,6 +297,7 @@ impl CalibrantWorker {
 /// (smoothing buffers only when `spec` smooths), apex measurement scratch
 /// and the at-apex spectrum collectors.
 pub struct MainWorker {
+    profile: Option<Profile>,
     pub(crate) extraction: Option<Extraction<IonAnnot>>,
     pub(crate) traces: TraceBuffers,
     pub(crate) apex: ApexScratch,
@@ -303,6 +314,7 @@ impl MainWorker {
             traces: TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS),
             apex: ApexScratch::new(TOP_N_FRAGMENTS),
             spectrum: SpectrumScratch::default(),
+            profile: None,
         }
     }
 }
@@ -372,6 +384,7 @@ fn assemble_row<K: KeyLike>(
         ion_errors,
         rel_intensities,
         shadow: ShadowScores::default(),
+        transmission: Transmission::MISSING,
         poisson,
     };
     if !mobility_scoreable {
@@ -445,7 +458,10 @@ impl<I: ScorerQueriable> Scorer<I> {
         worker: &mut MainWorker,
         timings: &mut ScoreTimings,
         trace: Option<&mut Phase3Trace>,
-    ) -> Result<ScoredCandidate, Rejected> {
+    ) -> Result<ScoredCandidate, Rejected>
+    where
+        I: ProfiledIndex,
+    {
         if !self.admits(query) {
             return Err(Rejected {
                 stage: Phase3Stage::PrecursorRange,
@@ -459,6 +475,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             traces,
             apex: apex_scratch,
             spectrum,
+            profile,
         } = worker;
 
         let extracted = timed!(
@@ -518,10 +535,35 @@ impl<I: ScorerQueriable> Scorer<I> {
         })?;
         let pick = *located.pick();
 
-        let spectral = timed!(timings.spectral_query, {
+        let (spectral, transmission) = timed!(timings.spectral_query, {
             let rt = bounds.at_apex(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum")
-                .in_scope(|| measure_spectrum(&self.index, query, rt, bounds, spectrum))
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum").in_scope(|| {
+                let Some(sweep) = batch.sweep else {
+                    return (
+                        measure_spectrum(&self.index, query, rt, bounds, spectrum),
+                        Transmission::MISSING,
+                    );
+                };
+                let profile = profile.get_or_insert_with(Profile::new);
+                let context =
+                    profile.reset(sweep, query.mono_precursor_mz(), query.fragment_count());
+                let cycle = extraction.chromatograms.cycle_offset() + pick.cycle();
+                let cycle =
+                    MS1CycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle")).into();
+                spectrum.requery(&self.index, query, rt, bounds, |collector, peak| {
+                    self.index.add_query(
+                        &mut ProfiledSpectrum {
+                            spectrum: collector,
+                            cycle,
+                            context,
+                            profile,
+                        },
+                        peak,
+                    );
+                });
+                let scores = profile.measure(query.iter_expected_fragments().map(|(_, p)| p));
+                (spectrum.blocks(query), scores)
+            })
         });
 
         let shadow_context = batch.shadow.context(
@@ -531,7 +573,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             pick.cycle(),
             apex.peak_width_cycles,
         );
-        let scoring = timed!(
+        let mut scoring = timed!(
             timings.assembly,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
                 || {
@@ -546,6 +588,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                 }
             )
         );
+        scoring.transmission = transmission;
         Ok(ScoredCandidate {
             scoring,
             shadow_context,
@@ -563,16 +606,37 @@ impl<I: ScorerQueriable> Scorer<I> {
     where
         I: Ms2WindowAccess,
     {
-        Ok(BatchScorer {
-            scorer: self,
-            library,
-            batch: BatchScoring {
-                calibration,
-                shadow: self.prepare_shadows(calibration.bounds())?,
+        self.batch_scorer_with_plan(library, calibration, traces)
+            .map(|(_, batches)| batches)
+    }
+
+    /// Bind the feature lanes and extraction to the same acquisition. The
+    /// plan only borrows the library and can outlive the phase 3 trace slots.
+    pub fn batch_scorer_with_plan<'a, 'lib: 'a>(
+        &'a self,
+        library: &'lib ReferenceLibrary,
+        calibration: &'a ScoringCalibration,
+        traces: Option<&'a TraceSlots>,
+    ) -> Result<(super::RunPlan<'lib>, BatchScorer<'a, I>), TimsSeekError>
+    where
+        I: Ms2WindowAccess,
+    {
+        let sweep = Sweep::detect(&self.index);
+        let plan = super::RunPlan::with_transmission(library, sweep.is_some());
+        Ok((
+            plan,
+            BatchScorer {
+                scorer: self,
+                library,
+                batch: BatchScoring {
+                    calibration,
+                    sweep,
+                    shadow: self.prepare_shadows(calibration.bounds())?,
+                },
+                traces,
+                workers: BlockWorkers::new(),
             },
-            traces,
-            workers: BlockWorkers::new(),
-        })
+        ))
     }
 
     /// Calibrant search for one query: the pick and the calibrant rank at

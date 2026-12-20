@@ -71,6 +71,19 @@ impl<I> ScorerQueriable for I where
 {
 }
 
+/// Phase 3 can collect an apex-cycle profile as part of a spectrum query.
+pub trait ProfiledIndex:
+    ScorerQueriable
+    + for<'a> QueriableData<timsquery::models::indexed_data::ProfiledSpectrum<'a, IonAnnot>>
+{
+}
+
+impl<I> ProfiledIndex for I where
+    I: ScorerQueriable
+        + for<'a> QueriableData<timsquery::models::indexed_data::ProfiledSpectrum<'a, IonAnnot>>
+{
+}
+
 pub trait MappableRTCycles {
     fn ms1_cycle_mapping(
         &self,

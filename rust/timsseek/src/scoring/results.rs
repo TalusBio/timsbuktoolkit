@@ -22,6 +22,7 @@ use super::blocks::relative_intensities::RelativeIntensities;
 use super::blocks::result_meta::ResultMeta;
 use super::blocks::rt::Rt;
 use super::blocks::shadow::ShadowScores;
+use super::blocks::transmission::Transmission;
 use super::shadow::ShadowContext;
 
 /// Shared scoring fields produced by Phase 3, as a composition of typed
@@ -77,6 +78,8 @@ pub struct ScoringFields {
     pub rel_intensities: RelativeIntensities,
     #[block]
     pub shadow: ShadowScores,
+    #[block]
+    pub transmission: Transmission,
     #[block]
     pub poisson: PoissonEvidence,
 }
@@ -148,6 +151,7 @@ impl alloc_track::HeapSize for ScoringFields {
             rel_intensities: _,
             shadow: _,
             poisson: _,
+            transmission: _,
         } = self;
         0
     }

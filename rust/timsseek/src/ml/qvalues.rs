@@ -854,9 +854,31 @@ mod feature_tests {
         RunPlan::new(library)
     }
 
+    #[test]
+    fn only_a_sweep_adds_transmission_to_the_model() {
+        let sweep = RunPlan::with_transmission(library(), true);
+        let ordinary = plan();
+        assert_eq!(sweep.width(), ordinary.width() + 6);
+        for name in [
+            "quad_signed",
+            "quad_error",
+            "quad_local",
+            "quad_compact",
+            "quad_spread",
+            "quad_spectrum",
+        ] {
+            assert!(!ordinary.names().iter().any(|s| s.as_ref() == name));
+            assert_eq!(
+                sweep.names().iter().filter(|s| s.as_ref() == name).count(),
+                1
+            );
+        }
+    }
+
     /// Lane widths of a library with RT, fragment isotopes and every sequence
     /// operation enabled.
-    const LINEAR_NCOLS: usize = ScoringFields::LINEAR_LEN + Derived::LINEAR_LEN;
+    const LINEAR_NCOLS: usize = ScoringFields::LINEAR_LEN + Derived::LINEAR_LEN
+        - crate::scoring::blocks::transmission::Transmission::LINEAR_LEN;
     const BASE_NONLINEAR_NCOLS: usize = ScoringFields::NONLINEAR_LEN + Derived::NONLINEAR_LEN;
     const NONLINEAR_NCOLS: usize = BASE_NONLINEAR_NCOLS
         + sequence_counts::ResidueCounts::NONLINEAR_LEN
