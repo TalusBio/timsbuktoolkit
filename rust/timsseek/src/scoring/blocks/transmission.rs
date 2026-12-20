@@ -67,28 +67,54 @@ impl Sweep {
             return None;
         }
         let mut windows = Vec::with_capacity(groups.len());
-        for (geometry, _) in groups {
+        for (group, (geometry, _)) in groups.iter().enumerate() {
             let [RingShape::Aabb { mz, .. }] = geometry.shapes() else {
                 return None;
             };
-            windows.push((mz.0.midpoint(mz.1), mz.1 - mz.0));
+            windows.push((mz.0.midpoint(mz.1), mz.1 - mz.0, group));
         }
         windows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let sweep = Self::from_sorted(&windows)?;
-        // Staggered windows can have regular centers but sample different
-        // cycles. Do not interpret those missing acquisitions as intensity 0.
+        // A sweep can stop short at either end. Require a contiguous scan on
+        // every cycle and at least one full profile common to all cycles.
+        // Alternating windows on a staggered grid fail the contiguity check.
         let cycles = index.ms1_cycle_mapping().len();
-        for (_, peaks) in groups {
-            for cycle in 0..cycles {
-                if !peaks.has_frame(WindowCycleIndex::new(cycle as u32)) {
+        if cycles == 0 {
+            return None;
+        }
+        let mut common = 0..windows.len();
+        for cycle in 0..cycles {
+            let cycle = WindowCycleIndex::new(cycle as u32);
+            let mut acquired = windows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &(_, _, group))| groups[group].1.has_frame(cycle).then_some(i));
+            let start = acquired.next()?;
+            let mut end = start + 1;
+            for i in acquired {
+                if i != end {
                     return None;
                 }
+                end += 1;
+            }
+            common.start = common.start.max(start);
+            common.end = common.end.min(end);
+            if common.len() < 2 * sweep.radius + 1 {
+                return None;
             }
         }
+        tracing::info!(
+            cycles,
+            windows = windows.len(),
+            common_windows = common.len(),
+            step_mz = sweep.step,
+            radius = sweep.radius,
+            "Quadrupole transmission scoring enabled"
+        );
         Some(sweep)
     }
 
-    fn from_sorted(windows: &[(f64, f64)]) -> Option<Self> {
+    fn from_sorted(windows: &[(f64, f64, usize)]) -> Option<Self> {
         let first = windows.first()?.0;
         let step = (windows.last()?.0 - first) / (windows.len() - 1) as f64;
         if !(step > 0.0 && step <= ALIGNMENT_SIGMA) {
@@ -100,7 +126,7 @@ impl Sweep {
         }
         // Allow small rounding errors in mzML boundaries, never a missing
         // or doubled step, a gap or a set of broad overlapping rectangles.
-        for (i, &(center, width)) in windows.iter().enumerate() {
+        for (i, &(center, width, _)) in windows.iter().enumerate() {
             if (center - first - i as f64 * step).abs() > 0.01 || (width - step).abs() > 0.01 {
                 return None;
             }
@@ -245,15 +271,55 @@ impl WindowProfile for Profile {
 mod tests {
     use super::*;
 
-    fn windows(step: f64) -> Vec<(f64, f64)> {
+    fn windows(step: f64) -> Vec<(f64, f64, usize)> {
         (-10..=10)
-            .map(|i| (500.0 + f64::from(i) * step, step))
+            .enumerate()
+            .map(|(group, i)| (500.0 + f64::from(i) * step, step, group))
             .collect()
     }
 
     fn bin(i: i32) -> QuadrupoleIsolationScheme {
         let center = 500.0 + f64::from(i) * 0.34;
         QuadrupoleIsolationScheme::from_xxyy([(center - 0.17, center + 0.17, 0.0, 2.0)].into_iter())
+    }
+
+    fn two_cycles(second: impl Fn(i32) -> bool) -> timscentroid::IndexedTimstofPeaks {
+        use timscentroid::indexing::{
+            IndexedPeak,
+            IndexedPeakGroup,
+        };
+        use timscentroid::rt_mapping::{
+            CycleToRTMapping,
+            MS1CycleIndex,
+        };
+
+        fn group<T: RTIndex>() -> IndexedPeakGroup<T> {
+            let peak = IndexedPeak {
+                mz: 300.0,
+                intensity: 1.0,
+                mobility_ook0: half::f16::ONE,
+                cycle_index: T::new(0),
+            };
+            IndexedPeakGroup::testing_new(vec![peak], CycleToRTMapping::new(vec![0, 1000]), 4).0
+        }
+        // Acquisition order need not match the order of the index.
+        let groups = (-11..=11)
+            .rev()
+            .map(|i| (bin(i), group().with_frame_presence(vec![true, second(i)])))
+            .collect();
+        timscentroid::IndexedTimstofPeaks::from_parts(group::<MS1CycleIndex>(), groups)
+            .with_mobility_kind(MobilityKind::Absent)
+    }
+
+    #[test]
+    fn sweep_allows_clipped_ends_but_rejects_interior_gaps() {
+        assert!(Sweep::detect(&two_cycles(|_| true)).is_some());
+        assert!(Sweep::detect(&two_cycles(|i| i < 11)).is_some());
+        assert!(Sweep::detect(&two_cycles(|i| i.abs() <= 10)).is_some());
+        assert!(Sweep::detect(&two_cycles(|i| i != 0)).is_none());
+        assert!(Sweep::detect(&two_cycles(|i| i % 2 == 0)).is_none());
+        assert!(Sweep::detect(&two_cycles(|i| i.abs() < 10)).is_none());
+        assert!(Sweep::detect(&two_cycles(|_| false)).is_none());
     }
 
     #[test]

@@ -699,6 +699,8 @@ mod mz_tolerance_tests {
         );
         let adjacent =
             QuadrupoleIsolationScheme::from_xxyy([(502.0, 503.0, 0.98, 1.03)].into_iter());
+        let empty = QuadrupoleIsolationScheme::from_xxyy([(498.0, 499.0, 0.98, 1.03)].into_iter());
+        let absent = QuadrupoleIsolationScheme::from_xxyy([(497.0, 498.0, 0.98, 1.03)].into_iter());
         let mut upper = peak(300.0, 4.0);
         upper.mobility_ook0 = f16::from_f32(1.02);
         let mut earlier = peak(300.0, 8.0);
@@ -708,6 +710,11 @@ mod mz_tolerance_tests {
             vec![
                 (stepped, group(vec![peak(300.0, 2.0), upper, earlier])),
                 (adjacent, group(vec![peak(300.0, 16.0), earlier])),
+                (empty, group(vec![earlier])),
+                (
+                    absent,
+                    group(vec![earlier]).with_frame_presence(vec![true, false, false]),
+                ),
             ],
         );
         let source = OwnedTarget::<usize>::builder()
@@ -742,7 +749,9 @@ mod mz_tolerance_tests {
             },
             &tolerance,
         );
-        assert_eq!(rows.0, [[6.0], [16.0]]);
+        // The acquired empty window contributes zero. The unacquired one
+        // must not dilute the profile's background estimate.
+        assert_eq!(rows.0, [[6.0], [16.0], [0.0]]);
         assert_eq!(
             serde_json::to_value(&original).unwrap(),
             serde_json::to_value(&dual).unwrap()
