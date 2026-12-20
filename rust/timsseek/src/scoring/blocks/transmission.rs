@@ -20,6 +20,7 @@ use timsseek_macros::ScoreBlock;
 
 // In precursor m/z. On the 0.3404 grid the profile has ten bins per side.
 const HALF_SPAN: f64 = 3.4;
+const MAX_STEP: f64 = 0.35;
 const ALIGNMENT_SIGMA: f64 = 0.35;
 const CENTRAL_RADIUS: f64 = 1.35;
 const MAX_RADIUS: usize = 32;
@@ -117,7 +118,7 @@ impl Sweep {
     fn from_sorted(windows: &[(f64, f64, usize)]) -> Option<Self> {
         let first = windows.first()?.0;
         let step = (windows.last()?.0 - first) / (windows.len() - 1) as f64;
-        if !(step > 0.0 && step <= ALIGNMENT_SIGMA) {
+        if !(step > 0.0 && step <= MAX_STEP) {
             return None;
         }
         let radius = (HALF_SPAN / step).round() as usize;

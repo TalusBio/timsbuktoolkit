@@ -38,10 +38,7 @@ use crate::rt_calibration::{
     ScoringCalibration,
 };
 use crate::scoring::query_bounds::QueryBounds;
-use crate::traits::{
-    Ms2WindowAccess,
-    ProfiledIndex,
-};
+use crate::traits::BatchIndex;
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
     IonAnnot,
@@ -180,7 +177,7 @@ struct BatchScoring<'a> {
 type TraceSlots = HashMap<FlatIdx, Mutex<Phase3Trace>>;
 
 /// Scratch and run inputs shared by successive Phase 3 batches.
-pub struct BatchScorer<'a, I: ScorerQueriable> {
+pub struct BatchScorer<'a, I: BatchIndex> {
     scorer: &'a Scorer<I>,
     library: &'a ReferenceLibrary,
     batch: BatchScoring<'a>,
@@ -188,7 +185,7 @@ pub struct BatchScorer<'a, I: ScorerQueriable> {
     workers: BlockWorkers<MainWorker>,
 }
 
-impl<'a, I: ProfiledIndex> BatchScorer<'a, I> {
+impl<'a, I: BatchIndex> BatchScorer<'a, I> {
     pub fn library(&self) -> &'a ReferenceLibrary {
         self.library
     }
@@ -460,7 +457,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         trace: Option<&mut Phase3Trace>,
     ) -> Result<ScoredCandidate, Rejected>
     where
-        I: ProfiledIndex,
+        I: BatchIndex,
     {
         if !self.admits(query) {
             return Err(Rejected {
@@ -604,10 +601,19 @@ impl<I: ScorerQueriable> Scorer<I> {
         traces: Option<&'a TraceSlots>,
     ) -> Result<BatchScorer<'a, I>, TimsSeekError>
     where
-        I: Ms2WindowAccess,
+        I: BatchIndex,
     {
-        self.batch_scorer_with_plan(library, calibration, traces)
-            .map(|(_, batches)| batches)
+        Ok(BatchScorer {
+            scorer: self,
+            library,
+            batch: BatchScoring {
+                calibration,
+                sweep: Sweep::detect(&self.index),
+                shadow: self.prepare_shadows(calibration.bounds())?,
+            },
+            traces,
+            workers: BlockWorkers::new(),
+        })
     }
 
     /// Bind the feature lanes and extraction to the same acquisition. The
@@ -619,24 +625,11 @@ impl<I: ScorerQueriable> Scorer<I> {
         traces: Option<&'a TraceSlots>,
     ) -> Result<(super::RunPlan<'lib>, BatchScorer<'a, I>), TimsSeekError>
     where
-        I: Ms2WindowAccess,
+        I: BatchIndex,
     {
-        let sweep = Sweep::detect(&self.index);
-        let plan = super::RunPlan::with_transmission(library, sweep.is_some());
-        Ok((
-            plan,
-            BatchScorer {
-                scorer: self,
-                library,
-                batch: BatchScoring {
-                    calibration,
-                    sweep,
-                    shadow: self.prepare_shadows(calibration.bounds())?,
-                },
-                traces,
-                workers: BlockWorkers::new(),
-            },
-        ))
+        let batches = self.batch_scorer(library, calibration, traces)?;
+        let plan = super::RunPlan::with_transmission(library, batches.batch.sweep.is_some());
+        Ok((plan, batches))
     }
 
     /// Calibrant search for one query: the pick and the calibrant rank at

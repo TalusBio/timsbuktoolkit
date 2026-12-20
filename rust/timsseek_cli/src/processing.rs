@@ -40,6 +40,7 @@ use timsseek::scoring::{
     ScoredCandidate,
     TargetDecoyCounts,
 };
+use timsseek::traits::BatchIndex;
 use tracing::{
     debug,
     debug_span,
@@ -60,8 +61,7 @@ impl SearchSetup<'_> {
         output_dir: &Path,
     ) -> Result<PipelineReport, TimsSeekError>
     where
-        I: timsseek::traits::ProfiledIndex
-            + timsseek::traits::Ms2WindowAccess
+        I: BatchIndex
             + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>
             + alloc_track::HeapSize,
     {
@@ -279,7 +279,7 @@ fn write_passing_rows(
     feature = "instrumentation",
     tracing::instrument(name = "phase3_score", skip_all, level = "trace")
 )]
-fn score_library<I: timsseek::traits::ProfiledIndex>(
+fn score_library<I: BatchIndex>(
     batches: &mut BatchScorer<'_, I>,
     chunk_size: usize,
     report: &mut PipelineReport,

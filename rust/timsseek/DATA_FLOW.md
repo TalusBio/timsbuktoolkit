@@ -59,6 +59,12 @@ enables fragment isotopes. Its kernel (`scoring/pipeline.rs`) assembles the
 `ScoringFields` row from these blocks, neutralizing mobility once when the
 run has no scoreable mobility axis.
 
+For a fine, regular quadrupole sweep without mobility, the first spectrum
+query also collects fragment intensities across windows at the picked cycle.
+[`transmission.rs`](src/scoring/blocks/transmission.rs) defines the acquisition
+checks and the six rescoring features. Other acquisitions omit those model
+inputs. The corresponding Parquet columns hold NaN when unavailable.
+
 ## Rescoring
 
 Four interchangeable rescorers in `ml/qvalues.rs`, selected by the
