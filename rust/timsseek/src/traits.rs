@@ -1,6 +1,7 @@
 //! Trait definitions for timsseek query patterns.
 
 use crate::IonAnnot;
+use timsquery::models::indexed_data::ProfiledSpectrum;
 use timsquery::{
     ChromatogramCollector,
     MzMobilityStatsCollector,
@@ -68,6 +69,19 @@ impl<I> ScorerQueriable for I where
         + QueriableData<SpectralCollector<IonAnnot, MzMobilityStatsCollector>>
         + QueriableData<SpectralCollector<IonAnnot, f32>>
         + MappableRTCycles
+{
+}
+
+/// Phase 3 needs the isolation schedule for shadow scoring and can collect
+/// an apex-cycle profile during the ordinary spectrum query. Calibration
+/// and standalone spectrum measurements don't require these capabilities.
+pub trait BatchIndex:
+    ScorerQueriable + Ms2WindowAccess + for<'a> QueriableData<ProfiledSpectrum<'a, IonAnnot>>
+{
+}
+
+impl<I> BatchIndex for I where
+    I: ScorerQueriable + Ms2WindowAccess + for<'a> QueriableData<ProfiledSpectrum<'a, IonAnnot>>
 {
 }
 

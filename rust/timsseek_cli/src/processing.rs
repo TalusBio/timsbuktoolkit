@@ -12,6 +12,7 @@ use crate::search::SearchSetup;
 use indicatif::ProgressIterator;
 use std::path::Path;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
+use timsseek::IonAnnot;
 use timsseek::errors::TimsSeekError;
 use timsseek::ml::qvalues::{
     ThresholdCounts,
@@ -39,10 +40,7 @@ use timsseek::scoring::{
     ScoredCandidate,
     TargetDecoyCounts,
 };
-use timsseek::{
-    IonAnnot,
-    ScorerQueriable,
-};
+use timsseek::traits::BatchIndex;
 use tracing::{
     debug,
     debug_span,
@@ -63,8 +61,7 @@ impl SearchSetup<'_> {
         output_dir: &Path,
     ) -> Result<PipelineReport, TimsSeekError>
     where
-        I: ScorerQueriable
-            + timsseek::traits::Ms2WindowAccess
+        I: BatchIndex
             + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>
             + alloc_track::HeapSize,
     {
@@ -73,8 +70,7 @@ impl SearchSetup<'_> {
         let mut trace = self.trace_selection.map(PrecursorTrace::new);
         let broad =
             ScoringCalibration::broad(&analysis.tolerance, scorer.index.ms1_cycle_mapping());
-        let plan = RunPlan::new(library);
-        let mode = plan.mode();
+        let mode = ResultMode::for_library(library);
         let mut report = PipelineReport {
             raw_scores: mode == ResultMode::Raw,
             ..Default::default()
@@ -95,12 +91,12 @@ impl SearchSetup<'_> {
             source,
             path: Some(path.clone()),
         };
-        let open_writer = || ResultParquetWriter::new(&path, 20_000, &plan).map_err(io_error);
-        let mut batches = scorer.batch_scorer(
+        let (plan, mut batches) = scorer.batch_scorer_with_plan(
             library,
             &calibration,
             trace.as_ref().map(|trace| &trace.phase3),
         )?;
+        let open_writer = || ResultParquetWriter::new(&path, 20_000, &plan).map_err(io_error);
 
         let step = (mode == ResultMode::Rescored).then(|| {
             info!("Phase 3: Scoring with calibrated extraction...");
@@ -283,7 +279,7 @@ fn write_passing_rows(
     feature = "instrumentation",
     tracing::instrument(name = "phase3_score", skip_all, level = "trace")
 )]
-fn score_library<I: ScorerQueriable>(
+fn score_library<I: BatchIndex>(
     batches: &mut BatchScorer<'_, I>,
     chunk_size: usize,
     report: &mut PipelineReport,

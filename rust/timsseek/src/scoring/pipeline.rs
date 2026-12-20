@@ -19,21 +19,23 @@
 //!    and the [`calibrant_rank`] at the pick.
 //! 2. **Main scoring**, one kernel per query: [`Scorer::admits`], extraction
 //!    within the bounds, fill, [`profile_argmax`], [`measure_apex`], Poisson
-//!    evidence on the raw pick, [`QueryBounds::at_apex`], [`measure_spectrum`]
+//!    evidence on the raw pick, the apex spectrum and optional transmission,
 //!    and `assemble_row`; or a reject with its stage.
 
+use super::blocks::transmission::{
+    Profile,
+    Sweep,
+    Transmission,
+};
 use crate::data_sources::reference_library::{
     ExpectedIntensity,
     RefQuery,
     ReferenceLibrary,
 };
 use crate::errors::TimsSeekError;
-use crate::rt_calibration::{
-    ObservedRTSeconds,
-    ScoringCalibration,
-};
+use crate::rt_calibration::ScoringCalibration;
 use crate::scoring::query_bounds::QueryBounds;
-use crate::traits::Ms2WindowAccess;
+use crate::traits::BatchIndex;
 use crate::utils::maybe_par::BlockWorkers;
 use crate::{
     IonAnnot,
@@ -94,7 +96,6 @@ use super::skip::{
 use super::spectrum::{
     SpectralBlocks,
     SpectrumScratch,
-    measure_spectrum,
 };
 use super::timings::{
     PrescoreTimings,
@@ -164,13 +165,14 @@ impl Rejected {
 
 struct BatchScoring<'a> {
     calibration: &'a ScoringCalibration,
+    sweep: Option<Sweep>,
     shadow: ShadowRun<'a>,
 }
 
 type TraceSlots = HashMap<FlatIdx, Mutex<Phase3Trace>>;
 
 /// Scratch and run inputs shared by successive Phase 3 batches.
-pub struct BatchScorer<'a, I: ScorerQueriable> {
+pub struct BatchScorer<'a, I: BatchIndex> {
     scorer: &'a Scorer<I>,
     library: &'a ReferenceLibrary,
     batch: BatchScoring<'a>,
@@ -178,7 +180,7 @@ pub struct BatchScorer<'a, I: ScorerQueriable> {
     workers: BlockWorkers<MainWorker>,
 }
 
-impl<'a, I: ScorerQueriable> BatchScorer<'a, I> {
+impl<'a, I: BatchIndex> BatchScorer<'a, I> {
     pub fn library(&self) -> &'a ReferenceLibrary {
         self.library
     }
@@ -287,6 +289,7 @@ impl CalibrantWorker {
 /// (smoothing buffers only when `spec` smooths), apex measurement scratch
 /// and the at-apex spectrum collectors.
 pub struct MainWorker {
+    profile: Option<Profile>,
     pub(crate) extraction: Option<Extraction<IonAnnot>>,
     pub(crate) traces: TraceBuffers,
     pub(crate) apex: ApexScratch,
@@ -303,6 +306,7 @@ impl MainWorker {
             traces: TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS),
             apex: ApexScratch::new(TOP_N_FRAGMENTS),
             spectrum: SpectrumScratch::default(),
+            profile: None,
         }
     }
 }
@@ -333,6 +337,7 @@ fn assemble_row<K: KeyLike>(
     apex: ApexBlocks,
     poisson: PoissonEvidence,
     spectral: SpectralBlocks,
+    transmission: Transmission,
     mobility_scoreable: bool,
 ) -> ScoringFields {
     let ApexBlocks {
@@ -372,6 +377,7 @@ fn assemble_row<K: KeyLike>(
         ion_errors,
         rel_intensities,
         shadow: ShadowScores::default(),
+        transmission,
         poisson,
     };
     if !mobility_scoreable {
@@ -445,7 +451,10 @@ impl<I: ScorerQueriable> Scorer<I> {
         worker: &mut MainWorker,
         timings: &mut ScoreTimings,
         trace: Option<&mut Phase3Trace>,
-    ) -> Result<ScoredCandidate, Rejected> {
+    ) -> Result<ScoredCandidate, Rejected>
+    where
+        I: BatchIndex,
+    {
         if !self.admits(query) {
             return Err(Rejected {
                 stage: Phase3Stage::PrecursorRange,
@@ -459,6 +468,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             traces,
             apex: apex_scratch,
             spectrum,
+            profile,
         } = worker;
 
         let extracted = timed!(
@@ -518,11 +528,12 @@ impl<I: ScorerQueriable> Scorer<I> {
         })?;
         let pick = *located.pick();
 
-        let spectral = timed!(timings.spectral_query, {
-            let rt = bounds.at_apex(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum")
-                .in_scope(|| measure_spectrum(&self.index, query, rt, bounds, spectrum))
-        });
+        let (spectral, transmission) = timed!(
+            timings.spectral_query,
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum").in_scope(|| {
+                spectrum.measure_at_apex(&self.index, query, &located, bounds, batch.sweep, profile)
+            })
+        );
 
         let shadow_context = batch.shadow.context(
             query,
@@ -541,6 +552,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                         apex,
                         poisson,
                         spectral,
+                        transmission,
                         self.index.mobility_kind().is_scoreable(),
                     )
                 }
@@ -561,18 +573,35 @@ impl<I: ScorerQueriable> Scorer<I> {
         traces: Option<&'a TraceSlots>,
     ) -> Result<BatchScorer<'a, I>, TimsSeekError>
     where
-        I: Ms2WindowAccess,
+        I: BatchIndex,
     {
         Ok(BatchScorer {
             scorer: self,
             library,
             batch: BatchScoring {
                 calibration,
+                sweep: Sweep::detect(&self.index),
                 shadow: self.prepare_shadows(calibration.bounds())?,
             },
             traces,
             workers: BlockWorkers::new(),
         })
+    }
+
+    /// Bind the feature lanes and extraction to the same acquisition. The
+    /// plan only borrows the library and can outlive the phase 3 trace slots.
+    pub fn batch_scorer_with_plan<'a, 'lib: 'a>(
+        &'a self,
+        library: &'lib ReferenceLibrary,
+        calibration: &'a ScoringCalibration,
+        traces: Option<&'a TraceSlots>,
+    ) -> Result<(super::RunPlan<'lib>, BatchScorer<'a, I>), TimsSeekError>
+    where
+        I: BatchIndex,
+    {
+        let batches = self.batch_scorer(library, calibration, traces)?;
+        let plan = super::RunPlan::with_transmission(library, batches.batch.sweep.is_some());
+        Ok((plan, batches))
     }
 
     /// Calibrant search for one query: the pick and the calibrant rank at
@@ -747,6 +776,7 @@ mod tests {
             apex,
             PoissonEvidence::MISSING,
             spectral,
+            Transmission::MISSING,
             mobility_scoreable,
         )
     }

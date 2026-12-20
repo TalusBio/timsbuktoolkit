@@ -2,9 +2,9 @@
 //!
 //! One value decides, for the whole run, which columns the Parquet writer
 //! emits and which positions of the scoring lanes the rescorer and the
-//! rescore dashboard read. It is built from the library's
-//! [`ScoringPlan`](super::plan::ScoringPlan) (geometry only) and
-//! [`ReferenceLibrary::has_decoys`]; config never enters the library loader.
+//! rescore dashboard read. It combines the library's
+//! [`ScoringPlan`](super::plan::ScoringPlan), [`ReferenceLibrary::has_decoys`]
+//! and the acquisition's ability to measure quadrupole transmission.
 //!
 //! Selections are positional: `#[derive(ScoreBlock)]` emits each `#[block]`
 //! field's range in both lanes (`ScoringFields::RT_LINEAR`, ...), and nested
@@ -17,6 +17,7 @@
 //!   only the empty batch reads the schema.
 //! - **Lanes**: additionally drop the RT range when the library has no RT and
 //!   the fragment-isotope range when the library cannot score isotopes.
+//!   Drop transmission unless the acquisition supports a regular sweep.
 //!
 //! Names and values come from the same ranges, so lane column `j` and name `j`
 //! are the same feature by construction. A full lane is one range: one
@@ -47,6 +48,15 @@ pub enum ResultMode {
 }
 
 impl ResultMode {
+    #[must_use]
+    pub fn for_library(library: &ReferenceLibrary) -> Self {
+        if library.has_decoys() {
+            Self::Rescored
+        } else {
+            Self::Raw
+        }
+    }
+
     /// The `result_mode` Parquet metadata value.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -89,19 +99,24 @@ pub struct RunPlan<'a> {
 }
 
 impl<'a> RunPlan<'a> {
-    /// The plan search setup builds: rescored output exactly when the library
-    /// has decoys.
+    /// Library-only plan, without acquisition-specific transmission.
+    /// For a search, use [`super::pipeline::Scorer::batch_scorer_with_plan`]
+    /// to keep extraction and model inputs in sync.
     #[must_use]
     pub fn new(library: &'a ReferenceLibrary) -> Self {
-        let mode = if library.has_decoys() {
-            ResultMode::Rescored
-        } else {
-            ResultMode::Raw
-        };
+        Self::with_transmission(library, false)
+    }
+
+    pub(crate) fn with_transmission(library: &'a ReferenceLibrary, enabled: bool) -> Self {
+        let mode = ResultMode::for_library(library);
         let has_rt = library.geometry().rt_axis() != &timsquery::RtAxis::Absent;
         let isotopes = library.scoring_plan().fragment_isotopes().enabled;
-        let mut linear_dropped = Vec::with_capacity(2);
-        let mut nonlinear_dropped = Vec::with_capacity(2);
+        let mut linear_dropped = Vec::with_capacity(3);
+        let mut nonlinear_dropped = Vec::with_capacity(3);
+        if !enabled {
+            linear_dropped.push(ScoringFields::TRANSMISSION_LINEAR);
+            nonlinear_dropped.push(ScoringFields::TRANSMISSION_NONLINEAR);
+        }
         if !has_rt {
             linear_dropped.push(ScoringFields::RT_LINEAR);
             nonlinear_dropped.push(ScoringFields::RT_NONLINEAR);

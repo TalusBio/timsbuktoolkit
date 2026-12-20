@@ -56,6 +56,7 @@ pub mod result_meta;
 pub mod rt;
 pub mod sequence_counts;
 pub mod shadow;
+pub mod transmission;
 
 // ---------------------------------------------------------------------------
 // Trait
