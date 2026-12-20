@@ -4,6 +4,7 @@ use timsseek_macros::ScoreBlock;
 
 use super::blocks::apex_evidence::ApexEvidence;
 use super::blocks::apex_features::ApexFeatures;
+use super::blocks::apex_profile::ApexProfile;
 use super::blocks::counts::{
     ApexCounts,
     FinalizeCounts,
@@ -82,6 +83,8 @@ pub struct ScoringFields {
     pub transmission: Transmission,
     #[block]
     pub poisson: PoissonEvidence,
+    #[block]
+    pub apex_profile: ApexProfile,
 }
 
 impl ScoringFields {
@@ -152,6 +155,7 @@ impl alloc_track::HeapSize for ScoringFields {
             shadow: _,
             poisson: _,
             transmission: _,
+            apex_profile: _,
         } = self;
         0
     }

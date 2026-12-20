@@ -22,6 +22,7 @@
 //!    evidence on the raw pick, the apex spectrum and optional transmission,
 //!    and `assemble_row`; or a reject with its stage.
 
+use super::blocks::apex_profile::ApexProfile;
 use super::blocks::transmission::{
     Profile,
     Sweep,
@@ -378,6 +379,7 @@ fn assemble_row<K: KeyLike>(
         rel_intensities,
         shadow: ShadowScores::default(),
         transmission,
+        apex_profile: ApexProfile::measure(located.extraction(), located.pick().cycle()),
         poisson,
     };
     if !mobility_scoreable {
