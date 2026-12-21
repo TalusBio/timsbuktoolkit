@@ -22,7 +22,7 @@ use serde::{
 /// fold once, so there is no averaging over folds.
 pub const N_RESCORE_FOLDS: u8 = 3;
 
-/// Five folds give each MLP 64% of the rows for fitting after the
+/// Five folds give each MLP about 64% of the rows for fitting after the
 /// early-stopping split. Only the ensemble for the held-out fold scores a row.
 const N_MLP_FOLDS: u8 = 5;
 
