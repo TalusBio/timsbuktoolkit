@@ -858,7 +858,7 @@ mod feature_tests {
     fn only_a_sweep_adds_transmission_to_the_model() {
         let sweep = RunPlan::with_transmission(library(), true);
         let ordinary = plan();
-        assert_eq!(sweep.width(), ordinary.width() + 6);
+        assert_eq!(sweep.width(), ordinary.width() + 10);
         for name in [
             "quad_signed",
             "quad_error",
@@ -866,6 +866,10 @@ mod feature_tests {
             "quad_compact",
             "quad_spread",
             "quad_spectrum",
+            "grid_agreement",
+            "grid_alignment",
+            "grid_concentration",
+            "grid_spectrum",
         ] {
             assert!(!ordinary.names().iter().any(|s| s.as_ref() == name));
             assert_eq!(
