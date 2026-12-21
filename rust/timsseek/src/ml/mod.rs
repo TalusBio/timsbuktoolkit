@@ -15,12 +15,16 @@ use serde::{
     Serialize,
 };
 
-/// Fold count shared by every rescorer.
+/// Fold count shared by GBM, LDA and hybrid rescoring.
 ///
 /// Must be >= 3: `CrossValidatedScorer` asserts its `MIN_CV_FOLDS` floor at
 /// construction. Each fold model fits on the other folds and scores its own
 /// fold once, so there is no averaging over folds.
 pub const N_RESCORE_FOLDS: u8 = 3;
+
+/// Five folds give each MLP 64% of the rows for fitting after the
+/// early-stopping split. Only the ensemble for the held-out fold scores a row.
+const N_MLP_FOLDS: u8 = 5;
 
 /// Which rescorer produces the final discriminant score.
 ///
