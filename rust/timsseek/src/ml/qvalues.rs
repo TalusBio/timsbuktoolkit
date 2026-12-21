@@ -26,6 +26,7 @@ use super::mlp::MlpConfig;
 use super::mlp_fold::MlpFoldModel;
 use super::{
     LabelledScore,
+    N_MLP_FOLDS,
     N_RESCORE_FOLDS,
     RescoreModel,
     RescoreSeedSalt,
@@ -175,7 +176,7 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// Canonicalize candidate order, then apply the fixed seeded shuffle.
 ///
 /// Called once, by [`rescore_with`], before any model body, so the row order --
-/// and therefore the positional fold partition `fold(i) = i % N_RESCORE_FOLDS`
+/// and therefore the positional fold partition `fold(i) = i % n_folds`
 /// derived from it -- has exactly one definition.
 ///
 /// Canonicalizing first matters because upstream stages can emit candidates in
@@ -595,7 +596,7 @@ fn mlp(
         |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_all_row(candidate, out);
     let mut scorer =
         CrossValidatedScorer::<ScoredCandidate, MlpFoldModel>::new_from_shuffled_streaming(
-            N_RESCORE_FOLDS,
+            N_MLP_FOLDS,
             data,
             config,
             plan.names().to_vec(),
@@ -1547,7 +1548,7 @@ mod feature_tests {
     #[test]
     fn mlp_crossfit_scores_are_held_out() {
         const N: usize = 90;
-        let n_folds = N_RESCORE_FOLDS as usize;
+        let n_folds = N_MLP_FOLDS as usize;
         let is_target = |i: usize| i.is_multiple_of(2);
 
         let mut feat = Vec::with_capacity(N * 3);
@@ -1573,7 +1574,7 @@ mod feature_tests {
                 .collect();
             let mut scorer =
                 CrossValidatedScorer::<LabelRow, MlpFoldModel>::new_from_shuffled_with_precomputed(
-                    N_RESCORE_FOLDS,
+                    N_MLP_FOLDS,
                     rows,
                     mlp_test_cfg(seed),
                     PrecomputedFeatures::from_row_major(feat.clone(), 3, responses.clone()),
@@ -1654,7 +1655,7 @@ mod feature_tests {
                 "seed {seed}: mlp rescore not deterministic"
             );
 
-            assert_eq!(stats_a.len(), N_RESCORE_FOLDS as usize);
+            assert_eq!(stats_a.len(), 5);
             for (f, fs) in stats_a.iter().enumerate() {
                 assert_eq!(fs.fold, f as u8);
                 assert_eq!(

@@ -82,7 +82,7 @@ seed-to-seed noise.
 | `gbm` | all | cross-validated gradient boosting (forust) |
 | `lda` | linear | closed-form shrinkage LDA, cross-fit |
 | `hybrid` | nonlinear + `lda_score` | per-fold cross-fit LDA feeding the GBM |
-| `mlp` (default) | all | cross-validated MLP (`ml/mlp.rs`) |
+| `mlp` (default) | all | five-fold MLP (`ml/mlp.rs`) |
 
 The cross-validated scorer (`ml/cv.rs`, MLP and GBM) fits one model per fold:
 model *f* fits on the other folds minus a 1-in-5 stride of their rows, early-stops
