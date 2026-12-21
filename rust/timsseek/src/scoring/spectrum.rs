@@ -39,10 +39,7 @@ use super::blocks::transmission::{
 };
 use super::offsets::MzMobilityOffsets;
 use super::query_bounds::QueryBounds;
-use crate::data_sources::reference_library::{
-    ExpectedIntensity,
-    RefQuery,
-};
+use crate::data_sources::reference_library::RefQuery;
 use crate::rt_calibration::ObservedRTSeconds;
 use crate::traits::BatchIndex;
 use crate::{
@@ -89,14 +86,14 @@ pub fn measure_spectrum<I: ScorerQueriable>(
 
 impl SpectrumScratch {
     /// Measure the ordinary spectrum and, on a sweep, collect transmission
-    /// during the same primary query. The pick is relative to the extraction.
+    /// using the primary tolerance. The pick is relative to the extraction.
     pub(crate) fn measure_at_apex(
         &mut self,
         index: &impl BatchIndex,
         query: &RefQuery<'_>,
         located: &Located<'_, IonAnnot>,
         bounds: &QueryBounds,
-        sweep: Option<Sweep>,
+        sweep: Option<&Sweep>,
         profile: &mut Option<Profile>,
     ) -> (SpectralBlocks, Transmission) {
         let pick = located.pick();
@@ -111,7 +108,7 @@ impl SpectrumScratch {
         profile.reset(sweep, query.mono_precursor_mz(), query.fragment_count());
         let cycle = located.extraction().chromatograms.cycle_offset() + pick.cycle();
         let apex_cycle = WindowCycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle"));
-        self.requery(index, query, rt, bounds, |spectrum, peak| {
+        let transmission = self.requery(index, query, rt, bounds, |spectrum, peak| {
             index.add_query(
                 &mut ProfiledSpectrum {
                     spectrum,
@@ -120,13 +117,13 @@ impl SpectrumScratch {
                 },
                 peak,
             );
+            profile.measure_grid(sweep, index, apex_cycle, peak, query)
         });
-        let transmission = profile.measure(query.iter_expected_fragments().map(|(_, p)| p));
         (self.blocks(query), transmission)
     }
 
     /// The recenter → refine → isotope chain, into the collectors.
-    fn requery<I: ScorerQueriable>(
+    fn requery<I: ScorerQueriable, R>(
         &mut self,
         index: &I,
         query: &RefQuery<'_>,
@@ -135,21 +132,21 @@ impl SpectrumScratch {
         primary: impl FnOnce(
             &mut SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
             &timsquery::PeakTolerance,
-        ),
-    ) {
+        ) -> R,
+    ) -> R {
         let (center, peak) = bounds.primary_peak(query);
         let spectral_query = ExtractionQuery::new(query, rt).with_mobility(center);
         let refined = self
             .refined
             .get_or_insert_with(|| SpectralCollector::new(&spectral_query));
         refined.reset_with(&spectral_query);
-        primary(refined, &peak);
+        let result = primary(refined, &peak);
         let mobility = recentering_mobility(refined);
         let refined_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
         refined.reset_with(&refined_query);
         index.add_query(refined, bounds.refined());
         if !isotopes_enabled(query) {
-            return;
+            return result;
         }
         let isotope = self
             .isotope
@@ -157,6 +154,7 @@ impl SpectrumScratch {
         isotope.reset_with(&refined_query);
         crate::utils::elution_group_ops::shift_fragment_isotopes(isotope, 1);
         index.add_query(isotope, bounds.refined());
+        result
     }
 
     /// The blocks of the last [`Self::requery`] of `query`. Fragment isotopes

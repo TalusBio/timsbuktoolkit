@@ -1,5 +1,8 @@
 //! Fragment transmission along a fine, regularly sampled quadrupole sweep.
 //! Use the actual window centers, even when index order differs from m/z order.
+//! The central nine windows supply both the apex and the joint elution grid.
+
+mod grid;
 
 use crate::data_sources::reference_library::MAX_FRAGMENTS;
 use crate::traits::Ms2WindowAccess;
@@ -41,6 +44,14 @@ pub struct Transmission {
     pub quad_compact: f32,
     #[feat(raw, optional)]
     pub quad_spectrum: f32,
+    #[feat(raw, optional)]
+    pub grid_agreement: f32,
+    #[feat(raw, optional)]
+    pub grid_alignment: f32,
+    #[feat(raw, optional)]
+    pub grid_concentration: f32,
+    #[feat(raw, optional)]
+    pub grid_spectrum: f32,
 }
 
 impl Transmission {
@@ -51,11 +62,17 @@ impl Transmission {
         quad_local: f32::NAN,
         quad_compact: f32::NAN,
         quad_spectrum: f32::NAN,
+        grid_agreement: f32::NAN,
+        grid_alignment: f32::NAN,
+        grid_concentration: f32::NAN,
+        grid_spectrum: f32::NAN,
     };
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct Sweep {
+    /// Actual center and index group in increasing center order, once per run.
+    windows: Box<[(f64, usize)]>,
     first: f64,
     step: f64,
     radius: usize,
@@ -115,6 +132,10 @@ impl Sweep {
         Some(sweep)
     }
 
+    fn nearest_position(&self, precursor: f64) -> isize {
+        ((precursor - self.first) / self.step).round() as isize
+    }
+
     fn from_sorted(windows: &[(f64, f64, usize)]) -> Option<Self> {
         let first = windows.first()?.0;
         let step = (windows.last()?.0 - first) / (windows.len() - 1) as f64;
@@ -133,6 +154,7 @@ impl Sweep {
             }
         }
         Some(Self {
+            windows: windows.iter().map(|&(mz, _, id)| (mz, id)).collect(),
             first,
             step,
             radius,
@@ -166,20 +188,20 @@ impl Profile {
         }
     }
 
-    pub(crate) fn reset(&mut self, sweep: Sweep, precursor: f64, ions: usize) {
+    pub(crate) fn reset(&mut self, sweep: &Sweep, precursor: f64, ions: usize) {
         assert!((1..=MAX_FRAGMENTS).contains(&ions));
         self.ions = ions;
         self.bins = 2 * sweep.radius + 1;
         self.step = sweep.step;
         self.precursor = precursor;
-        let middle = ((precursor - sweep.first) / sweep.step).round();
+        let middle = sweep.nearest_position(precursor) as f64;
         self.first = sweep.first + (middle - sweep.radius as f64) * sweep.step;
         self.offsets[..self.bins].fill(None);
         self.values.resize(self.bins * ions, 0.0);
         self.values.fill(0.0);
     }
 
-    pub(crate) fn measure(&self, predictions: impl Iterator<Item = f32>) -> Transmission {
+    fn measure(&self, predictions: impl Iterator<Item = f32>) -> Transmission {
         let mut weights = 0.0;
         let mut total = 0.0;
         let mut area_sum = 0.0;
@@ -192,7 +214,7 @@ impl Profile {
         for (i, p) in predictions.enumerate() {
             count += 1;
             assert!(i < self.ions);
-            if p <= 0.0 {
+            if !p.is_finite() || p <= 0.0 {
                 continue;
             }
             let p = f64::from(p);
@@ -245,6 +267,7 @@ impl Profile {
             quad_local: (local / predicted) as f32,
             quad_compact: (compact / total) as f32,
             quad_spectrum: (weights / (area_sum * predicted).sqrt()) as f32,
+            ..Transmission::MISSING
         }
     }
 }
@@ -257,6 +280,22 @@ impl WindowProfile for Profile {
     }
 
     fn fragment_sums(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<&mut [f64]> {
+        let bin = self.record_window(geometry)?;
+        // The grid pass supplies these apex values, even when an edge of
+        // the sweep was acquired only in neighboring cycles.
+        if bin.abs_diff(self.bins / 2) <= grid::HALF_WIDTH {
+            return None;
+        }
+        Some(self.row(bin))
+    }
+}
+
+impl Profile {
+    fn row(&mut self, bin: usize) -> &mut [f64] {
+        &mut self.values[bin * self.ions..(bin + 1) * self.ions]
+    }
+
+    fn record_window(&mut self, geometry: &QuadrupoleIsolationScheme) -> Option<usize> {
         let (lo, hi) = geometry
             .fragmented_range()
             .expect("validated sweep geometry");
@@ -268,7 +307,7 @@ impl WindowProfile for Profile {
         let k = k as usize;
         assert!(self.offsets[k].is_none());
         self.offsets[k] = Some(center - self.precursor);
-        Some(&mut self.values[k * self.ions..(k + 1) * self.ions])
+        Some(k)
     }
 }
 
@@ -288,7 +327,7 @@ mod tests {
         QuadrupoleIsolationScheme::from_xxyy([(center - 0.17, center + 0.17, 0.0, 2.0)].into_iter())
     }
 
-    fn two_cycles(second: impl Fn(i32) -> bool) -> timscentroid::IndexedTimstofPeaks {
+    pub(super) fn two_cycles(second: impl Fn(i32) -> bool) -> timscentroid::IndexedTimstofPeaks {
         use timscentroid::indexing::{
             IndexedPeak,
             IndexedPeakGroup,
@@ -340,15 +379,35 @@ mod tests {
     }
 
     #[test]
+    fn apex_query_records_all_positions_but_only_collects_flanks() {
+        let sweep = Sweep::from_sorted(&windows(0.34)).unwrap();
+        let mut profile = Profile::new();
+        profile.reset(&sweep, 500., 2);
+        for i in -10_i32..=10 {
+            let sums = profile.fragment_sums(&bin(i));
+            assert_eq!(sums.is_some(), i.abs() > 4);
+            if let Some(row) = sums {
+                row[1] += 3.;
+            }
+        }
+        assert!(profile.offsets[..21].iter().all(Option::is_some));
+        assert_eq!(profile.row(5), &[0., 3.]);
+        assert_eq!(profile.row(6), &[0., 0.]);
+        profile.reset(&sweep, 500., 2);
+        assert!(profile.offsets[..21].iter().all(Option::is_none));
+        assert_eq!(profile.row(5), &[0., 0.]);
+    }
+
+    #[test]
     fn profile_range_follows_the_nearest_window_center_on_reset() {
         let sweep = Sweep::from_sorted(&windows(0.34)).unwrap();
         let mut profile = Profile::new();
-        profile.reset(sweep, 500.1, 1);
+        profile.reset(&sweep, 500.1, 1);
         assert_eq!(
             profile.quadrupole_mz_range(),
             TupleRange::try_new(496.6, 503.4).unwrap()
         );
-        profile.reset(sweep, 500.3, 1);
+        profile.reset(&sweep, 500.3, 1);
         assert_eq!(
             profile.quadrupole_mz_range(),
             TupleRange::try_new(496.94, 503.74).unwrap()
@@ -359,9 +418,10 @@ mod tests {
     fn reversed_window_order_preserves_intensity_weighted_offsets() {
         let mut profile = Profile::new();
         let sweep = Sweep::from_sorted(&windows(0.34)).unwrap();
-        profile.reset(sweep, 500.0, 2);
+        profile.reset(&sweep, 500.0, 2);
         for i in (-10..=10).rev() {
-            let sums = profile.fragment_sums(&bin(i)).unwrap();
+            let k = profile.record_window(&bin(i)).unwrap();
+            let sums = profile.row(k);
             sums[0] = 2.0 + if i == -1 { 9.0 } else { 0.0 };
             sums[1] = 1.0 + if i == 1 { 1.0 } else { 0.0 };
         }
@@ -375,9 +435,10 @@ mod tests {
 
         // Only one flank was acquired. A constant background must vanish
         // even at an edge, and the previous two-ion profile must be gone.
-        profile.reset(sweep, 500.0, 1);
+        profile.reset(&sweep, 500.0, 1);
         for i in 0..=10 {
-            profile.fragment_sums(&bin(i)).unwrap()[0] = 1.0;
+            let k = profile.record_window(&bin(i)).unwrap();
+            profile.row(k)[0] = 1.0;
         }
         let empty = profile.measure([1.].into_iter());
         assert!(empty.quad_signed.is_nan());

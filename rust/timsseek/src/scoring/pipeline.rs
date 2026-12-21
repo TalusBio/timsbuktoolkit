@@ -533,7 +533,14 @@ impl<I: ScorerQueriable> Scorer<I> {
         let (spectral, transmission) = timed!(
             timings.spectral_query,
             tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum").in_scope(|| {
-                spectrum.measure_at_apex(&self.index, query, &located, bounds, batch.sweep, profile)
+                spectrum.measure_at_apex(
+                    &self.index,
+                    query,
+                    &located,
+                    bounds,
+                    batch.sweep.as_ref(),
+                    profile,
+                )
             })
         );
 
