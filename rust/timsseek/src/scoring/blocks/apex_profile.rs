@@ -34,9 +34,6 @@ pub struct ApexProfile {
     /// Sum of fragment log ranks against their own local background.
     #[feat(raw)]
     pub fragment_intensity_rank: f32,
-    /// How rarely the apex fragments occur away from the peak.
-    #[feat(raw)]
-    pub fragment_rarity: f32,
 }
 
 fn ratio(numerator: f64, denominator: f64) -> f64 {
@@ -121,61 +118,49 @@ impl IonGroup {
     }
 }
 
-#[derive(Default)]
-struct FragmentRanks {
-    intensity: f32,
-    rarity: f32,
-}
-
-/// Use complete triplets out to ±64 cycles. Skip the central 15 cycles
-/// so a shoulder of the same peak does not count as background.
-impl FragmentRanks {
-    fn add(&mut self, trace: &[f32], apex: usize) {
-        assert!(apex < trace.len());
-        if apex == 0 || apex + 1 == trace.len() {
-            return;
-        }
-        let area = |group: &[f32]| group.iter().map(|v| f64::from(v.max(0.0))).sum::<f64>();
-        let center = area(&trace[apex - 1..=apex + 1]);
-        if center == 0.0 {
-            return;
-        }
-
-        // Anchor triplets to the apex even when extraction clips one edge.
-        const GROUPS_PER_SIDE: usize = 19;
-        let (_, before) = trace[..apex.saturating_sub(RADIUS)].as_rchunks::<3>();
-        let (after, _) = trace[(apex + RADIUS + 1).min(trace.len())..].as_chunks::<3>();
-        let left = before.iter().rev().take(GROUPS_PER_SIDE);
-        let right = after.iter().take(GROUPS_PER_SIDE);
-        let mut n = 0_u8;
-        let mut at_least = 0_u8;
-        let mut present = 0_u8;
-        for group in left.chain(right) {
-            let background = area(group);
-            n += 1;
-            at_least += u8::from(background >= center);
-            present += u8::from(background > 0.0);
-        }
-        if n < 4 {
-            return;
-        }
-        assert!(at_least <= present && present <= n);
-        // Include the apex in the rank. Ties count against the fragment.
-        let rank = |count: u8| (f32::from(n + 1) / f32::from(count + 1)).ln();
-        self.intensity += rank(at_least);
-        self.rarity += rank(present);
+/// Rank the apex area against complete triplets out to ±64 cycles.
+/// Skip the central 15 cycles to exclude the shoulders of the peak.
+fn fragment_log_rank(trace: &[f32], apex: usize) -> f32 {
+    assert!(apex < trace.len());
+    if apex == 0 || apex + 1 == trace.len() {
+        return 0.0;
     }
+    let area = |group: &[f32]| group.iter().map(|v| f64::from(v.max(0.0))).sum::<f64>();
+    let center = area(&trace[apex - 1..=apex + 1]);
+    if center == 0.0 {
+        return 0.0;
+    }
+
+    // Anchor triplets to the apex even when extraction clips one edge.
+    const GROUPS_PER_SIDE: usize = 19;
+    let (_, before) = trace[..apex.saturating_sub(RADIUS)].as_rchunks::<3>();
+    let (after, _) = trace[(apex + RADIUS + 1).min(trace.len())..].as_chunks::<3>();
+    let left = before.iter().rev().take(GROUPS_PER_SIDE);
+    let right = after.iter().take(GROUPS_PER_SIDE);
+    let mut n = 0_u8;
+    let mut at_least = 0_u8;
+    for group in left.chain(right) {
+        let background = area(group);
+        n += 1;
+        at_least += u8::from(background >= center);
+    }
+    if n < 4 {
+        return 0.0;
+    }
+    assert!(at_least <= n);
+    // Include the apex in the rank. Ties count against the fragment.
+    (f32::from(n + 1) / f32::from(at_least + 1)).ln()
 }
 
 impl ApexProfile {
     pub(crate) fn measure<K: KeyLike>(extraction: &Extraction<K>, apex: usize) -> Self {
         let expected = &extraction.expected_intensities;
         let mut fragments = IonGroup::default();
-        let mut ranks = FragmentRanks::default();
+        let mut fragment_intensity_rank = 0.0;
         for ((key, _), values) in extraction.chromatograms.fragments.iter_mzs() {
             let prediction = expected.get_fragment(key).expect("fragment prediction");
             fragments.add(values, apex, prediction);
-            ranks.add(values, apex);
+            fragment_intensity_rank += fragment_log_rank(values, apex);
         }
 
         let mut precursors = IonGroup::default();
@@ -208,8 +193,7 @@ impl ApexProfile {
             profile_fragment_cosine: fragments.area_cosine(),
             profile_precursor_area: precursors.area.ln_1p() as f32,
             profile_envelope_cosine: precursors.area_cosine(),
-            fragment_intensity_rank: ranks.intensity,
-            fragment_rarity: ranks.rarity,
+            fragment_intensity_rank,
         }
     }
 }
@@ -232,21 +216,28 @@ mod tests {
         trace[40] = 100.; // incomplete triplet
         let scores = ApexProfile::measure(&extraction(&trace, &trace), 20);
         assert_eq!(scores.fragment_intensity_rank, 3_f32.ln());
-        assert_eq!(scores.fragment_rarity, 2.25_f32.ln());
     }
 
     #[test]
     fn fragment_rank_requires_a_complete_center_and_four_background_triplets() {
         let mut trace = [0.0; 22];
         trace[1] = 1.;
-        let mut ranks = FragmentRanks::default();
-        ranks.add(&trace, 0);
-        ranks.add(&trace[..20], 1);
-        ranks.add(&trace, 20);
-        assert_eq!(ranks.intensity, 0.);
-        ranks.add(&trace, 1);
-        assert_eq!(ranks.intensity, 5_f32.ln());
-        assert_eq!(ranks.rarity, ranks.intensity);
+        assert_eq!(fragment_log_rank(&trace, 0), 0.);
+        assert_eq!(fragment_log_rank(&trace[..20], 1), 0.);
+        assert_eq!(fragment_log_rank(&trace, 20), 0.);
+        assert_eq!(fragment_log_rank(&trace, 1), 5_f32.ln());
+    }
+
+    #[test]
+    fn fragment_rank_limits_background_to_the_nearest_complete_triplets() {
+        let mut trace = [0.; 131];
+        trace[65] = 1.;
+        trace[0] = 2.;
+        trace[130] = 2.;
+        assert_eq!(fragment_log_rank(&trace, 65), 39_f32.ln());
+        trace[1] = 2.;
+        trace[129] = 2.;
+        assert_eq!(fragment_log_rank(&trace, 65), 13_f32.ln());
     }
 
     #[test]
