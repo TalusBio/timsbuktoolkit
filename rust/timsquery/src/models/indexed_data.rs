@@ -160,11 +160,12 @@ impl QueryRanges {
         } else {
             Unrestricted
         };
-        let rt = query.rt().range_millis();
-        let ms1_cycle_range = Restricted(
-            TupleRange::try_new(rt_ms_to_cycle(rt.start()), rt_ms_to_cycle(rt.end()))
-                .expect("resolved RT bounds are ordered"),
-        );
+        let rt = query.rt();
+        let ms1_cycle_range = Restricted(rt.cycles.unwrap_or_else(|| {
+            let millis = rt.range_millis();
+            TupleRange::try_new(rt_ms_to_cycle(millis.start()), rt_ms_to_cycle(millis.end()))
+                .expect("resolved RT bounds are ordered")
+        }));
         let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
 
         Self {

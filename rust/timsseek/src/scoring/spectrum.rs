@@ -1,7 +1,7 @@
 //! What the spectrum at the apex says: one owned re-extraction chain.
 //!
 //! [`measure_spectrum`] runs three queries in the at-apex window
-//! ([`QueryBounds::at_apex`]) into one worker-owned [`SpectrumScratch`]:
+//! ([`ResolvedRt::apex_triplet`]) into one worker-owned [`SpectrumScratch`]:
 //!
 //! 1. the spectral pass (effective tolerance) supplies the recentering
 //!    mobility and, for fine sweeps, the apex-cycle transmission profile;
@@ -15,6 +15,7 @@
 //! re-query is its own measurement, called by the kernel.
 
 use timscentroid::rt_mapping::{
+    MS1CycleIndex,
     RTIndex,
     WindowCycleIndex,
 };
@@ -40,7 +41,6 @@ use super::blocks::transmission::{
 use super::offsets::MzMobilityOffsets;
 use super::query_bounds::QueryBounds;
 use crate::data_sources::reference_library::RefQuery;
-use crate::rt_calibration::ObservedRTSeconds;
 use crate::traits::BatchIndex;
 use crate::{
     IonAnnot,
@@ -97,7 +97,9 @@ impl SpectrumScratch {
         profile: &mut Option<Profile>,
     ) -> (SpectralBlocks, Transmission) {
         let pick = located.pick();
-        let rt = bounds.at_apex(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
+        let cycle = located.extraction().chromatograms.cycle_offset() + pick.cycle();
+        let apex = MS1CycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle"));
+        let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), apex);
         let Some(sweep) = sweep else {
             return (
                 measure_spectrum(index, query, rt, bounds, self),
@@ -106,8 +108,7 @@ impl SpectrumScratch {
         };
         let profile = profile.get_or_insert_with(Profile::new);
         profile.reset(sweep, query.mono_precursor_mz(), query.fragment_count());
-        let cycle = located.extraction().chromatograms.cycle_offset() + pick.cycle();
-        let apex_cycle = WindowCycleIndex::new(u32::try_from(cycle).expect("bounded apex cycle"));
+        let apex_cycle = WindowCycleIndex::from(apex);
         let transmission = self.requery(index, query, rt, bounds, |spectrum, peak| {
             index.add_query(
                 &mut ProfiledSpectrum {
@@ -239,6 +240,7 @@ mod tests {
         RTIndex,
         WindowCycleIndex,
     };
+    use timsquery::Tolerance;
     use timsquery::models::capabilities::TargetCapabilities;
     use timsquery::models::tolerance::{
         MobilityTolerance,
@@ -249,10 +251,6 @@ mod tests {
     use timsquery::models::{
         Row,
         TargetColumnsBuilder,
-    };
-    use timsquery::{
-        ObservedRTSeconds,
-        Tolerance,
     };
 
     /// Every ion of the query at this mobility and intensity, so the refined
@@ -332,7 +330,7 @@ mod tests {
         };
         let cycles = index.ms1_cycle_mapping();
         let bounds = QueryBounds::measured(None, tolerance.peak_tolerance(), true, cycles);
-        let rt = bounds.at_apex(ObservedRTSeconds(0.0));
+        let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
         measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default())
     }
 
@@ -346,7 +344,7 @@ mod tests {
         let (center, peak) = bounds.primary_peak(&query);
         assert!((f64::from(center) - DROPPED.0).abs() < 1e-5);
         assert_eq!(peak.mobility, MobilityTolerance::Absolute((0.001, 0.001)));
-        let rt = bounds.at_apex(ObservedRTSeconds(0.0));
+        let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
         let blocks = measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default());
         assert_eq!(
             blocks.secondary_lazy.ms2_lazyscore,
