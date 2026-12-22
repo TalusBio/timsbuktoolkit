@@ -29,7 +29,7 @@ pub enum RtSelection {
 pub struct ResolvedRt {
     // Preserve exact cycle boundaries even when RTs round or repeat.
     #[serde(skip)]
-    pub(crate) cycles: Option<TupleRange<MS1CycleIndex>>,
+    cycles: Option<TupleRange<MS1CycleIndex>>,
     center: Option<ObservedRTSeconds<f32>>,
     bounds: TupleRange<ObservedRTSeconds<f32>>,
 }
@@ -139,6 +139,18 @@ impl ResolvedRt {
         self.bounds
     }
 
+    /// The same inclusive bounds size the trace and restrict peak visits.
+    pub(crate) fn cycle_range(
+        &self,
+        nearest: impl Fn(u32) -> MS1CycleIndex,
+    ) -> TupleRange<MS1CycleIndex> {
+        self.cycles.unwrap_or_else(|| {
+            let millis = self.range_millis();
+            TupleRange::try_new(nearest(millis.start()), nearest(millis.end()))
+                .expect("resolved RT bounds are ordered")
+        })
+    }
+
     pub fn range_millis(&self) -> TupleRange<u32> {
         self.bounds
             .map_elems(|s| (s.0 * 1000.0) as u32)
@@ -190,7 +202,7 @@ mod tests {
         let mapping = CycleToRTMapping::new(vec![0, 110, 110, 2800, 3010]);
         for (i, lo, hi) in [(0, 0, 1), (1, 0, 2), (2, 1, 3), (4, 3, 4)] {
             let rt = ResolvedRt::apex_triplet(&mapping, MS1CycleIndex::new(i));
-            let cycles = rt.cycles.unwrap();
+            let cycles = rt.cycle_range(|_| panic!("exact index must bypass RT lookup"));
             assert_eq!((cycles.start().as_u32(), cycles.end().as_u32()), (lo, hi));
         }
         let single = CycleToRTMapping::new(vec![10]);

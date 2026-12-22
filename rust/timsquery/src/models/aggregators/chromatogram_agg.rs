@@ -174,9 +174,9 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
         rt: ResolvedRt,
         ref_rt_ms: &CycleToRTMapping<MS1CycleIndex>,
     ) -> (usize, usize) {
-        let range = rt.range_millis();
-        let start = ref_rt_ms.ms_to_closest_index(range.start()).index();
-        let end = ref_rt_ms.ms_to_closest_index(range.end()).index();
+        let range = rt.cycle_range(|ms| ref_rt_ms.ms_to_closest_index(ms));
+        let start = range.start().index();
+        let end = range.end().index();
         (start, end - start + 1)
     }
 
