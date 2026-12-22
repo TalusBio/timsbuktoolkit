@@ -475,7 +475,11 @@ impl<I: ScorerQueriable> Scorer<I> {
 
         let extracted = timed!(
             timings.extraction,
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::extraction").in_scope(|| {
+            tracing::span!(
+                tracing::Level::TRACE,
+                "score_calibrated::chromatogram_extraction"
+            )
+            .in_scope(|| {
                 let (center, peak) = bounds.primary_peak(query);
                 super::extraction::build_extraction_into(
                     &mut *extraction,
@@ -532,7 +536,11 @@ impl<I: ScorerQueriable> Scorer<I> {
 
         let (spectral, transmission) = timed!(
             timings.spectral_query,
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::spectrum").in_scope(|| {
+            tracing::span!(
+                tracing::Level::TRACE,
+                "score_calibrated::apex_spectrum_extraction"
+            )
+            .in_scope(|| {
                 spectrum.measure_at_apex(
                     &self.index,
                     query,
