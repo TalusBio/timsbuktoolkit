@@ -160,11 +160,7 @@ impl QueryRanges {
         } else {
             Unrestricted
         };
-        let rt = query.rt().range_millis();
-        let ms1_cycle_range = Restricted(
-            TupleRange::try_new(rt_ms_to_cycle(rt.start()), rt_ms_to_cycle(rt.end()))
-                .expect("resolved RT bounds are ordered"),
-        );
+        let ms1_cycle_range = Restricted(query.rt().cycle_range(rt_ms_to_cycle));
         let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
 
         Self {
@@ -734,6 +730,51 @@ mod mz_tolerance_tests {
             mobility_ook0: f16::from_f32(1.0),
             cycle_index: T::new(1),
         }
+    }
+
+    #[test]
+    fn triplet_keeps_adjacent_cycles_even_when_times_repeat() {
+        let centers = vec![0, 110, 110, 2800, 3010];
+        let (ms1, _) = IndexedPeakGroup::testing_new(
+            vec![peak::<MS1CycleIndex>(500., 7.)],
+            CycleToRTMapping::new(centers.clone()),
+            4,
+        );
+        let peaks = [1., 2., 4., 8., 16.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, area)| IndexedPeak {
+                cycle_index: WindowCycleIndex::new(i as u32),
+                ..peak(300., area)
+            })
+            .collect();
+        let (ms2, _) = IndexedPeakGroup::testing_new(peaks, CycleToRTMapping::new(centers), 4);
+        let window = QuadrupoleIsolationScheme::from_xxyy([(499., 501., 0.5, 1.5)].into_iter());
+        let index = IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)]);
+        let source = OwnedTarget::<usize>::builder()
+            .id(1)
+            .mobility_ook0(1.)
+            .rt_value(0.2)
+            .precursor(500., 2)
+            .precursor_labels(tinyvec::tiny_vec!(0))
+            .fragment_labels(tinyvec::tiny_vec!(0usize))
+            .fragment_mzs(vec![300.])
+            .try_build()
+            .unwrap();
+        // Cycles 1 and 2 share an RT. Mapping the left edge back through
+        // time would silently discard cycle 1.
+        let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(2));
+        let query = ExtractionQuery::new(&source, rt);
+        let tolerance = PeakTolerance::default();
+        let mut trace =
+            ChromatogramCollector::<usize, f32>::new(&query, index.ms1_cycle_mapping()).unwrap();
+        index.add_query(&mut trace, &tolerance);
+        assert_eq!(trace.cycle_offset(), 1);
+        assert_eq!(trace.fragments.iter_mzs().next().unwrap().1, &[2., 4., 8.]);
+        let mut spectrum = SpectralCollector::<usize, MzMobilityStatsCollector>::new(&query);
+        index.add_query(&mut spectrum, &tolerance);
+        assert_eq!(spectrum.iter_fragments().next().unwrap().1.weight(), 14.);
+        assert_eq!(spectrum.iter_precursors().next().unwrap().1.weight(), 7.);
     }
 
     #[test]

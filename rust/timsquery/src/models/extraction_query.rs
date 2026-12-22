@@ -6,6 +6,11 @@ use crate::{
     TupleRange,
 };
 use serde::Serialize;
+use timscentroid::rt_mapping::{
+    CycleToRTMapping,
+    MS1CycleIndex,
+    RTIndex,
+};
 
 /// The caller must establish acquisition provenance before centering a query.
 ///
@@ -22,6 +27,9 @@ pub enum RtSelection {
 
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ResolvedRt {
+    // Preserve exact cycle boundaries even when RTs round or repeat.
+    #[serde(skip)]
+    cycles: Option<TupleRange<MS1CycleIndex>>,
     center: Option<ObservedRTSeconds<f32>>,
     bounds: TupleRange<ObservedRTSeconds<f32>>,
 }
@@ -39,6 +47,7 @@ impl ResolvedRt {
         }
         let RtSelection::Centered(center) = selection else {
             return Ok(Self {
+                cycles: None,
                 center: None,
                 bounds: acquisition,
             });
@@ -52,6 +61,7 @@ impl ResolvedRt {
         let (left, right) = match tolerance {
             RtTolerance::Unrestricted => {
                 return Ok(Self {
+                    cycles: None,
                     center: Some(center),
                     bounds: acquisition,
                 });
@@ -70,10 +80,35 @@ impl ResolvedRt {
             return Err(invalid());
         }
         Ok(Self {
+            cycles: None,
             center: Some(center),
             bounds: TupleRange::try_new(ObservedRTSeconds(lo), ObservedRTSeconds(hi))
                 .map_err(|_| invalid())?,
         })
+    }
+
+    /// The selected cycle and its immediate neighbors, clipped at run edges.
+    /// The center and bounds in seconds are reporting metadata.
+    ///
+    /// # Panics
+    /// The apex must belong to this acquisition and cycle times must be ordered.
+    pub fn apex_triplet(mapping: &CycleToRTMapping<MS1CycleIndex>, apex: MS1CycleIndex) -> Self {
+        assert!(apex.index() < mapping.len());
+        let lo = MS1CycleIndex::new(apex.as_u32().saturating_sub(1));
+        let hi = if apex.index() + 1 < mapping.len() {
+            MS1CycleIndex::new(apex.as_u32() + 1)
+        } else {
+            apex
+        };
+        let seconds = |i| {
+            let ms = mapping.rt_milis_for_index(&i).expect("bounded cycle");
+            ObservedRTSeconds(ms as f32 / 1000.)
+        };
+        Self {
+            cycles: Some(TupleRange::try_new(lo, hi).expect("ordered cycles")),
+            center: Some(seconds(apex)),
+            bounds: TupleRange::try_new(seconds(lo), seconds(hi)).expect("ordered RTs"),
+        }
     }
 
     pub fn from_mapping(
@@ -95,13 +130,25 @@ impl ResolvedRt {
         )
     }
 
-    /// Reporting/prediction metadata; filtering uses `bounds` only.
+    /// Reporting and prediction metadata.
     pub fn center(&self) -> Option<ObservedRTSeconds<f32>> {
         self.center
     }
 
     pub fn bounds(&self) -> TupleRange<ObservedRTSeconds<f32>> {
         self.bounds
+    }
+
+    /// The same inclusive bounds size the trace and restrict peak visits.
+    pub(crate) fn cycle_range(
+        &self,
+        nearest: impl Fn(u32) -> MS1CycleIndex,
+    ) -> TupleRange<MS1CycleIndex> {
+        self.cycles.unwrap_or_else(|| {
+            let millis = self.range_millis();
+            TupleRange::try_new(nearest(millis.start()), nearest(millis.end()))
+                .expect("resolved RT bounds are ordered")
+        })
     }
 
     pub fn range_millis(&self) -> TupleRange<u32> {
@@ -149,6 +196,19 @@ impl<'q, T: Target + ?Sized> ExtractionQuery<'q, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triplet_clips_at_run_edges_and_keeps_exact_cycles() {
+        let mapping = CycleToRTMapping::new(vec![0, 110, 110, 2800, 3010]);
+        for (i, lo, hi) in [(0, 0, 1), (1, 0, 2), (2, 1, 3), (4, 3, 4)] {
+            let rt = ResolvedRt::apex_triplet(&mapping, MS1CycleIndex::new(i));
+            let cycles = rt.cycle_range(|_| panic!("exact index must bypass RT lookup"));
+            assert_eq!((cycles.start().as_u32(), cycles.end().as_u32()), (lo, hi));
+        }
+        let single = CycleToRTMapping::new(vec![10]);
+        let rt = ResolvedRt::apex_triplet(&single, MS1CycleIndex::new(0));
+        assert_eq!(rt.cycles.unwrap().start(), rt.cycles.unwrap().end());
+    }
 
     fn acquisition() -> TupleRange<ObservedRTSeconds<f32>> {
         TupleRange::try_new(ObservedRTSeconds(10.0), ObservedRTSeconds(200.0)).unwrap()

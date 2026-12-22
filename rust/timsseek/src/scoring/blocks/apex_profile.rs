@@ -31,6 +31,9 @@ pub struct ApexProfile {
     pub profile_precursor_area: f32,
     #[feat(raw)]
     pub profile_envelope_cosine: f32,
+    /// Sum of fragment log ranks against their own local background.
+    #[feat(raw)]
+    pub fragment_intensity_rank: f32,
 }
 
 fn ratio(numerator: f64, denominator: f64) -> f64 {
@@ -115,13 +118,49 @@ impl IonGroup {
     }
 }
 
+/// Rank the apex area against complete triplets out to ±64 cycles.
+/// Skip the central 15 cycles to exclude the shoulders of the peak.
+fn fragment_log_rank(trace: &[f32], apex: usize) -> f32 {
+    assert!(apex < trace.len());
+    if apex == 0 || apex + 1 == trace.len() {
+        return 0.0;
+    }
+    let area = |group: &[f32]| group.iter().map(|v| f64::from(v.max(0.0))).sum::<f64>();
+    let center = area(&trace[apex - 1..=apex + 1]);
+    if center == 0.0 {
+        return 0.0;
+    }
+
+    // Anchor triplets to the apex even when extraction clips one edge.
+    const GROUPS_PER_SIDE: usize = 19;
+    let (_, before) = trace[..apex.saturating_sub(RADIUS)].as_rchunks::<3>();
+    let (after, _) = trace[(apex + RADIUS + 1).min(trace.len())..].as_chunks::<3>();
+    let left = before.iter().rev().take(GROUPS_PER_SIDE);
+    let right = after.iter().take(GROUPS_PER_SIDE);
+    let mut n = 0_u8;
+    let mut at_least = 0_u8;
+    for group in left.chain(right) {
+        let background = area(group);
+        n += 1;
+        at_least += u8::from(background >= center);
+    }
+    if n < 4 {
+        return 0.0;
+    }
+    assert!(at_least <= n);
+    // Include the apex in the rank. Ties count against the fragment.
+    (f32::from(n + 1) / f32::from(at_least + 1)).ln()
+}
+
 impl ApexProfile {
     pub(crate) fn measure<K: KeyLike>(extraction: &Extraction<K>, apex: usize) -> Self {
         let expected = &extraction.expected_intensities;
         let mut fragments = IonGroup::default();
+        let mut fragment_intensity_rank = 0.0;
         for ((key, _), values) in extraction.chromatograms.fragments.iter_mzs() {
             let prediction = expected.get_fragment(key).expect("fragment prediction");
             fragments.add(values, apex, prediction);
+            fragment_intensity_rank += fragment_log_rank(values, apex);
         }
 
         let mut precursors = IonGroup::default();
@@ -154,6 +193,7 @@ impl ApexProfile {
             profile_fragment_cosine: fragments.area_cosine(),
             profile_precursor_area: precursors.area.ln_1p() as f32,
             profile_envelope_cosine: precursors.area_cosine(),
+            fragment_intensity_rank,
         }
     }
 }
@@ -162,6 +202,43 @@ impl ApexProfile {
 mod tests {
     use super::*;
     use crate::scoring::apex_finding::tests::extraction;
+
+    #[test]
+    fn fragment_rank_counts_ties_but_excludes_the_peak_and_partial_triplets() {
+        let mut trace = [0.0; 41];
+        trace[19..=21].copy_from_slice(&[1., 2., 1.]);
+        trace[0] = 100.; // incomplete triplet
+        trace[1] = 4.; // tied
+        trace[12] = 1.; // present
+        trace[13] = 100.; // inside the guard
+        trace[27] = 100.; // inside the guard
+        trace[28] = 5.; // stronger
+        trace[40] = 100.; // incomplete triplet
+        let scores = ApexProfile::measure(&extraction(&trace, &trace), 20);
+        assert_eq!(scores.fragment_intensity_rank, 3_f32.ln());
+    }
+
+    #[test]
+    fn fragment_rank_requires_a_complete_center_and_four_background_triplets() {
+        let mut trace = [0.0; 22];
+        trace[1] = 1.;
+        assert_eq!(fragment_log_rank(&trace, 0), 0.);
+        assert_eq!(fragment_log_rank(&trace[..20], 1), 0.);
+        assert_eq!(fragment_log_rank(&trace, 20), 0.);
+        assert_eq!(fragment_log_rank(&trace, 1), 5_f32.ln());
+    }
+
+    #[test]
+    fn fragment_rank_limits_background_to_the_nearest_complete_triplets() {
+        let mut trace = [0.; 131];
+        trace[65] = 1.;
+        trace[0] = 2.;
+        trace[130] = 2.;
+        assert_eq!(fragment_log_rank(&trace, 65), 39_f32.ln());
+        trace[1] = 2.;
+        trace[129] = 2.;
+        assert_eq!(fragment_log_rank(&trace, 65), 13_f32.ln());
+    }
 
     #[test]
     fn separate_floors_leave_aligned_peaks_and_reject_an_offset_peak() {

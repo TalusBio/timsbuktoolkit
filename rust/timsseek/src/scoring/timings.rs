@@ -48,23 +48,23 @@ macro_rules! timed {
 ///
 /// ```ignore
 /// let (results, timings) = scorer.score_iter(&queries);
-/// println!("Extraction: {}ms", timings.extraction.as_millis());
-/// println!("Scoring: {}ms", timings.scoring.as_millis());
+/// println!("Chromatogram extraction {}ms", timings.extraction.as_millis());
+/// println!("Apex scoring {}ms", timings.scoring.as_millis());
+/// println!("Apex spectrum extraction {}ms", timings.spectral_query.as_millis());
 /// ```
 #[derive(Debug, Default)]
 pub struct ScoreTimings {
-    /// Time spent collecting chromatographic data (Stage 1: Extraction).
+    /// Chromatogram extraction across the primary retention time window.
     pub extraction: Duration,
 
-    /// Time spent finding peak apex (Stage 2: Scoring).
-    /// This is typically the bottleneck (~62% of total time).
+    /// Find and score the apex in the chromatograms.
     pub scoring: Duration,
 
-    /// Time spent measuring the spectrum at the apex (Stage 3: Spectral Query):
-    /// the at-apex re-queries and their blocks.
+    /// Apex spectrum extraction, including mobility recentering, the refined
+    /// spectrum, optional isotope and transmission queries, and their features.
     pub spectral_query: Duration,
 
-    /// Time spent assembling the row (Stage 4: Assembly).
+    /// Assemble the candidate row from the measured features.
     pub assembly: Duration,
 }
 

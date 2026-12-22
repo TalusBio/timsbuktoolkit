@@ -29,11 +29,6 @@ use timsquery::{
     Tolerance,
 };
 
-/// RT half-width, in minutes, of the window around a detected apex. The
-/// spectral, refined and isotope queries share it, so one resolve serves all
-/// three; widening one of them alone would split that window.
-const AT_APEX_RT_MINUTES: f32 = 0.5 / 60.0;
-
 /// Refined mobility window, ±%, once calibration measured mobility.
 const REFINED_MOBILITY_PCT: f32 = 3.0;
 
@@ -146,26 +141,6 @@ impl QueryBounds {
         .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
         assert!(window.center().is_some());
         Ok(window)
-    }
-
-    /// The RT window of the spectral, refined and isotope queries at a
-    /// detected apex.
-    ///
-    /// # Panics
-    ///
-    /// If `apex_rt` does not resolve inside the acquisition: an apex comes from
-    /// an extraction that did.
-    #[must_use]
-    pub fn at_apex(&self, apex_rt: ObservedRTSeconds<f32>) -> ResolvedRt {
-        let full_run = self
-            .full_run
-            .expect("detected apex lies inside acquisition");
-        ResolvedRt::resolve(
-            RtSelection::Centered(apex_rt),
-            &RtTolerance::Minutes((AT_APEX_RT_MINUTES, AT_APEX_RT_MINUTES)),
-            full_run.bounds(),
-        )
-        .expect("detected apex lies inside acquisition")
     }
 
     /// Run-wide peak tolerance. For a fitted mobility model the mobility
@@ -371,8 +346,6 @@ mod tests {
         }
         assert_eq!(bounds.peak(), &configured().peak_tolerance());
         assert_eq!(bounds.refined(), bounds.peak());
-        let apex = bounds.at_apex(ObservedRTSeconds(300.0));
-        assert_eq!(seconds(apex), (299.5, 300.5));
     }
 
     #[test]
