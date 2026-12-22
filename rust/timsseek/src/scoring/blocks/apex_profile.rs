@@ -143,12 +143,10 @@ impl FragmentRanks {
 
         // Anchor triplets to the apex even when extraction clips one edge.
         const GROUPS_PER_SIDE: usize = 19;
-        let left = trace[..apex.saturating_sub(RADIUS)]
-            .rchunks_exact(3)
-            .take(GROUPS_PER_SIDE);
-        let right = trace[(apex + RADIUS + 1).min(trace.len())..]
-            .chunks_exact(3)
-            .take(GROUPS_PER_SIDE);
+        let (_, before) = trace[..apex.saturating_sub(RADIUS)].as_rchunks::<3>();
+        let (after, _) = trace[(apex + RADIUS + 1).min(trace.len())..].as_chunks::<3>();
+        let left = before.iter().rev().take(GROUPS_PER_SIDE);
+        let right = after.iter().take(GROUPS_PER_SIDE);
         let mut n = 0_u8;
         let mut at_least = 0_u8;
         let mut present = 0_u8;
