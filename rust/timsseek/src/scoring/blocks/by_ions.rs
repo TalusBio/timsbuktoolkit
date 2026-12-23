@@ -53,8 +53,6 @@ const WATER: f64 = 18.010_565;
 const C13_STEP: f64 = 1.003_354_835;
 /// Cycles read on each side of the apex.
 const APEX_RADIUS: usize = 2;
-/// One peak counts half at this many times the run's median MS2 peak.
-const HALF_SATURATION_MEDIANS: f64 = 3.0;
 const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
 /// Largest gap between a library precursor and its sequence mass, in Da: above
 /// any measurement error, below any modification.
@@ -222,11 +220,95 @@ fn cycle_range(first: usize, last: usize) -> TupleRange<WindowCycleIndex> {
     TupleRange::try_new(at(first), at(last)).expect("ordered cycles")
 }
 
+const BLOCK_MZ: f64 = 25.0;
+const BLOCK_CYCLES: usize = 64;
+const MOBILITY_LOW: f64 = 0.5;
+const BLOCK_MOBILITY: f64 = 0.1;
+const N_MOBILITY: usize = 14;
+const N_MZ: usize = 60;
+const N_INTENSITY: usize = 72;
+/// Evidence saturates at a chance of 1 in 1000.
+const MAX_SURPRISE: f64 = 6.907_755;
+
+/// MS2 peak rates of one window group: per Th and cycle, how many peaks at
+/// least this intense, by m/z, time and mobility block.
+struct Background {
+    rates: Vec<f32>,
+    n_time: usize,
+    n_mobility: usize,
+}
+
+/// Half-octave intensity bin.
+fn intensity_bin(intensity: f32) -> usize {
+    ((intensity.max(1.0).log2() * 2.0) as usize).min(N_INTENSITY - 1)
+}
+
+fn mobility_bin(ook0: f64) -> usize {
+    (((ook0 - MOBILITY_LOW) / BLOCK_MOBILITY).max(0.0) as usize).min(N_MOBILITY - 1)
+}
+
+impl Background {
+    fn of(group: &IndexedPeakGroup<WindowCycleIndex>, n_cycles: usize, on_axis: bool) -> Self {
+        let n_time = n_cycles.div_ceil(BLOCK_CYCLES);
+        let n_mobility = if on_axis { N_MOBILITY } else { 1 };
+        let mut rates = vec![0.0_f32; N_MZ * n_time * n_mobility * N_INTENSITY];
+        let all = TupleRange::try_new(0.0_f32, 10_000.0).expect("ordered bounds");
+        group.for_each_peak(all, Unrestricted, Unrestricted, |peak| {
+            let mz = (f64::from(peak.mz) / BLOCK_MZ) as usize;
+            if mz >= N_MZ {
+                return;
+            }
+            let time = peak.cycle_index.index() / BLOCK_CYCLES;
+            let mobility = if on_axis {
+                mobility_bin(peak.mobility_ook0.to_f64())
+            } else {
+                0
+            };
+            rates[((mz * n_time + time) * n_mobility + mobility) * N_INTENSITY
+                + intensity_bin(peak.intensity)] += 1.0;
+        });
+        for (block, bins) in rates.chunks_exact_mut(N_INTENSITY).enumerate() {
+            let time = block / n_mobility % n_time;
+            let cycles = (n_cycles - time * BLOCK_CYCLES).min(BLOCK_CYCLES);
+            let size = (BLOCK_MZ * cycles as f64) as f32;
+            let mut above = 0.0;
+            for bin in bins.iter_mut().rev() {
+                above += *bin;
+                *bin = above / size;
+            }
+        }
+        Self {
+            rates,
+            n_time,
+            n_mobility,
+        }
+    }
+
+    /// Rates by intensity bin around one ion, and the share of the mobility
+    /// block its window covers.
+    fn at(&self, mz: f64, cycle: usize, mobility: MobilityRange) -> (&[f32], f64) {
+        let mz = ((mz / BLOCK_MZ) as usize).min(N_MZ - 1);
+        let (bin, share) = match mobility {
+            Restricted(range) => {
+                let (low, high) = (range.start().to_f64(), range.end().to_f64());
+                (
+                    mobility_bin(low.midpoint(high)),
+                    (high - low) / BLOCK_MOBILITY,
+                )
+            }
+            Unrestricted => (0, 1.0),
+        };
+        let at = ((mz * self.n_time + cycle / BLOCK_CYCLES) * self.n_mobility + bin) * N_INTENSITY;
+        (&self.rates[at..at + N_INTENSITY], share)
+    }
+}
+
 /// Run-wide inputs of the b/y measurement.
 pub(crate) struct ByIonRun<'a, I> {
     index: &'a I,
     masses: ResidueMasses,
-    half_saturation: f64,
+    background: Vec<Background>,
+    on_axis: bool,
     peak: &'a PeakTolerance,
 }
 
@@ -259,12 +341,19 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
                 return None;
             }
         }
-        let median = median_ms2_intensity(index)?;
-        tracing::info!(median, "b/y ion scoring: median MS2 peak intensity");
+        median_ms2_intensity(index)?;
+        let started = std::time::Instant::now();
+        let on_axis = index.mobility_kind().is_scoreable();
+        let n_cycles = index.ms1_cycle_mapping().len();
+        let background = maybe_par::map(index.ms2_window_groups(), |(_, group)| {
+            Background::of(group, n_cycles, on_axis)
+        });
+        tracing::info!("b/y background: {:?}", started.elapsed());
         Some(Self {
             index,
             masses: ResidueMasses::of(library),
-            half_saturation: HALF_SATURATION_MEDIANS * median,
+            background,
+            on_axis,
             peak,
         })
     }
@@ -302,7 +391,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         if (neutral - listed_neutral).abs() > PRECURSOR_MASS_TOLERANCE {
             return ByIons::MISSING;
         }
-        let on_axis = self.index.mobility_kind().is_scoreable() && mobility.is_finite();
+        let on_axis = self.on_axis && mobility.is_finite();
         let last_cycle = self.index.ms1_cycle_mapping().len() - 1;
         assert!(apex <= last_cycle, "apex={apex} last_cycle={last_cycle}");
         // The windows and mobilities the normal extraction reads for this query.
@@ -318,16 +407,17 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             .index
             .ms2_window_groups()
             .iter()
-            .filter_map(|(geometry, group)| match mobility {
+            .zip(&self.background)
+            .filter_map(|((geometry, group), background)| match mobility {
                 Unrestricted => geometry
                     .intersects(quad, (f64::MIN, f64::MAX))
-                    .then_some((group, Unrestricted)),
+                    .then_some((group, background, Unrestricted)),
                 Restricted(range) => {
                     let range = (range.start().to_f64(), range.end().to_f64());
                     let (low, high) = geometry.intersects_ranges(quad, range)?;
                     let at = |ook0: f64| half::f16::from_f64(ook0);
                     let clipped = TupleRange::try_new(at(low), at(high)).expect("ordered bounds");
-                    Some((group, Restricted(clipped)))
+                    Some((group, background, Restricted(clipped)))
                 }
             })
             .collect();
@@ -407,13 +497,16 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         // The window spans about three standard deviations on each side.
         let to_sigmas = 6.0 / (range.end() - range.start());
         let mut signal = [0.0_f64; 2 * APEX_RADIUS + 1];
-        for (group, mobility) in &apex.groups {
+        for (group, background, mobility) in &apex.groups {
+            let (rates, share) = background.at(mz, apex.apex, *mobility);
+            let size = f64::from(range.end() - range.start()) * share;
             group.for_each_peak_near(&mut apex.hint, range, apex.cycles, *mobility, |peak| {
                 let slot = peak.cycle_index.index() + APEX_RADIUS - apex.apex;
                 let error = f64::from((peak.mz - center) * to_sigmas);
-                let intensity = f64::from(peak.intensity);
-                signal[slot] +=
-                    intensity / (intensity + self.half_saturation) / (1.0 + 0.3 * error * error);
+                let expected = f64::from(rates[intensity_bin(peak.intensity)]) * size;
+                let chance = -(-expected).exp_m1();
+                let surprise = (-chance.max(1e-9).ln()).min(MAX_SURPRISE) / MAX_SURPRISE;
+                signal[slot] += surprise / (1.0 + 0.3 * error * error);
             });
         }
         let even = signal[2] + 0.5 * (signal[0] + signal[4]);
@@ -429,7 +522,13 @@ type MobilityRange = OptionallyRestricted<TupleRange<half::f16>>;
 
 struct ApexWindow<'a> {
     /// Each window that isolates the precursor, with the mobilities to read.
-    groups: SmallVec<[(&'a IndexedPeakGroup<WindowCycleIndex>, MobilityRange); 4]>,
+    groups: SmallVec<
+        [(
+            &'a IndexedPeakGroup<WindowCycleIndex>,
+            &'a Background,
+            MobilityRange,
+        ); 4],
+    >,
     cycles: TupleRange<WindowCycleIndex>,
     apex: usize,
     hint: CycleHint,
