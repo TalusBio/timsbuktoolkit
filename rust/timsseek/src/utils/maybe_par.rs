@@ -226,6 +226,14 @@ where
 }
 
 /// Update every item in place; items must not depend on each other.
+/// `items` mapped, in order.
+pub(crate) fn map<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(feature = "rayon")]
+    return items.par_iter().map(map).collect();
+    #[cfg(not(feature = "rayon"))]
+    return items.iter().map(map).collect();
+}
+
 pub(crate) fn for_each_mut<T, F>(items: &mut [T], update: F)
 where
     T: Send,

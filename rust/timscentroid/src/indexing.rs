@@ -784,6 +784,54 @@ fn find_cycle_range<T: RTIndex>(
     start_idx..end_idx
 }
 
+/// Where a cycle range last turned up in a bucket. Buckets hold equally many
+/// rows spread over the same gradient, so the next bucket's are close by.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CycleHint(usize);
+
+/// [`find_cycle_range`], galloping out from `hint` instead of bisecting the
+/// whole column.
+#[inline]
+fn find_cycle_range_near<T: RTIndex>(
+    cycle_index: &[T],
+    cycle_range: TupleRange<T>,
+    hint: &mut CycleHint,
+) -> std::ops::Range<usize> {
+    const FIRST_STEP: usize = 32;
+    let first = cycle_range.start();
+    let at = hint.0.min(cycle_index.len());
+    let mut step = FIRST_STEP;
+    // Rows below `low` come before the range; rows from `high` on do not.
+    let (mut low, mut high) = (at, at);
+    if at < cycle_index.len() && cycle_index[at] < first {
+        loop {
+            low = high + 1;
+            high = (high + step).min(cycle_index.len());
+            step *= 2;
+            if high == cycle_index.len() || cycle_index[high] >= first {
+                break;
+            }
+        }
+    } else {
+        while low > 0 {
+            high = low;
+            low = low.saturating_sub(step);
+            step *= 2;
+            if cycle_index[low] < first {
+                break;
+            }
+        }
+    }
+    let start = low + cycle_index[low..high].partition_point(|x| *x < first);
+    let last = cycle_range.end();
+    let mut end = start;
+    while end < cycle_index.len() && cycle_index[end] <= last {
+        end += 1;
+    }
+    hint.0 = start;
+    start..end
+}
+
 /// Where a scan reads mobility from. The scan is generic over this, so the
 /// storage layout is chosen once per query and the per-peak loop has no
 /// layout branch: [`StoredMobility`] compiles to the plain column scan, and
@@ -895,10 +943,6 @@ struct LaneView<'a, T: RTIndex, M: MobilityLane> {
 }
 
 impl<'a, T: RTIndex, M: MobilityLane> LaneView<'a, T, M> {
-    fn len(&self) -> usize {
-        self.cycle_index.len()
-    }
-
     #[inline(always)]
     fn slice(&self, range: std::ops::Range<usize>) -> Self {
         Self {
@@ -1768,25 +1812,55 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
         F: FnMut(&IndexedPeak<T>),
     {
         let im_bounds = im_range_to_mob_bounds(im_range);
+        let find = |cycles: &[T]| match cycle_range {
+            Restricted(range) => find_cycle_range(cycles, range),
+            Unrestricted => 0..cycles.len(),
+        };
         match self.cols.mobility.as_deref() {
             Some(mobility) => {
                 let lane = StoredMobility(mobility);
-                self.for_each_peak_in(lane, mz_range, cycle_range, im_bounds, f);
+                self.for_each_peak_in(lane, mz_range, im_bounds, find, f);
             }
             None => {
                 let lane = ConstMobility(mobility_sentinel());
-                self.for_each_peak_in(lane, mz_range, cycle_range, im_bounds, f);
+                self.for_each_peak_in(lane, mz_range, im_bounds, find, f);
             }
         }
     }
 
+    /// [`Self::for_each_peak`] for many m/z queries over the same few cycles:
+    /// `hint` carries where they sit from one bucket to the next.
+    pub fn for_each_peak_near<F>(
+        &self,
+        hint: &mut CycleHint,
+        mz_range: TupleRange<f32>,
+        cycle_range: TupleRange<T>,
+        im_range: OptionallyRestricted<TupleRange<f16>>,
+        f: F,
+    ) where
+        F: FnMut(&IndexedPeak<T>),
+    {
+        let im_bounds = im_range_to_mob_bounds(im_range);
+        let find = |cycles: &[T]| find_cycle_range_near(cycles, cycle_range, hint);
+        match self.cols.mobility.as_deref() {
+            Some(mobility) => {
+                self.for_each_peak_in(StoredMobility(mobility), mz_range, im_bounds, find, f);
+            }
+            None => {
+                let lane = ConstMobility(mobility_sentinel());
+                self.for_each_peak_in(lane, mz_range, im_bounds, find, f);
+            }
+        }
+    }
+
+    /// `find_rows` gives the rows to read of a bucket, from its cycle column.
     #[inline(always)]
     fn for_each_peak_in<M, F>(
         &self,
         mobility: M,
         mz_range: TupleRange<f32>,
-        cycle_range: OptionallyRestricted<TupleRange<T>>,
         im_bounds: OptionallyRestricted<(MobInt, MobInt)>,
+        mut find_rows: impl FnMut(&[T]) -> std::ops::Range<usize>,
         mut f: F,
     ) where
         M: MobilityLane,
@@ -1810,15 +1884,9 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             // inliner folds the `OptionallyRestricted` match down to.
             let bucket_mz_contained = mz_range.encloses(self.bucket_mz_ranges[bucket_idx]);
             local.bump_bucket(bucket_mz_contained);
-            let (start, end) = match cycle_range.as_ref() {
-                Restricted(cr) => {
-                    let r = find_cycle_range(bucket.cycle_index, *cr);
-                    (r.start, r.end)
-                }
-                Unrestricted => (0, bucket.len()),
-            };
-            local.bump_in_cycle((end - start) as u32);
-            let sub = bucket.slice(start..end);
+            let rows = find_rows(bucket.cycle_index);
+            local.bump_in_cycle(rows.len() as u32);
+            let sub = bucket.slice(rows);
             if bucket_mz_contained {
                 scan_bucket_slice(sub, Unrestricted, im_bounds, &mut f, &mut local);
             } else {
@@ -3046,6 +3114,14 @@ mod tests {
                 for hi in lo..=max {
                     let range = TupleRange::try_new(MS1CycleIndex::new(lo), MS1CycleIndex::new(hi))
                         .unwrap();
+                    for hint in 0..=cycles.len() + 1 {
+                        let mut near = CycleHint(hint);
+                        let found = find_cycle_range_near(&cycles, range, &mut near);
+                        let expected =
+                            reference(&cycles, MS1CycleIndex::new(lo), MS1CycleIndex::new(hi));
+                        assert_eq!(found, expected, "{shape:?} {lo}..={hi} from {hint}");
+                        assert_eq!(near.0, found.start);
+                    }
                     assert_eq!(
                         view.find_cycle_range(range),
                         reference(&cycles, MS1CycleIndex::new(lo), MS1CycleIndex::new(hi)),
