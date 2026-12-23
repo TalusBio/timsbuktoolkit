@@ -212,6 +212,31 @@ where
     }
 }
 
+/// Stable sort on a key computed once per item.
+pub(crate) fn sort_by_cached_key<T, K, F>(items: &mut [T], key: F)
+where
+    T: Send + Sync,
+    K: Ord + Send + Sync,
+    F: Fn(&T) -> K + Sync + Send,
+{
+    #[cfg(feature = "rayon")]
+    items.par_sort_by_cached_key(key);
+    #[cfg(not(feature = "rayon"))]
+    items.sort_by_cached_key(key);
+}
+
+/// Update every item in place; items must not depend on each other.
+pub(crate) fn for_each_mut<T, F>(items: &mut [T], update: F)
+where
+    T: Send,
+    F: Fn(&mut T) + Sync + Send,
+{
+    #[cfg(feature = "rayon")]
+    items.par_iter_mut().for_each(update);
+    #[cfg(not(feature = "rayon"))]
+    items.iter_mut().for_each(update);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

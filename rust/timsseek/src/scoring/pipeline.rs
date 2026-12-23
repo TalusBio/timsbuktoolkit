@@ -23,6 +23,10 @@
 //!    and `assemble_row`; or a reject with its stage.
 
 use super::blocks::apex_profile::ApexProfile;
+use super::blocks::by_ions::{
+    ByIonRun,
+    ByIons,
+};
 use super::blocks::transmission::{
     Profile,
     Sweep,
@@ -37,7 +41,10 @@ use crate::errors::TimsSeekError;
 use crate::rt_calibration::ScoringCalibration;
 use crate::scoring::query_bounds::QueryBounds;
 use crate::traits::BatchIndex;
-use crate::utils::maybe_par::BlockWorkers;
+use crate::utils::maybe_par::{
+    self,
+    BlockWorkers,
+};
 use crate::{
     IonAnnot,
     ScorerQueriable,
@@ -85,6 +92,7 @@ use super::rank::{
     calibrant_rank,
 };
 use super::results::{
+    ApexLocation,
     ScoredCandidate,
     ScoringFields,
 };
@@ -380,6 +388,8 @@ fn assemble_row<K: KeyLike>(
         shadow: ShadowScores::default(),
         transmission,
         apex_profile: ApexProfile::measure(located.extraction(), located.pick().cycle()),
+        // Filled after competition, on the winners.
+        by_ions: ByIons::MISSING,
         poisson,
     };
     if !mobility_scoreable {
@@ -578,6 +588,11 @@ impl<I: ScorerQueriable> Scorer<I> {
         Ok(ScoredCandidate {
             scoring,
             shadow_context,
+            apex: Some(ApexLocation {
+                flat,
+                cycle: u32::try_from(extraction.chromatograms.cycle_offset() + pick.cycle())
+                    .expect("apex lies on the u32 cycle axis"),
+            }),
             meta: None,
         })
     }
@@ -603,6 +618,37 @@ impl<I: ScorerQueriable> Scorer<I> {
             traces,
             workers: BlockWorkers::new(),
         })
+    }
+
+    /// Measure b/y ion evidence at each row's apex. Run it on competition
+    /// winners: nothing before rescoring reads it. Reorders `rows` so that
+    /// neighbours read the same peaks.
+    pub fn score_by_ions(
+        &self,
+        rows: &mut [ScoredCandidate],
+        library: &ReferenceLibrary,
+        calibration: &ScoringCalibration,
+    ) where
+        I: BatchIndex,
+    {
+        let Some(run) = ByIonRun::new(&self.index, library, calibration.bounds().refined()) else {
+            return;
+        };
+        let apex = |row: &ScoredCandidate| row.apex.expect("main scoring located the apex");
+        maybe_par::sort_by_cached_key(rows, |row| {
+            (
+                run.first_group(row.scoring.identity.precursor_mz),
+                apex(row).cycle,
+            )
+        });
+        maybe_par::for_each_mut(rows, |row| {
+            let at = apex(row);
+            row.scoring.by_ions = run.measure(
+                &library.item_at(at.flat),
+                at.cycle as usize,
+                row.scoring.mobility.obs_mobility,
+            );
+        });
     }
 
     /// Bind the feature lanes and extraction to the same acquisition. The

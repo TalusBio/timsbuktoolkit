@@ -43,6 +43,7 @@ use std::sync::Arc;
 pub mod apex_evidence;
 pub mod apex_features;
 pub mod apex_profile;
+pub mod by_ions;
 pub mod counts;
 pub mod derived;
 pub mod identity;

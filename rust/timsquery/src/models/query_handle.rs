@@ -64,7 +64,7 @@ impl<Lib: Deref<Target = TargetColumns<L>>, L: KeyLike + DecoyShift> Query<Lib, 
     }
 
     /// 0.0 for the target; ±offset for the ± decoy variants.
-    fn variant_shift(&self) -> f64 {
+    pub fn variant_shift(&self) -> f64 {
         let offset = match self.geom().caps.decoys {
             DecoyStrategy::MassShift { offset } => offset,
             DecoyStrategy::Stored => 0.0,

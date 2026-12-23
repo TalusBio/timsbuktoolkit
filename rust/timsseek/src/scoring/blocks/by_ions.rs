@@ -1,0 +1,583 @@
+//! Evidence for every backbone cleavage at the picked apex, including b/y ions
+//! the library's fragment list leaves out.
+//!
+//! Measured after target/decoy competition, on the winners only: competition
+//! ranks on the main score and never reads these lanes. Each ion's intensity
+//! saturates against the run's typical MS2 peak, so one tall interference
+//! counts about as much as one real fragment.
+
+use std::collections::HashMap;
+
+use mzcore::prelude::{
+    AmbiguousMolecule,
+    AminoAcid,
+    Molecule,
+};
+use mzcore::sequence::SimpleModificationInner;
+use smallvec::SmallVec;
+use timscentroid::indexing::IndexedPeakGroup;
+use timscentroid::rt_mapping::{
+    RTIndex,
+    WindowCycleIndex,
+};
+use timscentroid::utils::OptionallyRestricted::{
+    self,
+    Restricted,
+    Unrestricted,
+};
+use timsquery::chemistry::analyte::{
+    ModificationSite,
+    PeptideRef,
+};
+use timsquery::chemistry::ontologies;
+use timsquery::utils::constants::PROTON_MASS;
+use timsquery::{
+    PeakTolerance,
+    Target,
+    TupleRange,
+};
+use timsseek_macros::ScoreBlock;
+
+use crate::data_sources::reference_library::{
+    RefQuery,
+    ReferenceLibrary,
+};
+use crate::traits::Ms2WindowAccess;
+
+const WATER: f64 = 18.010_565;
+const C13_STEP: f64 = 1.003_354_835;
+/// Cycles read on each side of the apex.
+const APEX_RADIUS: usize = 2;
+/// One peak counts half at this many times the run's median MS2 peak.
+const HALF_SATURATION_MEDIANS: f64 = 3.0;
+const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
+/// Largest gap between a library precursor and its sequence mass, in Da.
+const PRECURSOR_MASS_TOLERANCE: f64 = 0.01;
+/// Two m/z values this close name the same theoretical ion.
+const SAME_ION_MZ: f64 = 0.01;
+/// Derived decoys leave the first two ordinals of each series unshifted.
+const UNSHIFTED_ORDINALS: usize = 2;
+
+/// NaN throughout when the peptide's fragment masses cannot be computed.
+#[derive(Debug, Clone, Copy, ScoreBlock)]
+pub struct ByIons {
+    #[feat(raw)]
+    pub by_signal: f32,
+    #[feat(raw)]
+    pub by_coelution: f32,
+    #[feat(raw)]
+    pub by_above_precursor: f32,
+    #[feat(raw)]
+    pub by_doubly_charged: f32,
+    #[feat(raw)]
+    pub by_b_series: f32,
+    #[feat(raw)]
+    pub by_y_series: f32,
+    #[feat(raw)]
+    pub by_unlisted: f32,
+    #[feat(raw)]
+    pub by_unlisted_coelution: f32,
+    #[feat(raw)]
+    pub by_isotope: f32,
+    #[feat(raw)]
+    pub by_adjacent: f32,
+    #[feat(raw)]
+    pub by_complementary: f32,
+    #[feat(raw)]
+    pub by_sites: f32,
+    #[feat(raw)]
+    pub by_longest_run: f32,
+    #[feat(raw)]
+    pub by_site_fraction: f32,
+}
+
+impl ByIons {
+    pub(crate) const MISSING: Self = Self {
+        by_signal: f32::NAN,
+        by_coelution: f32::NAN,
+        by_above_precursor: f32::NAN,
+        by_doubly_charged: f32::NAN,
+        by_b_series: f32::NAN,
+        by_y_series: f32::NAN,
+        by_unlisted: f32::NAN,
+        by_unlisted_coelution: f32::NAN,
+        by_isotope: f32::NAN,
+        by_adjacent: f32::NAN,
+        by_complementary: f32::NAN,
+        by_sites: f32::NAN,
+        by_longest_run: f32::NAN,
+        by_site_fraction: f32::NAN,
+    };
+}
+
+/// Monoisotopic masses of the residues and of every modification the library
+/// names. Unresolved ones stay out, and peptides carrying them go unmeasured.
+pub(crate) struct ResidueMasses {
+    residues: [Option<f64>; 26],
+    modifications: HashMap<String, Option<f64>>,
+}
+
+impl ResidueMasses {
+    pub(crate) fn of(library: &ReferenceLibrary) -> Self {
+        let residues = std::array::from_fn(|i| {
+            let letter = char::from(b'A' + u8::try_from(i).expect("26 letters"));
+            // Ambiguity codes and the placeholder X have no mass of their own.
+            if matches!(letter, 'B' | 'J' | 'X' | 'Z') {
+                return None;
+            }
+            let residue = AminoAcid::try_from(letter).ok()?;
+            let formulas = residue.formulas();
+            (formulas.len() == 1).then(|| formulas[0].monoisotopic_mass().value)
+        });
+        let geometry = library.geometry();
+        let mut modifications = HashMap::new();
+        for row in geometry.rows() {
+            let Some(peptide) = geometry.analyte(row).peptide.known() else {
+                continue;
+            };
+            let Some(known) = peptide.modifications.known() else {
+                continue;
+            };
+            for (_, modification) in known.iter() {
+                let annotation = modification.annotation();
+                if !modifications.contains_key(annotation) {
+                    modifications.insert(annotation.to_owned(), modification_mass(annotation));
+                }
+            }
+        }
+        Self {
+            residues,
+            modifications,
+        }
+    }
+
+    /// Residue masses with each modification added at its site.
+    fn peptide(&self, peptide: PeptideRef<'_>) -> Option<SmallVec<[f64; 32]>> {
+        let mut masses = SmallVec::with_capacity(peptide.residues.len());
+        for residue in peptide.residues.bytes() {
+            let letter = usize::from(residue.checked_sub(b'A')?);
+            masses.push((*self.residues.get(letter)?)?);
+        }
+        let last = masses.len().checked_sub(1)?;
+        for (site, modification) in peptide.modifications.known()?.iter() {
+            let at = match site {
+                ModificationSite::NTerm => 0,
+                ModificationSite::Residue(i) => usize::try_from(i).ok()?,
+                ModificationSite::CTerm => last,
+            };
+            *masses.get_mut(at)? += (*self.modifications.get(modification.annotation())?)?;
+        }
+        Some(masses)
+    }
+}
+
+fn modification_mass(annotation: &str) -> Option<f64> {
+    let ((parsed, _), _) = SimpleModificationInner::pro_forma(
+        annotation,
+        &mut Default::default(),
+        &mut Default::default(),
+        ontologies(),
+    )
+    .ok()?;
+    let modification = parsed.defined()?;
+    match modification.as_ref() {
+        SimpleModificationInner::Info(..) => None,
+        defined => Some(defined.formula().monoisotopic_mass().value),
+    }
+}
+
+/// Median intensity over every 64th cycle of every window group. `None` for a
+/// run without MS2 peaks there.
+fn median_ms2_intensity(index: &impl Ms2WindowAccess) -> Option<f64> {
+    let all = TupleRange::try_new(0.0_f32, 10_000.0).expect("ordered bounds");
+    let n_cycles = index.ms1_cycle_mapping().len();
+    let mut intensities = Vec::new();
+    for (_, group) in index.ms2_window_groups() {
+        for cycle in (0..n_cycles.saturating_sub(1)).step_by(64) {
+            // Two cycles: alternating windows skip every other one.
+            let cycles = cycle_range(cycle, cycle + 1);
+            group.for_each_peak(all, Restricted(cycles), Unrestricted, |peak| {
+                intensities.push(peak.intensity);
+            });
+        }
+    }
+    if intensities.is_empty() {
+        return None;
+    }
+    let middle = intensities.len() / 2;
+    let median = f64::from(*intensities.select_nth_unstable_by(middle, f32::total_cmp).1);
+    (median.is_finite() && median > 0.0).then_some(median)
+}
+
+fn cycle_range(first: usize, last: usize) -> TupleRange<WindowCycleIndex> {
+    let at = |cycle: usize| WindowCycleIndex::new(u32::try_from(cycle).expect("u32 cycle axis"));
+    TupleRange::try_new(at(first), at(last)).expect("ordered cycles")
+}
+
+/// Run-wide inputs of the b/y measurement.
+pub(crate) struct ByIonRun<'a, I> {
+    index: &'a I,
+    masses: ResidueMasses,
+    half_saturation: f64,
+    peak: &'a PeakTolerance,
+}
+
+/// One ion's saturated signal around the apex.
+#[derive(Clone, Copy, Default)]
+struct IonSignal {
+    mean: f64,
+    /// Geometric mean of the odd and even cycles: zero unless both see it.
+    coelution: f64,
+}
+
+impl IonSignal {
+    fn total(self) -> f64 {
+        self.mean + self.coelution
+    }
+}
+
+impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
+    pub(crate) fn new(
+        index: &'a I,
+        library: &ReferenceLibrary,
+        peak: &'a PeakTolerance,
+    ) -> Option<Self> {
+        let median = median_ms2_intensity(index)?;
+        tracing::info!(median, "b/y ion scoring: median MS2 peak intensity");
+        Some(Self {
+            index,
+            masses: ResidueMasses::of(library),
+            half_saturation: HALF_SATURATION_MEDIANS * median,
+            peak,
+        })
+    }
+
+    /// The first window group that fragments this precursor, to visit rows that
+    /// read the same peaks together.
+    pub(crate) fn first_group(&self, precursor_mz: f64) -> usize {
+        let groups = self.index.ms2_window_groups();
+        groups
+            .iter()
+            .position(|(geometry, _)| {
+                geometry
+                    .fragmented_range()
+                    .is_some_and(|(low, high)| (low..=high).contains(&precursor_mz))
+            })
+            .unwrap_or(groups.len())
+    }
+
+    /// `mobility` is the observed 1/K0, NaN without a mobility axis.
+    pub(crate) fn measure(&self, query: &RefQuery<'_>, apex: usize, mobility: f32) -> ByIons {
+        let Some(masses) = query
+            .analyte()
+            .peptide
+            .known()
+            .and_then(|peptide| self.masses.peptide(peptide))
+        else {
+            return ByIons::MISSING;
+        };
+        let parent = query.mono_precursor_mz();
+        let charge = query.precursor_charge();
+        let shift = query.geom().variant_shift();
+        // Unshifted neutral mass: a derived decoy moves only some fragments.
+        let neutral = (parent - PROTON_MASS) * f64::from(charge) - shift;
+        if (masses.iter().sum::<f64>() + WATER - neutral).abs() > PRECURSOR_MASS_TOLERANCE {
+            return ByIons::MISSING;
+        }
+        let on_axis = self.index.mobility_kind().is_scoreable() && mobility.is_finite();
+        let last_cycle = self.index.ms1_cycle_mapping().len() - 1;
+        assert!(apex <= last_cycle, "apex={apex} last_cycle={last_cycle}");
+        let apex = ApexWindow {
+            groups: self
+                .index
+                .ms2_window_groups()
+                .iter()
+                .filter(|(geometry, _)| {
+                    if on_axis {
+                        let at = f64::from(mobility);
+                        geometry.intersects((parent, parent), (at, at))
+                    } else {
+                        geometry
+                            .fragmented_range()
+                            .is_some_and(|(low, high)| (low..=high).contains(&parent))
+                    }
+                })
+                .map(|(_, group)| group)
+                .collect(),
+            cycles: cycle_range(
+                apex.saturating_sub(APEX_RADIUS),
+                (apex + APEX_RADIUS).min(last_cycle),
+            ),
+            mobility: if on_axis {
+                self.peak.mobility_range_f16(mobility)
+            } else {
+                Unrestricted
+            },
+            apex,
+        };
+        let listed: SmallVec<[f64; 32]> = query.iter_fragments_refs().map(|(_, mz)| mz).collect();
+        self.ladder(&masses, neutral, parent, charge, shift, &listed, &apex)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ladder(
+        &self,
+        masses: &[f64],
+        neutral: f64,
+        parent: f64,
+        charge: u8,
+        shift: f64,
+        listed: &[f64],
+        apex: &ApexWindow<'_>,
+    ) -> ByIons {
+        let mut sums = Sums::default();
+        let mut previous = [0.0_f64; 2];
+        let (mut prefix, mut run) = (0.0, 0.0);
+        for (i, mass) in masses[..masses.len() - 1].iter().enumerate() {
+            prefix += mass;
+            let mut site = [0.0_f64; 2];
+            let mut site_total = 0.0;
+            let series = [(prefix, i + 1), (neutral - prefix, masses.len() - 1 - i)];
+            for (s, (base, ordinal)) in series.into_iter().enumerate() {
+                let base = if ordinal > UNSHIFTED_ORDINALS {
+                    base + shift
+                } else {
+                    base
+                };
+                for z in 1..=2.min(charge.saturating_sub(1)) {
+                    let mz = base / f64::from(z) + PROTON_MASS;
+                    let ion = self.ion(mz, apex);
+                    if ion.mean == 0.0 {
+                        continue;
+                    }
+                    let total = ion.total();
+                    sums.signal += ion.mean;
+                    sums.coelution += ion.coelution;
+                    sums.series[s] += total;
+                    if mz > parent {
+                        sums.above_precursor += total;
+                    }
+                    if z > 1 {
+                        sums.doubly_charged += total;
+                    }
+                    if !listed.iter().any(|known| (known - mz).abs() < SAME_ION_MZ) {
+                        sums.unlisted += total;
+                        sums.unlisted_coelution += ion.coelution;
+                    }
+                    let isotope = self.ion(mz + C13_STEP / f64::from(z), apex);
+                    sums.isotope += total * isotope.total();
+                    site[s] = site[s].max(total);
+                    site_total += total;
+                }
+                sums.adjacent += previous[s] * site[s];
+            }
+            sums.complementary += site[0] * site[1];
+            sums.sites += site_total.min(1.0);
+            run = if site_total > 0.2 { run + 1.0 } else { 0.0 };
+            sums.longest_run = sums.longest_run.max(run);
+            previous = site;
+        }
+        sums.finish(masses.len())
+    }
+
+    fn ion(&self, mz: f64, apex: &ApexWindow<'_>) -> IonSignal {
+        if !FRAGMENT_MZ.contains(&mz) {
+            return IonSignal::default();
+        }
+        let range = self.peak.ms2.mz_range_f32(mz as f32);
+        let center = range.start().midpoint(range.end());
+        // The window spans about three standard deviations on each side.
+        let to_sigmas = 6.0 / (range.end() - range.start());
+        let mut signal = [0.0_f64; 2 * APEX_RADIUS + 1];
+        for group in &apex.groups {
+            group.for_each_peak(range, Restricted(apex.cycles), apex.mobility, |peak| {
+                let slot = peak.cycle_index.index() + APEX_RADIUS - apex.apex;
+                let error = f64::from((peak.mz - center) * to_sigmas);
+                let intensity = f64::from(peak.intensity);
+                signal[slot] +=
+                    intensity / (intensity + self.half_saturation) / (1.0 + 0.3 * error * error);
+            });
+        }
+        let even = signal[2] + 0.5 * (signal[0] + signal[4]);
+        let odd = signal[1] + signal[3];
+        IonSignal {
+            mean: (even + odd) * 0.25,
+            coelution: (even * odd).sqrt() * 0.5,
+        }
+    }
+}
+
+struct ApexWindow<'a> {
+    groups: SmallVec<[&'a IndexedPeakGroup<WindowCycleIndex>; 4]>,
+    cycles: TupleRange<WindowCycleIndex>,
+    mobility: OptionallyRestricted<TupleRange<half::f16>>,
+    apex: usize,
+}
+
+#[derive(Default)]
+struct Sums {
+    signal: f64,
+    coelution: f64,
+    above_precursor: f64,
+    doubly_charged: f64,
+    series: [f64; 2],
+    unlisted: f64,
+    unlisted_coelution: f64,
+    isotope: f64,
+    adjacent: f64,
+    complementary: f64,
+    sites: f64,
+    longest_run: f64,
+}
+
+impl Sums {
+    fn finish(self, n_residues: usize) -> ByIons {
+        ByIons {
+            by_signal: self.signal as f32,
+            by_coelution: self.coelution as f32,
+            by_above_precursor: self.above_precursor as f32,
+            by_doubly_charged: self.doubly_charged as f32,
+            by_b_series: self.series[0] as f32,
+            by_y_series: self.series[1] as f32,
+            by_unlisted: self.unlisted as f32,
+            by_unlisted_coelution: self.unlisted_coelution as f32,
+            by_isotope: self.isotope as f32,
+            by_adjacent: self.adjacent as f32,
+            by_complementary: self.complementary as f32,
+            by_sites: self.sites as f32,
+            by_longest_run: self.longest_run as f32,
+            by_site_fraction: (self.sites / n_residues as f64) as f32,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::DecoyPolicy;
+    use timscentroid::geometry::QuadrupoleIsolationScheme;
+    use timscentroid::indexing::IndexedPeak;
+    use timscentroid::rt_mapping::{
+        CycleToRTMapping,
+        MS1CycleIndex,
+    };
+    use timscentroid::{
+        IndexedTimstofPeaks,
+        MobilityKind,
+    };
+    use timsquery::models::capabilities::{
+        DECOY_CH2_OFFSET_DA,
+        TargetCapabilities,
+    };
+    use timsquery::models::{
+        Row,
+        TargetColumnsBuilder,
+    };
+    use timsquery::serde::TargetTable;
+    use timsquery::{
+        IonAnnot,
+        Tolerance,
+    };
+
+    /// 2+ precursors, from atomic masses worked out by hand.
+    const PEPTIDEK: (&str, f64) = ("PEPTIDEK", 464.734_73);
+    const CARBAMIDOMETHYL: (&str, f64) = ("PEPTC[UNIMOD:4]IDEK", 544.750_06);
+    const OXIDIZED: (&str, f64) = ("PEPTM[UNIMOD:35]IDEK", 538.252_43);
+    /// b3 and y5 of PEPTIDEK at 1+.
+    const B3: f64 = 324.155_40;
+    const Y5: f64 = 605.314_08;
+    const N_CYCLES: u32 = 9;
+    const APEX: usize = 4;
+
+    /// One precursor listing only y5, with its two mass-shift decoys.
+    fn library((sequence, precursor_mz): (&str, f64)) -> ReferenceLibrary {
+        let mut builder =
+            TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+        builder.push_row(Row {
+            precursor_mz,
+            charge: 2,
+            rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
+            mobility: 1.0,
+            frags: &[(IonAnnot::try_from("y5").unwrap(), Y5)],
+            analyte: timsquery::chemistry::analyte::Analyte::from_sequence(sequence).as_input(),
+            ..Default::default()
+        });
+        let geom = builder.seal(DecoyPolicy::Force).expect("fixture seals");
+        TargetTable::Mzpaf {
+            geom,
+            frag_intens: Some(vec![1.0]),
+        }
+        .try_into()
+        .unwrap()
+    }
+
+    /// Equal peaks at `mzs` in every cycle of one 400-600 m/z window.
+    fn index(mzs: &[f64]) -> IndexedTimstofPeaks {
+        let rts = || (0..N_CYCLES).map(|cycle| cycle * 1000).collect::<Vec<_>>();
+        let peaks = (0..N_CYCLES)
+            .flat_map(|cycle| {
+                mzs.iter().map(move |&mz| IndexedPeak {
+                    mz: mz as f32,
+                    intensity: 100.0,
+                    mobility_ook0: half::f16::ONE,
+                    cycle_index: WindowCycleIndex::new(cycle),
+                })
+            })
+            .collect();
+        let (ms2, _) = IndexedPeakGroup::testing_new(peaks, CycleToRTMapping::new(rts()), 4);
+        let ms1 = vec![IndexedPeak {
+            mz: 500.0,
+            intensity: 1.0,
+            mobility_ook0: half::f16::ONE,
+            cycle_index: MS1CycleIndex::new(0),
+        }];
+        let (ms1, _) = IndexedPeakGroup::testing_new(ms1, CycleToRTMapping::new(rts()), 4);
+        let window = QuadrupoleIsolationScheme::from_xxyy([(400.0, 600.0, 0.0, 2.0)].into_iter());
+        IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)])
+            .with_mobility_kind(MobilityKind::Absent)
+    }
+
+    fn measure(library: &ReferenceLibrary, variant: usize, mzs: &[f64]) -> ByIons {
+        let index = index(mzs);
+        let peak = Tolerance::default().peak_tolerance();
+        let run = ByIonRun::new(&index, library, &peak).expect("the index has MS2 peaks");
+        let flat = library.geometry().flats().nth(variant).unwrap();
+        run.measure(&library.item_at(flat), APEX, f32::NAN)
+    }
+
+    #[test]
+    fn a_derived_decoy_scores_its_own_ladder_like_the_target() {
+        let library = library(PEPTIDEK);
+        let target = measure(&library, 0, &[B3, Y5]);
+        assert!(target.by_b_series > 0.0);
+        assert_eq!(target.by_b_series, target.by_y_series);
+        assert_eq!(target.by_unlisted, target.by_b_series, "only y5 is listed");
+        assert!(target.by_complementary > 0.0, "b3 and y5 share a cleavage");
+        for (variant, shift) in [(1, DECOY_CH2_OFFSET_DA), (2, -DECOY_CH2_OFFSET_DA)] {
+            let own = measure(&library, variant, &[B3 + shift, Y5 + shift]);
+            assert!(
+                (own.by_signal - target.by_signal).abs() < 1e-3,
+                "variant {variant}: {own:?}\n{target:?}"
+            );
+            assert!((own.by_unlisted - target.by_unlisted).abs() < 1e-3);
+            let targets_peaks = measure(&library, variant, &[B3, Y5]);
+            assert_eq!(targets_peaks.by_signal, 0.0, "variant {variant}");
+        }
+    }
+
+    #[test]
+    fn modification_masses_come_from_their_chemistry() {
+        for case in [CARBAMIDOMETHYL, OXIDIZED] {
+            let measured = measure(&library(case), 0, &[B3]);
+            assert!(measured.by_b_series > 0.0, "{case:?}: {measured:?}");
+        }
+    }
+
+    #[test]
+    fn a_precursor_its_sequence_cannot_explain_is_missing_not_zero() {
+        let (sequence, mz) = PEPTIDEK;
+        let measured = measure(&library((sequence, mz + 1.0)), 0, &[B3]);
+        assert!(measured.by_signal.is_nan());
+        assert!(measured.by_site_fraction.is_nan());
+    }
+}
