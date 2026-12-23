@@ -26,6 +26,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::blocks::by_ions::ByIons;
 use super::blocks::derived::Derived;
 use super::blocks::lazy::SecondaryLazyScores;
 use super::blocks::{
@@ -111,8 +112,8 @@ impl<'a> RunPlan<'a> {
         let mode = ResultMode::for_library(library);
         let has_rt = library.geometry().rt_axis() != &timsquery::RtAxis::Absent;
         let isotopes = library.scoring_plan().fragment_isotopes().enabled;
-        let mut linear_dropped = Vec::with_capacity(3);
-        let mut nonlinear_dropped = Vec::with_capacity(3);
+        let mut linear_dropped = Vec::with_capacity(4);
+        let mut nonlinear_dropped = Vec::with_capacity(4);
         if !enabled {
             linear_dropped.push(ScoringFields::TRANSMISSION_LINEAR);
             nonlinear_dropped.push(ScoringFields::TRANSMISSION_NONLINEAR);
@@ -124,6 +125,10 @@ impl<'a> RunPlan<'a> {
         if !isotopes {
             linear_dropped.push(ISOTOPES_LINEAR);
             nonlinear_dropped.push(ISOTOPES_NONLINEAR);
+        }
+        if !ByIons::measurable(library) {
+            linear_dropped.push(ScoringFields::BY_IONS_LINEAR);
+            nonlinear_dropped.push(ScoringFields::BY_IONS_NONLINEAR);
         }
         let linear = kept(ScoringFields::LINEAR_LEN, linear_dropped);
         let nonlinear = kept(ScoringFields::NONLINEAR_LEN, nonlinear_dropped);

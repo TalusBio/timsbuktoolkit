@@ -33,7 +33,7 @@ const CHANCE_FLOOR: f64 = 1e-3;
 
 /// Peak rates of one window group.
 pub(crate) struct Ms2Background {
-    /// Peaks per Th and cycle at least as intense as each bin, by m/z block,
+    /// Peaks per Th and frame at least as intense as each bin, by m/z block,
     /// then time, then mobility.
     rates: Vec<[f32; INTENSITY_BINS]>,
     time_blocks: usize,
@@ -42,10 +42,11 @@ pub(crate) struct Ms2Background {
 
 /// The rates where one ion is searched, for a box of a given size.
 pub(crate) struct LocalBackground<'a> {
-    /// Of each mobility block the box reaches.
+    /// Of each mobility block.
     rates: &'a [[f32; INTENSITY_BINS]],
-    /// Th, times the share of those mobility blocks the box covers.
-    size: f64,
+    /// Share of each mobility block the box covers.
+    shares: [f64; MOBILITY_BLOCKS],
+    width_mz: f64,
 }
 
 impl Ms2Background {
@@ -56,10 +57,22 @@ impl Ms2Background {
     ) -> Self {
         let time_blocks = cycle_count.div_ceil(CYCLE_BLOCK);
         let mobility_blocks = if has_mobility { MOBILITY_BLOCKS } else { 1 };
+        let frames: Vec<u32> = (0..time_blocks)
+            .map(|time| {
+                let first = time * CYCLE_BLOCK;
+                let end = (first + CYCLE_BLOCK).min(cycle_count);
+                (first..end)
+                    .map(|cycle| u32::from(group.has_frame(WindowCycleIndex::new(cycle as u32))))
+                    .sum()
+            })
+            .collect();
         let mut rates = vec![[0.0; INTENSITY_BINS]; MZ_BLOCKS * time_blocks * mobility_blocks];
         let all =
             TupleRange::try_new(0.0, (MZ_BLOCK * MZ_BLOCKS as f64) as f32).expect("ordered bounds");
         group.for_each_peak(all, Unrestricted, Unrestricted, |peak| {
+            if peak.intensity <= 0.0 {
+                return;
+            }
             let mobility = if has_mobility {
                 mobility_block(peak.mobility_ook0.to_f64())
             } else {
@@ -73,8 +86,8 @@ impl Ms2Background {
         });
         for (block, bins) in rates.iter_mut().enumerate() {
             let time = block / mobility_blocks % time_blocks;
-            let cycles = (cycle_count - time * CYCLE_BLOCK).min(CYCLE_BLOCK);
-            let size = MZ_BLOCK as f32 * cycles as f32;
+            // A block without frames has no peaks either: any size will do.
+            let size = MZ_BLOCK as f32 * frames[time].max(1) as f32;
             let mut at_least = 0.0;
             for bin in bins.iter_mut().rev() {
                 at_least += *bin;
@@ -95,21 +108,21 @@ impl Ms2Background {
         cycle: usize,
         mobility: OptionallyRestricted<TupleRange<f16>>,
     ) -> LocalBackground<'_> {
-        let (mobility, mobility_count, share) = match mobility {
-            Restricted(range) => {
-                let (low, high) = (range.start().to_f64(), range.end().to_f64());
-                let block = mobility_block(low.midpoint(high)).min(self.mobility_blocks - 1);
-                (block, 1, (high - low) / MOBILITY_BLOCK)
+        let mut shares = [1.0; MOBILITY_BLOCKS];
+        if let Restricted(range) = mobility {
+            let (low, high) = (range.start().to_f64(), range.end().to_f64());
+            for (block, share) in shares.iter_mut().enumerate() {
+                *share = mobility_share(block, low, high);
             }
-            Unrestricted => (0, self.mobility_blocks, 1.0),
-        };
+        }
         let time = cycle / CYCLE_BLOCK;
         assert!(time < self.time_blocks, "cycle={cycle} is past the run");
         let mz_at = mz_block(f64::from(mz.start().midpoint(mz.end())));
-        let block = (mz_at * self.time_blocks + time) * self.mobility_blocks + mobility;
+        let first = (mz_at * self.time_blocks + time) * self.mobility_blocks;
         LocalBackground {
-            rates: &self.rates[block..][..mobility_count],
-            size: f64::from(mz.end() - mz.start()) * share,
+            rates: &self.rates[first..][..self.mobility_blocks],
+            shares,
+            width_mz: f64::from(mz.end() - mz.start()),
         }
     }
 }
@@ -119,8 +132,13 @@ impl LocalBackground<'_> {
     /// by chance to 1 at [`CHANCE_FLOOR`].
     pub(crate) fn evidence(&self, intensity: f32) -> f64 {
         let bin = intensity_bin(intensity);
-        let rate: f64 = self.rates.iter().map(|rates| f64::from(rates[bin])).sum();
-        let expected = rate * self.size;
+        let rate: f64 = self
+            .rates
+            .iter()
+            .zip(&self.shares)
+            .map(|(rates, share)| f64::from(rates[bin]) * share)
+            .sum();
+        let expected = rate * self.width_mz;
         let chance = -(-expected).exp_m1();
         chance.max(CHANCE_FLOOR).ln() / CHANCE_FLOOR.ln()
     }
@@ -133,6 +151,18 @@ fn mz_block(mz: f64) -> usize {
 fn mobility_block(ook0: f64) -> usize {
     // A float cast saturates, so mobilities below the start land in block 0.
     (((ook0 - MOBILITY_START) / MOBILITY_BLOCK) as usize).min(MOBILITY_BLOCKS - 1)
+}
+
+/// Share of a mobility block inside `low..high`. The outer blocks reach on.
+fn mobility_share(block: usize, low: f64, high: f64) -> f64 {
+    let start = MOBILITY_START + block as f64 * MOBILITY_BLOCK;
+    let from = if block == 0 { low } else { low.max(start) };
+    let to = if block == MOBILITY_BLOCKS - 1 {
+        high
+    } else {
+        high.min(start + MOBILITY_BLOCK)
+    };
+    (to - from).max(0.0) / MOBILITY_BLOCK
 }
 
 fn intensity_bin(intensity: f32) -> usize {
@@ -154,8 +184,13 @@ mod tests {
     }
 
     fn background_in(weak: usize, has_mobility: bool) -> Ms2Background {
+        background_every(1, weak, has_mobility)
+    }
+
+    /// Only every `step`th cycle has a frame.
+    fn background_every(step: usize, weak: usize, has_mobility: bool) -> Ms2Background {
         let mut peaks = Vec::new();
-        for cycle in 0..CYCLES as u32 {
+        for cycle in (0..CYCLES as u32).step_by(step) {
             let mut push = |mz, intensity| {
                 peaks.push(IndexedPeak {
                     mz,
@@ -172,7 +207,10 @@ mod tests {
         }
         let rts = CycleToRTMapping::new((0..CYCLES as u32).map(|c| c * 1000).collect());
         let (group, _) = IndexedPeakGroup::testing_new(peaks, rts, 64);
-        Ms2Background::new(&group, CYCLES, has_mobility)
+        let present = (0..CYCLES)
+            .map(|cycle| cycle.is_multiple_of(step))
+            .collect();
+        Ms2Background::new(&group.with_frame_presence(present), CYCLES, has_mobility)
     }
 
     fn evidence(background: &Ms2Background, mz: f32, cycle: usize, intensity: f32) -> f64 {
@@ -195,6 +233,12 @@ mod tests {
         // The last time block is only 36 cycles long and just as dense.
         let last = evidence(&background(49), 512.0, CYCLES - 1, 10.0);
         assert!((last - by_hand).abs() < 1e-3, "{last} against {by_hand}");
+        // A window acquired every other cycle is as dense when it is acquired.
+        let alternating = evidence(&background_every(2, 49, false), 512.0, 2, 10.0);
+        assert!(
+            (alternating - by_hand).abs() < 1e-3,
+            "{alternating} against {by_hand}"
+        );
     }
 
     /// Every peak sits at 1.0 1/K0.
@@ -209,6 +253,11 @@ mod tests {
         let anywhere = background.around(mz, 3, Unrestricted).evidence(10.0);
         assert!((anywhere - evidence(&background_in(49, false), 512.0, 3, 10.0)).abs() < 1e-6);
         assert!(within(1.02, 1.07) > anywhere, "half of the block");
+        let across = within(0.93, 1.03);
+        assert!(
+            (across - within(1.0, 1.03)).abs() < 0.01,
+            "only its overlap"
+        );
         assert_eq!(within(1.22, 1.27), 1.0, "a block without peaks");
     }
 

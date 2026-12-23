@@ -54,6 +54,7 @@ const WATER: f64 = 18.010_565;
 const C13_STEP: f64 = 1.003_354_835;
 /// Cycles read on each side of the apex.
 const APEX_RADIUS: usize = 2;
+/// Ions outside are not looked for. Neither are 3+ and higher fragments.
 const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
 /// Largest gap between a library precursor and its sequence mass, in Da: above
 /// any measurement error, below any modification.
@@ -113,6 +114,15 @@ impl ByIons {
         by_longest_run: f32::NAN,
         by_site_fraction: f32::NAN,
     };
+
+    /// Whether this library's rows can be measured alike: a derived decoy has
+    /// its target's sequence, so it has no b/y ions of its own.
+    pub(crate) fn measurable(library: &ReferenceLibrary) -> bool {
+        match library.geometry().decoy_resolution().strategy {
+            DecoyStrategy::Stored => true,
+            DecoyStrategy::MassShift { offset: _ } => false,
+        }
+    }
 }
 
 /// Monoisotopic masses of the residues and of every modification the library
@@ -221,19 +231,16 @@ impl IonSignal {
 }
 
 impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
-    /// `None` when nothing can be measured fairly: a derived decoy has its
-    /// target's sequence, so it has no b/y ions of its own.
+    /// `None` when the library is not [`ByIons::measurable`] or the run has no
+    /// MS2 peaks.
     pub(crate) fn new(
         index: &'a I,
         library: &ReferenceLibrary,
         peak: &'a PeakTolerance,
     ) -> Option<Self> {
-        match library.geometry().decoy_resolution().strategy {
-            DecoyStrategy::Stored => {}
-            DecoyStrategy::MassShift { offset: _ } => {
-                tracing::info!("b/y ion scoring: off, the decoys are derived");
-                return None;
-            }
+        if !ByIons::measurable(library) {
+            tracing::info!("b/y ion scoring: off, the decoys are derived");
+            return None;
         }
         let groups = index.ms2_window_groups();
         if groups.iter().all(|(_, group)| group.num_peaks() == 0) {
@@ -396,6 +403,9 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         for (group, background, mobility) in &apex.groups {
             let local = background.around(range, apex.apex, *mobility);
             group.for_each_peak_near(&mut apex.hint, range, apex.cycles, *mobility, |peak| {
+                if peak.intensity <= 0.0 {
+                    return;
+                }
                 let slot = peak.cycle_index.index() + APEX_RADIUS - apex.apex;
                 let error = f64::from((peak.mz - center) * to_sigmas);
                 signal[slot] += local.evidence(peak.intensity) / (1.0 + 0.3 * error * error);
@@ -467,6 +477,7 @@ impl Sums {
 mod tests {
     use super::*;
     use crate::models::DecoyPolicy;
+    use crate::scoring::RunPlan;
     use timscentroid::geometry::QuadrupoleIsolationScheme;
     use timscentroid::indexing::IndexedPeak;
     use timscentroid::rt_mapping::{
@@ -594,6 +605,13 @@ mod tests {
         let index = index((400.0, 1000.0), &[B3, Y5]);
         let peak = Tolerance::default().peak_tolerance();
         assert!(ByIonRun::new(&index, &library, &peak).is_none());
+        let lanes = |library: &ReferenceLibrary| {
+            let plan = RunPlan::new(library);
+            let by = plan.names().iter().filter(|name| name.starts_with("by_"));
+            by.count()
+        };
+        assert_eq!(lanes(&library), 0, "the model does not see the lanes");
+        assert_eq!(lanes(&library_at(PEPTIDEK, 2)), 14);
     }
 
     #[test]
