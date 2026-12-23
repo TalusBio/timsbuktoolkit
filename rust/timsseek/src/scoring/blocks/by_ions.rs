@@ -401,14 +401,15 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         let to_sigmas = 6.0 / (range.end() - range.start());
         let mut signal = [0.0_f64; 2 * APEX_RADIUS + 1];
         for (group, background, mobility) in &apex.groups {
-            let local = background.around(range, apex.apex, *mobility);
+            let local = background.around(range, *mobility);
             group.for_each_peak_near(&mut apex.hint, range, apex.cycles, *mobility, |peak| {
                 if peak.intensity <= 0.0 {
                     return;
                 }
-                let slot = peak.cycle_index.index() + APEX_RADIUS - apex.apex;
+                let cycle = peak.cycle_index.index();
+                let slot = cycle + APEX_RADIUS - apex.apex;
                 let error = f64::from((peak.mz - center) * to_sigmas);
-                signal[slot] += local.evidence(peak.intensity) / (1.0 + 0.3 * error * error);
+                signal[slot] += local.evidence(cycle, peak.intensity) / (1.0 + 0.3 * error * error);
             });
         }
         let even = signal[2] + 0.5 * (signal[0] + signal[4]);

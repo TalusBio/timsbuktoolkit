@@ -42,10 +42,12 @@ pub(crate) struct Ms2Background {
 
 /// The rates where one ion is searched, for a box of a given size.
 pub(crate) struct LocalBackground<'a> {
-    /// Of each mobility block.
+    /// Of each time block, then mobility block.
     rates: &'a [[f32; INTENSITY_BINS]],
-    /// Share of each mobility block the box covers.
+    /// Mobility blocks the box reaches, and the share of each it covers.
+    reached: std::ops::Range<usize>,
     shares: [f64; MOBILITY_BLOCKS],
+    mobility_blocks: usize,
     width_mz: f64,
 }
 
@@ -105,37 +107,38 @@ impl Ms2Background {
     pub(crate) fn around(
         &self,
         mz: TupleRange<f32>,
-        cycle: usize,
         mobility: OptionallyRestricted<TupleRange<f16>>,
     ) -> LocalBackground<'_> {
         let mut shares = [1.0; MOBILITY_BLOCKS];
+        let mut reached = 0..self.mobility_blocks;
         if let Restricted(range) = mobility {
             let (low, high) = (range.start().to_f64(), range.end().to_f64());
-            for (block, share) in shares.iter_mut().enumerate() {
-                *share = mobility_share(block, low, high);
+            reached = mobility_block(low)..mobility_block(high) + 1;
+            for block in reached.clone() {
+                shares[block] = mobility_share(block, low, high);
             }
         }
-        let time = cycle / CYCLE_BLOCK;
-        assert!(time < self.time_blocks, "cycle={cycle} is past the run");
         let mz_at = mz_block(f64::from(mz.start().midpoint(mz.end())));
-        let first = (mz_at * self.time_blocks + time) * self.mobility_blocks;
+        let block_count = self.time_blocks * self.mobility_blocks;
         LocalBackground {
-            rates: &self.rates[first..][..self.mobility_blocks],
+            rates: &self.rates[mz_at * block_count..][..block_count],
+            reached,
             shares,
+            mobility_blocks: self.mobility_blocks,
             width_mz: f64::from(mz.end() - mz.start()),
         }
     }
 }
 
 impl LocalBackground<'_> {
-    /// Evidence in a peak of this intensity, from 0 when one is sure to turn up
-    /// by chance to 1 at [`CHANCE_FLOOR`].
-    pub(crate) fn evidence(&self, intensity: f32) -> f64 {
+    /// Evidence in a peak of this cycle and intensity, from 0 when one is sure
+    /// to turn up by chance to 1 at [`CHANCE_FLOOR`].
+    pub(crate) fn evidence(&self, cycle: usize, intensity: f32) -> f64 {
+        let first = cycle / CYCLE_BLOCK * self.mobility_blocks;
         let bin = intensity_bin(intensity);
-        let rate: f64 = self
-            .rates
+        let rate: f64 = self.rates[first..][self.reached.clone()]
             .iter()
-            .zip(&self.shares)
+            .zip(&self.shares[self.reached.clone()])
             .map(|(rates, share)| f64::from(rates[bin]) * share)
             .sum();
         let expected = rate * self.width_mz;
@@ -153,7 +156,8 @@ fn mobility_block(ook0: f64) -> usize {
     (((ook0 - MOBILITY_START) / MOBILITY_BLOCK) as usize).min(MOBILITY_BLOCKS - 1)
 }
 
-/// Share of a mobility block inside `low..high`. The outer blocks reach on.
+/// Share of a mobility block inside `low..high`, at most all of it. The outer
+/// blocks reach on.
 fn mobility_share(block: usize, low: f64, high: f64) -> f64 {
     let start = MOBILITY_START + block as f64 * MOBILITY_BLOCK;
     let from = if block == 0 { low } else { low.max(start) };
@@ -162,7 +166,7 @@ fn mobility_share(block: usize, low: f64, high: f64) -> f64 {
     } else {
         high.min(start + MOBILITY_BLOCK)
     };
-    (to - from).max(0.0) / MOBILITY_BLOCK
+    ((to - from) / MOBILITY_BLOCK).clamp(0.0, 1.0)
 }
 
 fn intensity_bin(intensity: f32) -> usize {
@@ -216,8 +220,8 @@ mod tests {
     fn evidence(background: &Ms2Background, mz: f32, cycle: usize, intensity: f32) -> f64 {
         let range = TupleRange::try_new(mz - 0.005, mz + 0.005).unwrap();
         background
-            .around(range, cycle, Unrestricted)
-            .evidence(intensity)
+            .around(range, Unrestricted)
+            .evidence(cycle, intensity)
     }
 
     #[test]
@@ -248,9 +252,9 @@ mod tests {
         let mz = TupleRange::try_new(511.995, 512.005).unwrap();
         let within = |low, high| {
             let range = TupleRange::try_new(f16::from_f64(low), f16::from_f64(high)).unwrap();
-            background.around(mz, 3, Restricted(range)).evidence(10.0)
+            background.around(mz, Restricted(range)).evidence(3, 10.0)
         };
-        let anywhere = background.around(mz, 3, Unrestricted).evidence(10.0);
+        let anywhere = background.around(mz, Unrestricted).evidence(3, 10.0);
         assert!((anywhere - evidence(&background_in(49, false), 512.0, 3, 10.0)).abs() < 1e-6);
         assert!(within(1.02, 1.07) > anywhere, "half of the block");
         let across = within(0.93, 1.03);
@@ -259,6 +263,7 @@ mod tests {
             "only its overlap"
         );
         assert_eq!(within(1.22, 1.27), 1.0, "a block without peaks");
+        assert_eq!(mobility_share(MOBILITY_BLOCKS - 1, 1.84, 1.96), 1.0);
     }
 
     #[test]
