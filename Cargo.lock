@@ -8112,6 +8112,7 @@ dependencies = [
  "calibrt",
  "forust-ml",
  "half",
+ "libm",
  "matrixmultiply",
  "micromzpaf",
  "mzcore",
