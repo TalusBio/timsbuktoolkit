@@ -1,8 +1,9 @@
 //! Library-wide operation selection, shared by feature names and computation.
 //!
 //! All stored targets and decoys must supply an operation's required facts.
-//! Generated mass-shift variants reuse the same residues/modification count;
-//! their geometry changes do not establish different chemistry requirements.
+//! Derived mass-shift decoys disable every sequence operation: they reuse their
+//! target's sequence at a shifted precursor m/z, so residue counts beside that
+//! m/z tell a model which rows are decoys without any spectral evidence.
 //! A partial peptide may supply complete residues, but a partial modification
 //! list does not establish its total count. Formula availability is independent.
 //!
@@ -37,6 +38,7 @@ use timsquery::ion::{
     IonSeriesOrdinal,
 };
 use timsquery::models::TargetColumns;
+use timsquery::models::capabilities::DecoyStrategy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -108,6 +110,8 @@ pub struct OperationDecision {
     pub operation: Operation,
     pub requirement: Requirement,
     pub enabled: bool,
+    /// Off despite any coverage, because the decoys are derived.
+    pub withheld_for_derived_decoys: bool,
     pub coverage: Coverage,
     pub columns: Vec<Arc<str>>,
 }
@@ -119,7 +123,11 @@ impl std::fmt::Display for OperationDecision {
         write!(
             f,
             "{label}: {} ({} known, {} recovered; {} missing, {} not applicable, {} unresolved)",
-            if self.enabled { "enabled" } else { "disabled" },
+            match (self.enabled, self.withheld_for_derived_decoys) {
+                (true, _) => "enabled",
+                (false, true) => "disabled, derived decoys share their target's sequence",
+                (false, false) => "disabled",
+            },
             c.known,
             c.recovered,
             c.missing,
@@ -193,6 +201,10 @@ impl ScoringPlan {
             }
         }
         let rows = geom.n_rows();
+        let derived_decoys = match geom.decoy_resolution().strategy {
+            DecoyStrategy::MassShift { offset: _ } => true,
+            DecoyStrategy::Stored => false,
+        };
         let operations = Operation::ALL
             .iter()
             .map(|&operation| {
@@ -201,11 +213,12 @@ impl ScoringPlan {
                     Requirement::ResidueSequence => residues.clone(),
                     Requirement::ModificationCount => modifications.clone(),
                 };
-                let enabled = coverage.available(rows);
+                let enabled = coverage.available(rows) && !derived_decoys;
                 OperationDecision {
                     operation,
                     requirement,
                     enabled,
+                    withheld_for_derived_decoys: derived_decoys,
                     coverage,
                     columns: if enabled {
                         operation.names()
@@ -310,6 +323,10 @@ mod tests {
     };
 
     fn arena(last: &Analyte) -> TargetColumns<IonAnnot> {
+        arena_with(last, DecoyPolicy::Never)
+    }
+
+    fn arena_with(last: &Analyte, decoys: DecoyPolicy) -> TargetColumns<IonAnnot> {
         let normal = Analyte::from_sequence("PEPTIDE");
         let mut builder =
             TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
@@ -320,7 +337,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        builder.seal(DecoyPolicy::Force).unwrap()
+        builder.seal(decoys).unwrap()
     }
 
     #[test]
@@ -337,12 +354,12 @@ mod tests {
             assert!(plan.enabled(Operation::ModificationCounts), "{sequence}");
             assert_eq!(plan.width(), 22);
             assert_eq!(geom.n_rows(), 100);
-            assert_eq!(geom.flats().count(), 300);
+            assert_eq!(geom.flats().count(), 100);
         }
     }
 
     #[test]
-    fn partial_modifications_disable_only_modification_counts_for_every_variant() {
+    fn partial_modifications_disable_only_modification_counts() {
         for analyte in [
             Analyte::from_sequence_fields("", "PEPTIDE").unwrap(),
             Analyte::from_sequence_fields("PEP[unresolved]TIDE", "PEPTIDE").unwrap(),
@@ -392,6 +409,17 @@ mod tests {
                 |_| panic!("disabled operations must not emit values"),
             );
         }
+    }
+
+    /// A derived decoy has its target's sequence and another precursor m/z.
+    #[test]
+    fn derived_decoys_withhold_the_sequence_from_the_model() {
+        let geom = arena_with(&Analyte::from_sequence("PEPTIDE"), DecoyPolicy::Force);
+        assert_eq!(geom.flats().count(), 300, "two decoys per target");
+        let plan = ScoringPlan::resolve(&geom).unwrap();
+        assert_eq!(plan.width(), 0);
+        assert_eq!(plan.operations()[0].coverage.known, 100);
+        assert!(plan.operations()[0].to_string().contains("derived decoys"));
     }
 
     #[test]

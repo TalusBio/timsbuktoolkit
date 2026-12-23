@@ -257,10 +257,10 @@ fn mz_spread(
     // the configured ppm bounds. Keep those in the stats and histogram only.
     let in_window = |x: &f32| (lo..=hi).contains(&f64::from(*x));
     let outcome = if samples.iter().all(in_window) {
-        fit_mixture(samples, stats, width)
+        fit_mixture(samples, stats, (lo, hi))
     } else {
         let inside: Vec<_> = samples.iter().copied().filter(in_window).collect();
-        fit_mixture(&inside, &ErrorStats::from_slice(&inside), width)
+        fit_mixture(&inside, &ErrorStats::from_slice(&inside), (lo, hi))
     };
     let MzFitOutcome::Fitted(fit) = outcome else {
         return (configured, outcome);
@@ -281,15 +281,44 @@ fn calibrated_mz_window(broad: (f64, f64), fit: &MzFit) -> Option<(f64, f64)> {
     (left + right >= 0.0).then_some((left, right))
 }
 
-fn warn_mz_fallback(level: &str, outcome: MzFitOutcome, tolerance: MzTolerance) {
-    if let MzFitOutcome::Fallback { reason, n, .. } = outcome {
-        tracing::warn!(
-            level,
-            ?reason,
-            n,
-            ?tolerance,
-            "m/z fit fell back to the broad tolerance"
-        );
+fn warn_mz_fallback(
+    level: &str,
+    outcome: MzFitOutcome,
+    tolerance: MzTolerance,
+    histogram: &MzErrorHistogram,
+) {
+    let MzFitOutcome::Fallback { reason, n, .. } = outcome else {
+        return;
+    };
+    let cause = mz_fallback_cause(reason);
+    tracing::warn!(
+        level,
+        ?reason,
+        n,
+        ?tolerance,
+        "m/z calibration kept the configured tolerance: {cause}\n{}",
+        histogram.sketch()
+    );
+}
+
+fn mz_fallback_cause(reason: MzFitFailure) -> &'static str {
+    match reason {
+        MzFitFailure::NoSharedPpmWindow => "an absolute tolerance has no single ppm window to fit",
+        MzFitFailure::InvalidWindow => "the configured window is empty or not finite",
+        MzFitFailure::TooFewSamples => "too few calibrant peaks to fit",
+        MzFitFailure::CollapsedSigma => "the calibrant errors have no spread",
+        MzFitFailure::BackgroundDominated | MzFitFailure::NoEvidenceAgainstUniform => {
+            "no peak stands out from the background; the errors may lie outside the window"
+        }
+        MzFitFailure::GaussianSpansWindow => {
+            "the error distribution is wider than the window, which cuts its tails"
+        }
+        MzFitFailure::NotConverged => {
+            "the fit did not settle: the window cuts the distribution or its peak is too faint"
+        }
+        MzFitFailure::WindowDoesNotOverlap => {
+            "the fitted center lies outside the window; the instrument may be off by more than it"
+        }
     }
 }
 
@@ -338,6 +367,35 @@ impl MzErrorHistogram {
             }
         }
         hist
+    }
+
+    /// Text plot of the counts for the log: one column per bin (or per few
+    /// bins, at most 60 columns), scaled to the tallest.
+    fn sketch(&self) -> String {
+        const ROWS: u32 = 6;
+        const MAX_COLUMNS: usize = 60;
+        assert!(!self.counts.is_empty());
+        let per_column = self.counts.len().div_ceil(MAX_COLUMNS);
+        let columns: Vec<f64> = self
+            .counts
+            .chunks(per_column)
+            .map(|bins| bins.iter().map(|&c| f64::from(c)).sum::<f64>() / bins.len() as f64)
+            .collect();
+        let peak = columns.iter().copied().fold(1.0, f64::max);
+        let mut out = String::with_capacity((ROWS as usize + 1) * (columns.len() * 3 + 4));
+        for row in (0..ROWS).rev() {
+            let level = (f64::from(row) + 0.5) / f64::from(ROWS);
+            out.push_str("  |");
+            out.extend(
+                columns
+                    .iter()
+                    .map(|c| if c / peak >= level { '█' } else { ' ' }),
+            );
+            out.push_str("|\n");
+        }
+        let end_ppm = self.start_ppm + self.counts.len() as f64 * self.bin_width_ppm;
+        out.push_str(&format!("   {:+.0} to {end_ppm:+.0} ppm", self.start_ppm));
+        out
     }
 }
 
@@ -551,8 +609,12 @@ impl CalibrationResult {
         let ms2_mz_ppm = ErrorStats::from_slice(ms2_samples);
         let (ms1, ms1_fit) = mz_spread(ms1_samples, &ms1_mz_ppm, configured.ms1);
         let (ms2, ms2_fit) = mz_spread(ms2_samples, &ms2_mz_ppm, configured.ms2);
-        warn_mz_fallback("MS1", ms1_fit, ms1);
-        warn_mz_fallback("MS2", ms2_fit, ms2);
+        let histograms = MzErrorHistograms {
+            ms1: MzErrorHistogram::from_samples(ms1_samples, configured.ms1),
+            ms2: MzErrorHistogram::from_samples(ms2_samples, configured.ms2),
+        };
+        warn_mz_fallback("MS1", ms1_fit, ms1, &histograms.ms1);
+        warn_mz_fallback("MS2", ms2_fit, ms2, &histograms.ms2);
         let mut peak = configured.peak_tolerance();
         peak.ms1 = ms1;
         peak.ms2 = ms2;
@@ -581,10 +643,7 @@ impl CalibrationResult {
             scoring,
             unfit,
             errors,
-            mz_error_histograms: Some(MzErrorHistograms {
-                ms1: MzErrorHistogram::from_samples(ms1_samples, configured.ms1),
-                ms2: MzErrorHistogram::from_samples(ms2_samples, configured.ms2),
-            }),
+            mz_error_histograms: Some(histograms),
             mz_fits: Some(MzFits {
                 ms1: ms1_fit,
                 ms2: ms2_fit,
@@ -853,6 +912,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn histogram_sketch_scales_to_its_tallest_column() {
+        let histogram = MzErrorHistogram {
+            start_ppm: -2.0,
+            bin_width_ppm: 1.0,
+            counts: vec![0, 6, 12, 3],
+            underflow: 0,
+            overflow: 0,
+        };
+        let sketch = histogram.sketch();
+        let rows: Vec<&str> = sketch.lines().collect();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(rows[0], "  |  █ |");
+        assert_eq!(rows[5], "  | ███|");
+        assert_eq!(rows[6], "   -2 to +2 ppm");
     }
 
     #[test]

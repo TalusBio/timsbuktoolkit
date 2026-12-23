@@ -1269,10 +1269,15 @@ mod load_tests {
             // Every fixture's sequences parse. The mzSpecLib ones spell their
             // modifications by name (`C[U:Carbamidomethyl]`), which the
             // normalizer used to expand into a form mzcore rejects -- turning
-            // sequence features off for the whole library.
-            assert!(
+            // sequence features off for the whole library. Libraries that ship
+            // no decoys derive them, which withholds the features regardless.
+            for operation in lib.scoring_plan().operations() {
+                assert_eq!(operation.coverage.known, case.rows, "{what}: {operation}");
+            }
+            assert_eq!(
                 lib.all_sequence_counts_enabled(),
-                "{what}: sequence features disabled by an unparsable row"
+                case.stored_decoys > 0,
+                "{what}: sequence features need shipped decoys"
             );
         }
     }
@@ -1727,7 +1732,7 @@ mod load_tests {
     fn one_unparsable_sequence_disables_sequence_features_library_wide() {
         for sequence in ["GARBAGE!!!", "PEPTN[GNO:G59626AS]IDEK"] {
             let library = ReferenceLibrary::from_sealed_arena(hand_assembled_arena(
-                crate::models::DecoyPolicy::default(),
+                crate::models::DecoyPolicy::Never,
                 &[RowSpec::target("PEPTIDEK"), RowSpec::target(sequence)],
             ))
             .expect("an mzpaf arena carrying intensities narrows");
@@ -1744,7 +1749,7 @@ mod load_tests {
     #[test]
     fn an_arena_whose_sequences_all_parse_keeps_sequence_features_on() {
         let library = ReferenceLibrary::from_sealed_arena(hand_assembled_arena(
-            crate::models::DecoyPolicy::default(),
+            crate::models::DecoyPolicy::Never,
             &two_targets(),
         ))
         .expect("an mzpaf arena carrying intensities narrows");
@@ -1759,7 +1764,7 @@ mod load_tests {
     #[test]
     fn narrowing_an_arena_already_resolves_its_scoring_plan() {
         let library = ReferenceLibrary::from_arena(hand_assembled_arena(
-            crate::models::DecoyPolicy::default(),
+            crate::models::DecoyPolicy::Never,
             &[RowSpec::target("PEPTIDEK"), RowSpec::target("GARBAGE!!!")],
         ))
         .expect("an mzpaf arena carrying intensities narrows");
