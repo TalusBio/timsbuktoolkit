@@ -291,14 +291,6 @@ fn warn_mz_fallback(
         return;
     };
     let cause = mz_fallback_cause(reason);
-    if matches!(reason, MzFitFailure::NoSharedPpmWindow) {
-        tracing::debug!(
-            level,
-            ?tolerance,
-            "m/z tolerance kept as configured: {cause}"
-        );
-        return;
-    }
     tracing::warn!(
         level,
         ?reason,
@@ -320,6 +312,9 @@ fn mz_fallback_cause(reason: MzFitFailure) -> &'static str {
         }
         MzFitFailure::GaussianSpansWindow => {
             "the error distribution is wider than the window, which cuts its tails"
+        }
+        MzFitFailure::NotConverged => {
+            "the fit did not settle; the window may cut most of the distribution"
         }
         MzFitFailure::WindowDoesNotOverlap => {
             "the fitted center lies outside the window; the instrument may be off by more than it"

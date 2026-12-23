@@ -32,6 +32,7 @@ pub enum MzFitFailure {
     CollapsedSigma,
     BackgroundDominated,
     GaussianSpansWindow,
+    NotConverged,
     NoEvidenceAgainstUniform,
     WindowDoesNotOverlap,
 }
@@ -149,6 +150,9 @@ pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64
         MzFitFailure::NoEvidenceAgainstUniform
     } else if 2.0 * MZ_SIGMA_MULTIPLIER * fit.sigma >= width {
         MzFitFailure::GaussianSpansWindow
+    } else if !fit.converged {
+        // Sigma still grows toward the cut tail, so this estimate is too narrow.
+        MzFitFailure::NotConverged
     } else {
         return MzFitOutcome::Fitted(fit);
     };
@@ -308,6 +312,31 @@ mod tests {
             panic!("{result:?}");
         };
         assert!((fit.mu + 2.4).abs() < 1.0, "{fit:?}");
+    }
+
+    /// Only one tail is inside the window: EM is slow and its sigma low.
+    #[test]
+    fn an_unfinished_fit_does_not_narrow_the_window() {
+        let all = synthetic_samples(400_000, 18.0, 5.5, 0.0, (-40.0, 80.0), 13);
+        let mut cut: Vec<f32> = all.into_iter().filter(|x| x.abs() <= 15.0).collect();
+        cut.extend(synthetic_samples(
+            cut.len(),
+            0.0,
+            1.0,
+            1.0,
+            (-15.0, 15.0),
+            14,
+        ));
+        let result = fit_mixture(&cut, &ErrorStats::from_slice(&cut), (-15.0, 15.0));
+        let MzFitOutcome::Fallback {
+            reason: MzFitFailure::NotConverged,
+            estimate: Some(fit),
+            ..
+        } = result
+        else {
+            panic!("{result:?}");
+        };
+        assert_eq!(fit.iterations, MAX_ITERATIONS);
     }
 
     #[test]
