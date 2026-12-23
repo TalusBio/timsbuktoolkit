@@ -43,6 +43,8 @@ and isotope re-queries and their blocks; `rank`: the calibrant rank; score
 `blocks`; `pipeline`: the calibrant and main workers, the main kernel with
 its row assembly, and batch scorers; `competition`: structural dedup and
 one winner per competition group, reporting each outcome to the caller;
+`blocks::by_ions`: every theoretical b/y ion at the apex, measured after
+competition on the winners only and left NaN in raw output;
 `params`: `ScoringParams`, the
 `[scoring]` section (main smoothing and apex-profile knobs, validated as they
 are deserialized); `plan`: the library's `ScoringPlan` (geometry decisions);

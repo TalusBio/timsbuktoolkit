@@ -58,7 +58,8 @@ const SAME_ION_MZ: f64 = 0.01;
 /// Derived decoys leave the first two ordinals of each series unshifted.
 const UNSHIFTED_ORDINALS: usize = 2;
 
-/// NaN throughout when the peptide's fragment masses cannot be computed.
+/// NaN throughout when the peptide's fragment masses cannot be computed, and in
+/// raw output, which has no competition to follow.
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ByIons {
     #[feat(raw)]
