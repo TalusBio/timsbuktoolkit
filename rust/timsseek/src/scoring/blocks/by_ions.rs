@@ -50,9 +50,11 @@ const C13_STEP: f64 = 1.003_354_835;
 const APEX_RADIUS: usize = 2;
 /// One peak counts half at this many times the run's median MS2 peak.
 const HALF_SATURATION_MEDIANS: f64 = 3.0;
+/// Judged before a derived decoy's shift, so it measures its target's ions.
 const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
-/// Largest gap between a library precursor and its sequence mass, in Da.
-const PRECURSOR_MASS_TOLERANCE: f64 = 0.01;
+/// Largest gap between a library precursor and its sequence mass, in Da: above
+/// any measurement error, below any modification.
+const PRECURSOR_MASS_TOLERANCE: f64 = 0.1;
 /// Two m/z values this close name the same theoretical ion.
 const SAME_ION_MZ: f64 = 0.01;
 /// Derived decoys leave the first two ordinals of each series unshifted.
@@ -292,10 +294,11 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         let last_cycle = self.index.ms1_cycle_mapping().len() - 1;
         assert!(apex <= last_cycle, "apex={apex} last_cycle={last_cycle}");
         // The windows and mobilities the normal extraction reads for this query.
-        let quad = self.peak.quad_range(query.precursor_mz_limits());
-        let quad = (quad.start(), quad.end());
+        let (low, high) = query.precursor_mz_limits();
+        let quad = self.peak.quad_range_f32((low as f32, high as f32));
+        let quad = (f64::from(quad.start()), f64::from(quad.end()));
         let mobility = if on_axis {
-            self.peak.mobility_range(mobility)
+            self.peak.mobility_range_f16(mobility)
         } else {
             Unrestricted
         };
@@ -308,7 +311,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
                     .intersects(quad, (f64::MIN, f64::MAX))
                     .then_some((group, Unrestricted)),
                 Restricted(range) => {
-                    let range = (f64::from(range.start()), f64::from(range.end()));
+                    let range = (range.start().to_f64(), range.end().to_f64());
                     let (low, high) = geometry.intersects_ranges(quad, range)?;
                     let at = |ook0: f64| half::f16::from_f64(ook0);
                     let clipped = TupleRange::try_new(at(low), at(high)).expect("ordered bounds");
@@ -348,13 +351,16 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             let mut site_total = 0.0;
             let series = [(prefix, i + 1), (neutral - prefix, masses.len() - 1 - i)];
             for (s, (base, ordinal)) in series.into_iter().enumerate() {
-                let base = if ordinal > UNSHIFTED_ORDINALS {
-                    base + shift
+                let shift = if ordinal > UNSHIFTED_ORDINALS {
+                    shift
                 } else {
-                    base
+                    0.0
                 };
                 for z in 1..=charge.saturating_sub(1).clamp(1, 2) {
-                    let mz = base / f64::from(z) + PROTON_MASS;
+                    if !FRAGMENT_MZ.contains(&(base / f64::from(z) + PROTON_MASS)) {
+                        continue;
+                    }
+                    let mz = (base + shift) / f64::from(z) + PROTON_MASS;
                     let ion = self.ion(mz, apex);
                     if ion.mean == 0.0 {
                         continue;
@@ -390,9 +396,6 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
     }
 
     fn ion(&self, mz: f64, apex: &ApexWindow<'_>) -> IonSignal {
-        if !FRAGMENT_MZ.contains(&mz) {
-            return IonSignal::default();
-        }
         let range = self.peak.ms2.mz_range_f32(mz as f32);
         let center = range.start().midpoint(range.end());
         // The window spans about three standard deviations on each side.
@@ -607,9 +610,19 @@ mod tests {
     fn a_measured_precursor_mz_does_not_move_the_fragments() {
         let (sequence, mz) = PEPTIDEK;
         let exact = measure(&library((sequence, mz)), 0, &[Y5]);
-        let measured = measure(&library((sequence, mz + 0.004)), 0, &[Y5]);
+        let measured = measure(&library((sequence, mz + 0.02)), 0, &[Y5]);
         assert!(exact.by_y_series > 0.0);
         assert_eq!(measured.by_y_series, exact.by_y_series);
+    }
+
+    /// b3 of AGGPEPTIDEK sits below the m/z floor and its +CH2 decoy's above it.
+    #[test]
+    fn a_shift_across_the_mz_floor_does_not_add_an_ion() {
+        let library = library(("AGGPEPTIDEK", 557.274_71));
+        let b3 = 186.087_32;
+        let target = measure(&library, 0, &[b3]);
+        let decoy = measure(&library, 1, &[b3 + DECOY_CH2_OFFSET_DA]);
+        assert_eq!((target.by_signal, decoy.by_signal), (0.0, 0.0));
     }
 
     #[test]
