@@ -5,6 +5,7 @@ pub mod blocks;
 pub mod competition;
 mod denoise;
 pub mod extraction;
+mod ms2_background;
 pub mod offsets;
 pub mod params;
 pub mod parquet_writer;

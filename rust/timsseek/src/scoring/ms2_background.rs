@@ -1,0 +1,223 @@
+//! How often an MS2 peak turns up somewhere by chance.
+//!
+//! Peaks are counted in coarse blocks of m/z, time and mobility, by intensity.
+//! A search box small against its block then sees a Poisson number of peaks, so
+//! a match counts for as much as it is unlikely where it was found: a weak peak
+//! in a crowded block says little, the same peak in an empty one says more.
+
+use half::f16;
+use timscentroid::indexing::IndexedPeakGroup;
+use timscentroid::rt_mapping::{
+    RTIndex,
+    WindowCycleIndex,
+};
+use timscentroid::utils::OptionallyRestricted::{
+    self,
+    Restricted,
+    Unrestricted,
+};
+use timsquery::TupleRange;
+
+const MZ_BLOCK: f64 = 25.0;
+/// Up to 1500 Th; peaks above are not counted and queries there read the last.
+const MZ_BLOCKS: usize = 60;
+const CYCLE_BLOCK: usize = 64;
+const MOBILITY_BLOCK: f64 = 0.1;
+/// From 0.5 to 1.9 1/K0; the outer blocks also take what lies beyond.
+const MOBILITY_BLOCKS: usize = 14;
+const MOBILITY_START: f64 = 0.5;
+/// Half octaves, up to 2^36.
+const INTENSITY_BINS: usize = 72;
+/// Chances below 1 in 1000 all count as full evidence.
+const CHANCE_FLOOR: f64 = 1e-3;
+
+/// Peak rates of one window group.
+pub(crate) struct Ms2Background {
+    /// Peaks per Th and cycle at least as intense as each bin, by m/z block,
+    /// then time, then mobility.
+    rates: Vec<[f32; INTENSITY_BINS]>,
+    time_blocks: usize,
+    mobility_blocks: usize,
+}
+
+/// The rates where one ion is searched, for a box of a given size.
+pub(crate) struct LocalBackground<'a> {
+    /// Of each mobility block the box reaches.
+    rates: &'a [[f32; INTENSITY_BINS]],
+    /// Th, times the share of those mobility blocks the box covers.
+    size: f64,
+}
+
+impl Ms2Background {
+    pub(crate) fn new(
+        group: &IndexedPeakGroup<WindowCycleIndex>,
+        cycle_count: usize,
+        has_mobility: bool,
+    ) -> Self {
+        let time_blocks = cycle_count.div_ceil(CYCLE_BLOCK);
+        let mobility_blocks = if has_mobility { MOBILITY_BLOCKS } else { 1 };
+        let mut rates = vec![[0.0; INTENSITY_BINS]; MZ_BLOCKS * time_blocks * mobility_blocks];
+        let all =
+            TupleRange::try_new(0.0, (MZ_BLOCK * MZ_BLOCKS as f64) as f32).expect("ordered bounds");
+        group.for_each_peak(all, Unrestricted, Unrestricted, |peak| {
+            let mobility = if has_mobility {
+                mobility_block(peak.mobility_ook0.to_f64())
+            } else {
+                0
+            };
+            let block = (mz_block(f64::from(peak.mz)) * time_blocks
+                + peak.cycle_index.index() / CYCLE_BLOCK)
+                * mobility_blocks
+                + mobility;
+            rates[block][intensity_bin(peak.intensity)] += 1.0;
+        });
+        for (block, bins) in rates.iter_mut().enumerate() {
+            let time = block / mobility_blocks % time_blocks;
+            let cycles = (cycle_count - time * CYCLE_BLOCK).min(CYCLE_BLOCK);
+            let size = MZ_BLOCK as f32 * cycles as f32;
+            let mut at_least = 0.0;
+            for bin in bins.iter_mut().rev() {
+                at_least += *bin;
+                *bin = at_least / size;
+            }
+        }
+        Self {
+            rates,
+            time_blocks,
+            mobility_blocks,
+        }
+    }
+
+    /// The background of a box of these extents, one cycle long.
+    pub(crate) fn around(
+        &self,
+        mz: TupleRange<f32>,
+        cycle: usize,
+        mobility: OptionallyRestricted<TupleRange<f16>>,
+    ) -> LocalBackground<'_> {
+        let (mobility, mobility_count, share) = match mobility {
+            Restricted(range) => {
+                let (low, high) = (range.start().to_f64(), range.end().to_f64());
+                let block = mobility_block(low.midpoint(high)).min(self.mobility_blocks - 1);
+                (block, 1, (high - low) / MOBILITY_BLOCK)
+            }
+            Unrestricted => (0, self.mobility_blocks, 1.0),
+        };
+        let time = cycle / CYCLE_BLOCK;
+        assert!(time < self.time_blocks, "cycle={cycle} is past the run");
+        let mz_at = mz_block(f64::from(mz.start().midpoint(mz.end())));
+        let block = (mz_at * self.time_blocks + time) * self.mobility_blocks + mobility;
+        LocalBackground {
+            rates: &self.rates[block..][..mobility_count],
+            size: f64::from(mz.end() - mz.start()) * share,
+        }
+    }
+}
+
+impl LocalBackground<'_> {
+    /// Evidence in a peak of this intensity, from 0 when one is sure to turn up
+    /// by chance to 1 at [`CHANCE_FLOOR`].
+    pub(crate) fn evidence(&self, intensity: f32) -> f64 {
+        let bin = intensity_bin(intensity);
+        let rate: f64 = self.rates.iter().map(|rates| f64::from(rates[bin])).sum();
+        let expected = rate * self.size;
+        let chance = -(-expected).exp_m1();
+        chance.max(CHANCE_FLOOR).ln() / CHANCE_FLOOR.ln()
+    }
+}
+
+fn mz_block(mz: f64) -> usize {
+    ((mz / MZ_BLOCK) as usize).min(MZ_BLOCKS - 1)
+}
+
+fn mobility_block(ook0: f64) -> usize {
+    // A float cast saturates, so mobilities below the start land in block 0.
+    (((ook0 - MOBILITY_START) / MOBILITY_BLOCK) as usize).min(MOBILITY_BLOCKS - 1)
+}
+
+fn intensity_bin(intensity: f32) -> usize {
+    ((intensity.log2() * 2.0) as usize).min(INTENSITY_BINS - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timscentroid::indexing::IndexedPeak;
+    use timscentroid::rt_mapping::CycleToRTMapping;
+
+    const CYCLES: usize = 100;
+
+    /// Every cycle holds `weak` peaks of intensity 10 and one of 1000 in the
+    /// block from 500 Th, and one of 10 in the block from 700 Th.
+    fn background(weak: usize) -> Ms2Background {
+        background_in(weak, false)
+    }
+
+    fn background_in(weak: usize, has_mobility: bool) -> Ms2Background {
+        let mut peaks = Vec::new();
+        for cycle in 0..CYCLES as u32 {
+            let mut push = |mz, intensity| {
+                peaks.push(IndexedPeak {
+                    mz,
+                    intensity,
+                    mobility_ook0: f16::ONE,
+                    cycle_index: WindowCycleIndex::new(cycle),
+                });
+            };
+            for i in 0..weak {
+                push(500.0 + 25.0 * i as f32 / weak as f32, 10.0);
+            }
+            push(510.0, 1000.0);
+            push(710.0, 10.0);
+        }
+        let rts = CycleToRTMapping::new((0..CYCLES as u32).map(|c| c * 1000).collect());
+        let (group, _) = IndexedPeakGroup::testing_new(peaks, rts, 64);
+        Ms2Background::new(&group, CYCLES, has_mobility)
+    }
+
+    fn evidence(background: &Ms2Background, mz: f32, cycle: usize, intensity: f32) -> f64 {
+        let range = TupleRange::try_new(mz - 0.005, mz + 0.005).unwrap();
+        background
+            .around(range, cycle, Unrestricted)
+            .evidence(intensity)
+    }
+
+    #[test]
+    fn evidence_is_the_log_of_the_poisson_chance() {
+        // 50 peaks of at least 10 per 25 Th and cycle, in a 0.01 Th box.
+        let expected = 50.0 / 25.0 * 0.01_f64;
+        let by_hand = (1.0 - (-expected).exp()).ln() / 1e-3_f64.ln();
+        let measured = evidence(&background(49), 512.0, 3, 10.0);
+        assert!(
+            (measured - by_hand).abs() < 1e-3,
+            "{measured} against {by_hand}"
+        );
+        // The last time block is only 36 cycles long and just as dense.
+        let last = evidence(&background(49), 512.0, CYCLES - 1, 10.0);
+        assert!((last - by_hand).abs() < 1e-3, "{last} against {by_hand}");
+    }
+
+    /// Every peak sits at 1.0 1/K0.
+    #[test]
+    fn a_mobility_window_sees_its_share_of_its_block() {
+        let background = background_in(49, true);
+        let mz = TupleRange::try_new(511.995, 512.005).unwrap();
+        let within = |low, high| {
+            let range = TupleRange::try_new(f16::from_f64(low), f16::from_f64(high)).unwrap();
+            background.around(mz, 3, Restricted(range)).evidence(10.0)
+        };
+        let anywhere = background.around(mz, 3, Unrestricted).evidence(10.0);
+        assert!((anywhere - evidence(&background_in(49, false), 512.0, 3, 10.0)).abs() < 1e-6);
+        assert!(within(1.02, 1.07) > anywhere, "half of the block");
+        assert_eq!(within(1.22, 1.27), 1.0, "a block without peaks");
+    }
+
+    #[test]
+    fn a_peak_counts_more_when_intense_or_where_peaks_are_rare() {
+        let background = background(49);
+        let weak = evidence(&background, 512.0, 3, 10.0);
+        assert!(evidence(&background, 512.0, 3, 1000.0) > weak);
+        assert!(evidence(&background, 712.0, 3, 10.0) > weak);
+        assert_eq!(evidence(&background, 912.0, 3, 10.0), 1.0, "an empty block");
+    }
+}
