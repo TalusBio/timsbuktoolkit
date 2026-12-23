@@ -148,11 +148,11 @@ pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64
         // Before the width check: a flat distribution also fits as a very wide
         // Gaussian, and a wider window would not help it.
         MzFitFailure::NoEvidenceAgainstUniform
+    } else if !fit.converged {
+        // Sigma can still move either way, so no width check applies to it.
+        MzFitFailure::NotConverged
     } else if 2.0 * MZ_SIGMA_MULTIPLIER * fit.sigma >= width {
         MzFitFailure::GaussianSpansWindow
-    } else if !fit.converged {
-        // Sigma still grows toward the cut tail, so this estimate is too narrow.
-        MzFitFailure::NotConverged
     } else {
         return MzFitOutcome::Fitted(fit);
     };
@@ -300,9 +300,9 @@ mod tests {
 
     #[test]
     fn a_window_inside_three_sigma_is_reported_as_spanned() {
-        let all = synthetic_samples(200_000, -2.4, 10.0, 0.5, (-60.0, 60.0), 12);
-        let cut: Vec<f32> = all.into_iter().filter(|x| x.abs() <= 15.0).collect();
-        let result = fit_mixture(&cut, &ErrorStats::from_slice(&cut), (-15.0, 15.0));
+        let all = synthetic_samples(200_000, -2.4, 9.0, 0.5, (-60.0, 60.0), 12);
+        let cut: Vec<f32> = all.into_iter().filter(|x| x.abs() <= 25.0).collect();
+        let result = fit_mixture(&cut, &ErrorStats::from_slice(&cut), (-25.0, 25.0));
         let MzFitOutcome::Fallback {
             reason: MzFitFailure::GaussianSpansWindow,
             estimate: Some(fit),
@@ -314,7 +314,7 @@ mod tests {
         assert!((fit.mu + 2.4).abs() < 1.0, "{fit:?}");
     }
 
-    /// Only one tail is inside the window: EM is slow and its sigma low.
+    /// Only one tail is inside the window, so EM is slow to settle.
     #[test]
     fn an_unfinished_fit_does_not_narrow_the_window() {
         let all = synthetic_samples(400_000, 18.0, 5.5, 0.0, (-40.0, 80.0), 13);

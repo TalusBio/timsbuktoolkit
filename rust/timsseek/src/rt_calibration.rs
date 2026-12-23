@@ -314,7 +314,7 @@ fn mz_fallback_cause(reason: MzFitFailure) -> &'static str {
             "the error distribution is wider than the window, which cuts its tails"
         }
         MzFitFailure::NotConverged => {
-            "the fit did not settle; the window may cut most of the distribution"
+            "the fit did not settle: the window cuts the distribution or its peak is too faint"
         }
         MzFitFailure::WindowDoesNotOverlap => {
             "the fitted center lies outside the window; the instrument may be off by more than it"
