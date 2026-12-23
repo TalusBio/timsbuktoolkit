@@ -119,9 +119,6 @@ impl SearchSetup<'_> {
         let step = TimedStep::begin("Phase 3.5: Shadow scores");
         batches.score_shadows(&mut results)?;
         step.finish();
-        // Shadow scoring is the last index query. Free the peaks before
-        // competition and rescoring allocate their working buffers.
-        drop(scorer);
         if mode == ResultMode::Rescored {
             timscentroid::indexing::reset_for_each_peak_funnel();
         }
@@ -130,6 +127,7 @@ impl SearchSetup<'_> {
         let dashboard;
         let (writer, rescored_output) = match mode {
             ResultMode::Raw => {
+                drop(scorer);
                 let mut writer = open_writer()?;
                 #[cfg(feature = "dashboard")]
                 {
@@ -140,8 +138,15 @@ impl SearchSetup<'_> {
                 (writer, None)
             }
             ResultMode::Rescored => {
-                let (data, feature_stats) =
-                    compete_and_rescore(results, &plan, analysis, trace.as_mut(), &mut report)?;
+                let mut competed = compete(results, &plan, trace.as_mut(), &mut report);
+                let step = TimedStep::begin("Phase 4.5: b/y ion scores");
+                scorer.score_by_ions(&mut competed, library, &calibration);
+                step.finish();
+                alloc_track::snap!("Phase 4.5: b/y ion scores");
+                // The last index query. Free the peaks before rescoring
+                // allocates its working buffers.
+                drop(scorer);
+                let (data, feature_stats) = rescore(competed, &plan, analysis, &mut report)?;
                 let _thresholds = record_qvalues(&mut report, &data);
 
                 // The dashboard needs the full population before the writer consumes it.
@@ -193,16 +198,13 @@ impl SearchSetup<'_> {
     }
 }
 
-fn compete_and_rescore(
+fn compete(
     results: Vec<ScoredCandidate>,
     plan: &RunPlan<'_>,
-    analysis: &AnalysisConfig,
     trace: Option<&mut PrecursorTrace<'_>>,
     report: &mut PipelineReport,
-) -> Result<(Vec<ScoredCandidate>, RescoreFeatureStats), TimsSeekError> {
+) -> Vec<ScoredCandidate> {
     let library = plan.library();
-    let rescore_model = analysis.rescore_model;
-    let rescore_seed_salt = analysis.rescore_seed_salt;
     mem_log::log_phase("compete_start", library, None, Candidates::Scored(&results));
     let step = TimedStep::begin("Phase 4: Compete");
     let competed = timsseek::scoring::competition::compete(results, library, trace);
@@ -215,7 +217,18 @@ fn compete_and_rescore(
         .as_millis() as u64;
     alloc_track::snap!("Phase 4: Compete");
     mem_log::log_phase("compete", library, None, Candidates::Competed(&competed));
+    competed
+}
 
+fn rescore(
+    competed: Vec<ScoredCandidate>,
+    plan: &RunPlan<'_>,
+    analysis: &AnalysisConfig,
+    report: &mut PipelineReport,
+) -> Result<(Vec<ScoredCandidate>, RescoreFeatureStats), TimsSeekError> {
+    let library = plan.library();
+    let rescore_model = analysis.rescore_model;
+    let rescore_seed_salt = analysis.rescore_seed_salt;
     let step = TimedStep::begin("Phase 5: Rescore");
     info!(
         "Phase 5 rescore model: {rescore_model:?}, seed salt: {}",

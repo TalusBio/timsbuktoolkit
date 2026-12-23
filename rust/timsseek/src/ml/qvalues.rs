@@ -1267,7 +1267,7 @@ mod feature_tests {
         let mut streamed = vec![0.0; plan_of(&library).width()];
         plan_of(&library).write_all_row(&data[0], &mut streamed);
         assert_eq!(streamed, build_all_matrix(&plan_of(&library), &data[..1]));
-        // Dropping the RT lanes, and the sequence lanes its derived decoys
+        // Dropping the RT lanes, and the sequence and b/y lanes its derived decoys
         // withhold, keeps the rest of the full row, in order, value for value.
         let full_names = plan().names();
         let full_row = build_all_matrix(plan(), &data[..1]);
@@ -1279,7 +1279,11 @@ mod feature_tests {
             .iter()
             .zip(&full_row)
             .filter(|(name, _)| !rt_names.contains(name))
-            .filter(|(name, _)| !name.starts_with("peptide_") && !name.starts_with("aa_count_"))
+            .filter(|(name, _)| {
+                !["peptide_", "aa_count_", "by_"]
+                    .iter()
+                    .any(|lane| name.starts_with(lane))
+            })
             .map(|(name, value)| (name, value.to_bits()))
             .collect();
         let actual: Vec<(&Arc<str>, u64)> = names

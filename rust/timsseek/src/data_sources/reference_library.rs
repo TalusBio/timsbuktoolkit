@@ -292,6 +292,11 @@ impl<'a> RefQuery<'a> {
         &self.geom
     }
 
+    /// Chemistry of the stored row; a derived decoy shares its target's.
+    pub(crate) fn analyte(&self) -> timsquery::chemistry::analyte::AnalyteRef<'_> {
+        self.lib.geom.analyte(self.geom.row())
+    }
+
     /// Which of the three kinds of row this is.
     ///
     /// Target-or-not is the arena's question and is asked there

@@ -5,6 +5,7 @@ use timsseek_macros::ScoreBlock;
 use super::blocks::apex_evidence::ApexEvidence;
 use super::blocks::apex_features::ApexFeatures;
 use super::blocks::apex_profile::ApexProfile;
+use super::blocks::by_ions::ByIons;
 use super::blocks::counts::{
     ApexCounts,
     FinalizeCounts,
@@ -85,6 +86,8 @@ pub struct ScoringFields {
     pub poisson: PoissonEvidence,
     #[block]
     pub apex_profile: ApexProfile,
+    #[block]
+    pub by_ions: ByIons,
 }
 
 impl ScoringFields {
@@ -99,6 +102,13 @@ impl ScoringFields {
     }
 }
 
+/// The scored library slot and its apex on the run's cycle axis.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ApexLocation {
+    pub(super) flat: timsquery::models::FlatIdx,
+    pub(super) cycle: u32,
+}
+
 /// One scored candidate, from main scoring to the write. Competition keeps or
 /// drops rows of this type; rescoring fills `meta`.
 #[derive(Debug, Clone)]
@@ -106,6 +116,8 @@ pub struct ScoredCandidate {
     pub scoring: ScoringFields,
     /// Run-local apex context, read by shadow scoring and kept to the write.
     pub(super) shadow_context: Option<ShadowContext>,
+    /// Where main scoring picked the apex; `None` only for assembled fixtures.
+    pub(super) apex: Option<ApexLocation>,
     /// `None` until rescoring assigns the discriminant score and q-value, so a
     /// raw row has no meta columns to emit.
     pub(crate) meta: Option<ResultMeta>,
@@ -117,6 +129,7 @@ impl ScoredCandidate {
         Self {
             scoring,
             shadow_context: None,
+            apex: None,
             meta: None,
         }
     }
@@ -156,6 +169,7 @@ impl alloc_track::HeapSize for ScoringFields {
             poisson: _,
             transmission: _,
             apex_profile: _,
+            by_ions: _,
         } = self;
         0
     }
@@ -167,6 +181,7 @@ impl alloc_track::HeapSize for ScoredCandidate {
         let Self {
             scoring,
             shadow_context: _,
+            apex: _,
             meta: _,
         } = self;
         scoring.heap_bytes()
