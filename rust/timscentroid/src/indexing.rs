@@ -2119,7 +2119,7 @@ impl<T: RTIndex> IndexedPeakGroup<T> {
             }
         }
         // MS1 defines the cycle axis. Individual MS2 groups can omit cycles.
-        out.as_slice().windows(2).for_each(|w| {
+        out.windows(2).for_each(|w| {
             // Note: These are assertions instead of errors because
             // they are invariants I am checking, not recoverable errors, none of the logic
             // after this point would make sense if this is not true.

@@ -1256,7 +1256,7 @@ fn map_entry(
 
         // N-terminal (b/a/c): series = index; C-terminal (y/x/z): series =
         // length - index (isotope arg is always 0 -- a library fragment).
-        let is_nterm = matches!(type_char, 'b' | 'a' | 'c');
+        let is_nterm = matches!(type_char, 'a'..='c');
         let series = if is_nterm {
             f.index() as i64
         } else {
