@@ -39,7 +39,9 @@ use crate::utils::maybe_par::BlockWorkers;
 /// Fixed so a run and its calibrant-search history can be reproduced exactly.
 const VISIT_ORDER_SEED: u64 = 0x05EE_D130;
 
-/// Candidates kept per calibrant wanted, for [`rescore`] to choose from.
+/// The first pass keeps this many times more candidates than calibration needs.
+/// [`rescore`] ranks them again inside the measured m/z windows and keeps the
+/// best.
 const POOL_DEPTH: usize = 4;
 
 /// What calibrant search and calibration read.

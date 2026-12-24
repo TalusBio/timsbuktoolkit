@@ -110,17 +110,12 @@ The run-wide fallback remains in `residuals.tolerance.mobility`.
 
 Both versions record separate MS1 and MS2 m/z tolerances, per-level
 peak-error distributions, Gaussian + uniform fit diagnostics, and a required
-`fit` record (below). The first pass searches within `analysis.tolerance`,
-50 ppm by default, which has to show the whole error distribution and the
-background around it. Each ppm window spans the errors around the fitted center
-for which matched peaks outnumber chance ones, among the best candidates by
-rank, chance picks included; `derivation.sigma.mz` only bounds how wide a fit
-may be. Four times the calibrants wanted are then ranked again inside those
-windows, and RT and mobility are calibrated on the best. A fit needs at
-least 32 in-window samples. A level whose distribution does not show extracts
-within `fallback_mz_ppm`, or the searched tolerance where narrower. Absolute-Da
-tolerances are kept as configured. The file records the input library axis and
-effective tolerance enums. An empty RT snapshot means no RT fit, and residuals can still contain
+`fit` record (below). Each ppm window is read from the calibrants' error
+distribution: it spans the errors around the fitted center where matched peaks
+outnumber chance ones. A level whose distribution cannot be read uses
+`fallback_mz_ppm`; absolute-Da tolerances stay as configured. The file records
+the input library axis and effective tolerance
+enums. An empty RT snapshot means no RT fit, and residuals can still contain
 m/z and mobility calibration.
 
 `calibrt::CalibrationState` is the one source of the file's RT content. A writer
