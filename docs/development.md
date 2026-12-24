@@ -94,7 +94,7 @@ without ridge filtering. RT-free prescoring retains bounded candidates across
 observed RT bands. Mobility calibration requires a searchable run axis; FAIMS and
 absent mobility do not contribute sentinel measurements. RT and mobility without
 measurements keep their configured tolerance in primary and secondary
-extraction; m/z falls back to `calibration.fallback_mz_ppm`. A failed RT fit never reinterprets an index
+extraction. A failed RT fit never reinterprets an index
 as seconds; initial extraction searches unrestricted RT. Secondary queries still
 center on detected apex RT and observed mobility.
 
@@ -110,11 +110,9 @@ The run-wide fallback remains in `residuals.tolerance.mobility`.
 
 Both versions record separate MS1 and MS2 m/z tolerances, per-level
 peak-error distributions, Gaussian + uniform fit diagnostics, and a required
-`fit` record (below). Each ppm window is read from the calibrants' error
-distribution: it spans the errors around the fitted center where matched peaks
-outnumber chance ones. A level whose distribution cannot be read uses
-`fallback_mz_ppm`; absolute-Da tolerances stay as configured. The file records
-the input library axis and effective tolerance
+`fit` record (below). [`ObservedMz`](../rust/timsseek/src/rt_calibration.rs)
+reads the m/z windows from those errors and defines what happens when it
+cannot. The file records the input library axis and effective tolerance
 enums. An empty RT snapshot means no RT fit, and residuals can still contain
 m/z and mobility calibration.
 
