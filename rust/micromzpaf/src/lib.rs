@@ -312,13 +312,13 @@ impl IonAnnot {
 /// Guards the one-shot warning in [`IonAnnot::try_from`].
 static MASS_ERROR_DISCARDED: std::sync::Once = std::sync::Once::new();
 
-impl TryFrom<&str> for IonAnnot {
-    type Error = IonParsingError;
+impl std::str::FromStr for IonAnnot {
+    type Err = IonParsingError;
 
     /// Parse an annotation, ignoring any mass-error suffix.
     ///
     /// Use [`split_mass_error`] when the suffix is needed for m/z correction.
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let (ion, mass_error) = split_mass_error(value)?;
         if mass_error.is_some() {
             MASS_ERROR_DISCARDED.call_once(|| {
@@ -332,6 +332,14 @@ impl TryFrom<&str> for IonAnnot {
         }
         let (series, suffixes) = parse::parse_ion(ion)?;
         Self::new(series, suffixes.loss, suffixes.charge, suffixes.isotope)
+    }
+}
+
+impl TryFrom<&str> for IonAnnot {
+    type Error = IonParsingError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
