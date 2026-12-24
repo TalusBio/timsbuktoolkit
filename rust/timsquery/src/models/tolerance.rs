@@ -462,15 +462,19 @@ impl MzTolerance {
 }
 
 impl PeakTolerance {
+    /// Starts at zero at the lowest: a window can be wider than its center.
     pub fn mobility_range(&self, mobility: f32) -> OptionallyRestricted<TupleRange<f32>> {
+        let window = |low: f32, high: f32| {
+            Restricted(
+                ((mobility - low).max(0.0), mobility + high)
+                    .try_into()
+                    .unwrap(),
+            )
+        };
         match self.mobility {
-            MobilityTolerance::Absolute((low, high)) => {
-                Restricted((mobility - low, mobility + high).try_into().unwrap())
-            }
+            MobilityTolerance::Absolute((low, high)) => window(low, high),
             MobilityTolerance::Pct((low, high)) => {
-                let low = mobility * (low / 100.0);
-                let high = mobility * (high / 100.0);
-                Restricted((mobility - low, mobility + high).try_into().unwrap())
+                window(mobility * (low / 100.0), mobility * (high / 100.0))
             }
             MobilityTolerance::Unrestricted => Unrestricted,
         }
@@ -507,6 +511,31 @@ impl PeakTolerance {
                 );
                 (mz_low, mz_high).try_into().unwrap()
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mobility_window_wider_than_its_center_starts_at_zero() {
+        for mobility in [
+            MobilityTolerance::Absolute((1.2, 1.2)),
+            MobilityTolerance::Pct((150.0, 150.0)),
+        ] {
+            let tolerance = PeakTolerance {
+                ms1: MzTolerance::Ppm((10.0, 10.0)),
+                ms2: MzTolerance::Ppm((10.0, 10.0)),
+                mobility,
+                quad: QuadTolerance::Absolute((0.1, 0.1)),
+            };
+            let Restricted(range) = tolerance.mobility_range_f16(0.8) else {
+                panic!("the window is restricted");
+            };
+            assert_eq!(range.start(), f16::ZERO);
+            assert!(range.end() > f16::from_f32(1.9));
         }
     }
 }
