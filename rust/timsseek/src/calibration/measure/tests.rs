@@ -414,9 +414,9 @@ fn rescoring_drops_a_candidate_that_needs_the_wide_window() {
     let found = CalibrantSearch::new(&scorer, &inputs, None)
         .run(&mut |_, _| ControlFlow::Continue(()))
         .unwrap();
-    assert_eq!(found.pool.len(), 2);
+    assert_eq!(found.shortlist.len(), 2);
 
-    let kept = rescore(&scorer, &inputs, &found.pool, &observed);
+    let kept = rescore(&scorer, &inputs, &found.shortlist, &observed);
     let real = library.geometry().flats().next().unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].flat, real);

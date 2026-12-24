@@ -49,10 +49,10 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs, and the deeper `pool` they lead.
+/// RTs, and the longer `shortlist` they come from.
 ///
 /// `picks` were found within `configured` and give the m/z windows; their
-/// chance picks are the background those are read against. `pool` is then
+/// chance picks are the background those are read against. `shortlist` is then
 /// rescored within the windows and its best give the rest: the RT curve on the
 /// linked RTs, the mobility errors at each apex the ridge keeps (every apex
 /// without a fit), and the MS2 intensity per count. A failed RT fit keeps the
@@ -63,13 +63,13 @@ pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
-    pool: &[CalibrantPick],
+    shortlist: &[CalibrantPick],
     configured: &Tolerance,
 ) -> CalibrationResult
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    match try_calibrate(scorer, inputs, picks, pool, configured) {
+    match try_calibrate(scorer, inputs, picks, shortlist, configured) {
         Ok(calibration) => {
             info!("Calibration succeeded");
             calibration
@@ -88,7 +88,7 @@ fn try_calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
-    pool: &[CalibrantPick],
+    shortlist: &[CalibrantPick],
     configured: &Tolerance,
 ) -> Result<CalibrationResult, CalibRtError>
 where
@@ -110,7 +110,7 @@ where
     );
     let query_tolerance = mz.narrow(&query_tolerance);
     let bounds = QueryBounds::broad(&query_tolerance, scorer.index.ms1_cycle_mapping());
-    let picks = rescore(scorer, inputs, pool, &bounds);
+    let picks = rescore(scorer, inputs, shortlist, &bounds);
     let grid = fit_rt(inputs, &picks)?;
     let measured = measure_at_apexes(scorer, inputs.library, &grid, &picks, &query_tolerance);
 

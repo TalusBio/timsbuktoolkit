@@ -15,7 +15,7 @@
 //! abort; then the convergence stop is checked. Selection is decoy-blind.
 //!
 //! [`calibrate`] reads the m/z windows from the calibrants' errors, rescores a
-//! deeper pool of candidates within them, and from the best of those fits the RT
+//! longer shortlist of candidates within them, and from the best of those fits the RT
 //! curve on the linked RTs and measures mobility errors and MS2 intensity per
 //! count, returning a [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
 
