@@ -139,6 +139,8 @@ pub(crate) struct StratifiedTopN<Link> {
     rt_min: f32,
     band_scale: f32,
     observed_rt_bands: bool,
+    /// Best entries per set that [`Self::iter`] yields; the sets may hold more.
+    leading: usize,
 }
 
 impl<Link> StratifiedTopN<Link> {
@@ -156,7 +158,14 @@ impl<Link> StratifiedTopN<Link> {
             rt_min,
             band_scale,
             observed_rt_bands: false,
+            leading: capacity_per_band,
         }
+    }
+
+    /// Yields only the best `leading` entries of each set.
+    pub(crate) fn leading(mut self, leading: usize) -> Self {
+        self.leading = leading;
+        self
     }
 
     /// Bands over `library_range`, or over `observed_range` (observed apex RT)
@@ -210,17 +219,19 @@ impl<Link> StratifiedTopN<Link> {
         &self,
         group: usize,
     ) -> impl Iterator<Item = &CalibrantPick<Link>> + Clone {
-        self.heaps[group].iter().flat_map(CalibrantTopN::iter)
+        self.heaps[group]
+            .iter()
+            .flat_map(|set| set.iter().take(self.leading))
     }
 
     /// Fold by fold, band by band, each band best first.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CalibrantPick<Link>> + Clone {
         self.heaps
             .iter()
-            .flat_map(|group| group.iter().flat_map(CalibrantTopN::iter))
+            .flat_map(|group| group.iter().flat_map(|set| set.iter().take(self.leading)))
     }
 
-    /// In [`Self::iter`] order.
+    /// Every entry held, fold by fold, band by band, each band best first.
     pub(crate) fn into_vec(self) -> Vec<CalibrantPick<Link>> {
         self.heaps
             .into_iter()

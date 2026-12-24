@@ -39,6 +39,9 @@ use crate::utils::maybe_par::BlockWorkers;
 /// Fixed so a run and its calibrant-search history can be reproduced exactly.
 const VISIT_ORDER_SEED: u64 = 0x05EE_D130;
 
+/// Candidates kept per calibrant wanted, for [`rescore`] to choose from.
+const POOL_DEPTH: usize = 4;
+
 /// What calibrant search and calibration read.
 pub struct CalibrantInputs<'a> {
     /// The library calibrant search walks: `--calib-lib`, else the main
@@ -57,6 +60,8 @@ pub struct CalibrantInputs<'a> {
 pub struct Calibrants {
     /// Fold by fold, band by band, each band best first.
     pub picks: Vec<CalibrantPick>,
+    /// `picks` and the next best, in the same order.
+    pub pool: Vec<CalibrantPick>,
     pub timings: PrescoreTimings,
 }
 
@@ -145,8 +150,9 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         let rt_range = library.rt_range();
         let capacity_per_band = capacity_per_rt_band(inputs.config);
         let acquisition_rt_range = scorer.acquisition_rt_range_seconds();
-        let mut heaps =
-            StratifiedTopN::for_library(capacity_per_band, rt_range, acquisition_rt_range);
+        let pool_per_band = capacity_per_band * POOL_DEPTH;
+        let mut heaps = StratifiedTopN::for_library(pool_per_band, rt_range, acquisition_rt_range)
+            .leading(capacity_per_band);
         let mut convergence = inputs.link.convergence_rt_range(library).and_then(|range| {
             Convergence::new(inputs.config, range, acquisition_rt_range)
                 .inspect_err(|error| {
@@ -161,7 +167,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             scorer,
             library,
             bounds: inputs.bounds,
-            capacity_per_band,
+            capacity_per_band: pool_per_band,
             library_rt_range: rt_range,
             workers: BlockWorkers::new(),
             dump,
@@ -185,10 +191,42 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         }
         assert!(visited <= total, "visited={visited} total={total}");
         Ok(Calibrants {
-            picks: heaps.into_vec(),
+            picks: heaps.iter().cloned().collect(),
+            pool: heaps.into_vec(),
             timings,
         })
     }
+}
+
+/// Scores `pool` again within `bounds`, narrower than those it was found in, and
+/// keeps the best as calibrant search does: a chance pick that needed the wide
+/// window falls behind.
+pub(super) fn rescore<I: ScorerQueriable>(
+    scorer: &Scorer<I>,
+    inputs: &CalibrantInputs<'_>,
+    pool: &[CalibrantPick],
+    bounds: &QueryBounds,
+) -> Vec<CalibrantPick> {
+    let library = inputs.library;
+    let capacity_per_band = capacity_per_rt_band(inputs.config);
+    let flats: Vec<FlatIdx> = pool.iter().map(|pick| pick.flat).collect();
+    let scored = CalibrantBatchScorer {
+        scorer,
+        library,
+        bounds,
+        capacity_per_band,
+        library_rt_range: library.rt_range(),
+        workers: BlockWorkers::new(),
+        dump: None,
+    }
+    .score(&flats, &mut PrescoreTimings::default());
+    let mut best = StratifiedTopN::for_library(
+        capacity_per_band,
+        library.rt_range(),
+        scorer.acquisition_rt_range_seconds(),
+    );
+    best.merge_linked(scored, |pick| inputs.link.linked_rt(library, pick));
+    best.into_vec()
 }
 
 fn capacity_per_rt_band(config: &CalibrationConfig) -> usize {

@@ -20,7 +20,10 @@ use tracing::{
 
 use super::intensity_scale::measure_ms2_intensity_per_count;
 use super::link::MIN_SHARED_FRAGMENTS;
-use super::selection::CalibrantInputs;
+use super::selection::{
+    CalibrantInputs,
+    rescore,
+};
 use super::top_n::CalibrantPick;
 use crate::data_sources::reference_library::ReferenceLibrary;
 use crate::mobility_fit::FragmentConsensus;
@@ -31,10 +34,13 @@ use crate::rt_calibration::{
     DerivationParams,
     ErrorStats,
     MzErrorSamples,
+    ObservedMz,
     RidgePlacement,
     RidgeSummary,
     ridge_placement,
+    unobserved_mz,
 };
+use crate::scoring::QueryBounds;
 use crate::scoring::offsets::MzMobilityOffsets;
 use crate::scoring::pipeline::Scorer;
 use crate::{
@@ -43,28 +49,37 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs: fits the RT curve on the linked RTs, measures m/z and mobility errors
-/// at each apex the ridge keeps (every apex without a fit), and the MS2
-/// intensity per count. A failed RT fit keeps the m/z and mobility measurements.
+/// RTs, and the deeper `pool` they lead.
+///
+/// `picks` were found within `configured` and give the m/z windows; their
+/// chance picks are the background those are read against. `pool` is then
+/// rescored within the windows and its best give the rest: the RT curve on the
+/// linked RTs, the mobility errors at each apex the ridge keeps (every apex
+/// without a fit), and the MS2 intensity per count. A failed RT fit keeps the
+/// m/z and mobility measurements.
 /// A grid that cannot be built (`grid_size = 0`) gives
 /// [`CalibrationResult::fallback`] over `configured`.
 pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
+    pool: &[CalibrantPick],
     configured: &Tolerance,
 ) -> CalibrationResult
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    match try_calibrate(scorer, inputs, picks, configured) {
+    match try_calibrate(scorer, inputs, picks, pool, configured) {
         Ok(calibration) => {
             info!("Calibration succeeded");
             calibration
         }
         Err(error) => {
             tracing::error!("Calibration failed: {:?}. Using fallback.", error);
-            CalibrationResult::fallback(configured, scorer.index.ms1_cycle_mapping())
+            CalibrationResult::fallback(
+                &unobserved_mz(configured, inputs.config.fallback_mz_ppm),
+                scorer.index.ms1_cycle_mapping(),
+            )
         }
     }
 }
@@ -73,11 +88,77 @@ fn try_calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
+    pool: &[CalibrantPick],
     configured: &Tolerance,
 ) -> Result<CalibrationResult, CalibRtError>
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
+    let config = inputs.config;
+    let grid = fit_rt(inputs, picks)?;
+    let query_tolerance = configured.clone().with_rt_tolerance(RtTolerance::Minutes((
+        config.calibration_query_rt_window_minutes,
+        config.calibration_query_rt_window_minutes,
+    )));
+    // `configured` is wide enough to show the whole m/z error distribution.
+    // Everything else is measured inside the windows read from it.
+    let searched = measure_at_apexes(scorer, inputs.library, &grid, picks, &query_tolerance);
+    let mz = ObservedMz::from_samples(
+        searched.mz_samples.samples(),
+        configured,
+        config.fallback_mz_ppm,
+    );
+    let query_tolerance = mz.narrow(&query_tolerance);
+    let bounds = QueryBounds::broad(&query_tolerance, scorer.index.ms1_cycle_mapping());
+    let picks = rescore(scorer, inputs, pool, &bounds);
+    let grid = fit_rt(inputs, &picks)?;
+    let measured = measure_at_apexes(scorer, inputs.library, &grid, &picks, &query_tolerance);
+
+    let mut derivation = DerivationParams::default();
+    derivation.sigma.mobility = config.mobility_sigma;
+    derivation.sigma.rt = config.rt_sigma_factor;
+    derivation.floors.rt_minutes = config.min_rt_tolerance_minutes;
+
+    let peak_tolerance = query_tolerance.peak_tolerance();
+    let [ms1_samples, ms2_samples] = searched.mz_samples.samples();
+    let ms2_intensity_per_count = measure_ms2_intensity_per_count(
+        &scorer.index,
+        inputs.library,
+        &measured.accepted,
+        &peak_tolerance,
+    );
+    info!(
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}",
+        ms1_samples.len(),
+        ms2_samples.len(),
+        measured
+            .mobility_samples
+            .iter()
+            .filter(|sample| sample.ms2.is_some())
+            .count(),
+        measured.mobility_errors_pct.len(),
+        measured.rt_residuals_seconds.len(),
+        measured.n_off_ridge,
+    );
+    Ok(CalibrationResult::from_measurements(
+        grid,
+        configured,
+        scorer.index.ms1_cycle_mapping(),
+        mz,
+        ErrorStats::from_slice(&measured.mobility_errors_pct),
+        ErrorStats::from_slice(&measured.rt_residuals_seconds),
+        derivation,
+        ms2_intensity_per_count,
+    )
+    .with_ms2_mobility(measured.mobility_samples, config.mobility_sigma))
+}
+
+/// The RT curve through the linked RTs of `picks`; without a curve when they do
+/// not support one.
+fn fit_rt(
+    inputs: &CalibrantInputs<'_>,
+    picks: &[CalibrantPick],
+) -> Result<CalibratedGrid, CalibRtError> {
     let config = inputs.config;
     // The curve's x-axis is each calibrant's linked RT, the axis the ridge
     // filter and the residuals below read too.
@@ -103,50 +184,7 @@ where
             s.weighted_half_width, s.n_columns, s.min_half_width, s.max_half_width,
         );
     }
-
-    let query_tolerance = configured.clone().with_rt_tolerance(RtTolerance::Minutes((
-        config.calibration_query_rt_window_minutes,
-        config.calibration_query_rt_window_minutes,
-    )));
-    let measured = measure_at_apexes(scorer, inputs.library, &grid, picks, &query_tolerance);
-
-    let mut derivation = DerivationParams::default();
-    derivation.sigma.mobility = config.mobility_sigma;
-    derivation.sigma.rt = config.rt_sigma_factor;
-    derivation.floors.rt_minutes = config.min_rt_tolerance_minutes;
-
-    let peak_tolerance = query_tolerance.peak_tolerance();
-    let [ms1_samples, ms2_samples] = measured.mz_samples.samples();
-    let ms2_intensity_per_count = measure_ms2_intensity_per_count(
-        &scorer.index,
-        inputs.library,
-        &measured.accepted,
-        &peak_tolerance,
-    );
-    info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}",
-        ms1_samples.len(),
-        ms2_samples.len(),
-        measured
-            .mobility_samples
-            .iter()
-            .filter(|sample| sample.ms2.is_some())
-            .count(),
-        measured.mobility_errors_pct.len(),
-        measured.rt_residuals_seconds.len(),
-        measured.n_off_ridge,
-    );
-    Ok(CalibrationResult::from_measurements(
-        grid,
-        configured,
-        scorer.index.ms1_cycle_mapping(),
-        [ms1_samples, ms2_samples],
-        ErrorStats::from_slice(&measured.mobility_errors_pct),
-        ErrorStats::from_slice(&measured.rt_residuals_seconds),
-        derivation,
-        ms2_intensity_per_count,
-    )
-    .with_ms2_mobility(measured.mobility_samples, config.mobility_sigma))
+    Ok(grid)
 }
 
 fn report_match_rate(matched: usize, total: usize) {

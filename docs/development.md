@@ -92,8 +92,9 @@ when decoys are available. RT, m/z and mobility calibrate independently. Without
 an RT fit, score-selected apexes still supply m/z and mobility measurements,
 without ridge filtering. RT-free prescoring retains bounded candidates across
 observed RT bands. Mobility calibration requires a searchable run axis; FAIMS and
-absent mobility do not contribute sentinel measurements. An axis without measurements keeps its configured tolerance
-in primary and secondary extraction. A failed RT fit never reinterprets an index
+absent mobility do not contribute sentinel measurements. RT and mobility without
+measurements keep their configured tolerance in primary and secondary
+extraction; m/z falls back to `calibration.fallback_mz_ppm`. A failed RT fit never reinterprets an index
 as seconds; initial extraction searches unrestricted RT. Secondary queries still
 center on detected apex RT and observed mobility.
 
@@ -109,12 +110,17 @@ The run-wide fallback remains in `residuals.tolerance.mobility`.
 
 Both versions record separate MS1 and MS2 m/z tolerances, per-level
 peak-error distributions, Gaussian + uniform fit diagnostics, and a required
-`fit` record (below). Each ppm
-window is the fitted Gaussian center ± three standard deviations, clipped to
-the extraction window. A fit needs at least 32 in-window samples. Fits without
-a usable Gaussian component and absolute-Da windows keep the configured
-tolerance. The file records the input library axis and effective tolerance
-enums. An empty RT snapshot means no RT fit, and residuals can still contain
+`fit` record (below). The first pass searches within `analysis.tolerance`,
+50 ppm by default, which has to show the whole error distribution and the
+background around it. Each ppm window spans the errors around the fitted center
+for which matched peaks outnumber chance ones, among the best candidates by
+rank, chance picks included; `derivation.sigma.mz` only bounds how wide a fit
+may be. Four times the calibrants wanted are then ranked again inside those
+windows, and RT and mobility are calibrated on the best. A fit needs at
+least 32 in-window samples. A level whose distribution does not show extracts
+within `fallback_mz_ppm`, or the searched tolerance where narrower. Absolute-Da
+tolerances are kept as configured. The file records the input library axis and
+effective tolerance enums. An empty RT snapshot means no RT fit, and residuals can still contain
 m/z and mobility calibration.
 
 `calibrt::CalibrationState` is the one source of the file's RT content. A writer
