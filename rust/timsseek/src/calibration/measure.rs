@@ -32,9 +32,11 @@ use crate::rt_calibration::{
     DerivationParams,
     ErrorStats,
     MzErrorSamples,
+    ObservedMz,
     RidgePlacement,
     RidgeSummary,
     ridge_placement,
+    unobserved_mz,
 };
 use crate::scoring::offsets::MzMobilityOffsets;
 use crate::scoring::pipeline::Scorer;
@@ -44,11 +46,14 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs: takes `fit`'s curve, else fits a grid path on the linked RTs, measures m/z and mobility errors
-/// at each apex the ridge keeps (every apex without a fit), and the MS2
-/// intensity per count. A failed RT fit keeps the m/z and mobility measurements.
-/// A grid that cannot be built (`grid_size = 0`) gives
-/// [`CalibrationResult::fallback`] over `configured`.
+/// RTs. Takes `fit`'s curve, else fits a grid path on the linked RTs, then
+/// measures twice at the apexes the ridge keeps (every apex without a fit):
+/// first the m/z errors of all of them within `configured`, which set the m/z
+/// windows, then mobility errors and MS2 intensity per count of the likely real
+/// ones within those windows. A failed RT fit keeps the m/z and mobility
+/// measurements. A grid that cannot be built (`grid_size = 0`) gives
+/// [`CalibrationResult::fallback`] over `configured` with the fallback m/z
+/// windows.
 pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
@@ -66,7 +71,10 @@ where
         }
         Err(error) => {
             tracing::error!("Calibration failed: {:?}. Using fallback.", error);
-            CalibrationResult::fallback(configured, scorer.index.ms1_cycle_mapping())
+            CalibrationResult::fallback(
+                &unobserved_mz(configured, inputs.config.fallback_mz_ppm),
+                scorer.index.ms1_cycle_mapping(),
+            )
         }
     }
 }
@@ -121,6 +129,24 @@ where
         config.calibration_query_rt_window_minutes,
         config.calibration_query_rt_window_minutes,
     )));
+    // Set the m/z windows from every pick on the ridge, searched at the wide
+    // first-pass tolerance. Chance matches are needed here: they show where the
+    // real ones stop.
+    let searched = measure_at_apexes(
+        scorer,
+        inputs.library,
+        &grid,
+        picks,
+        &|_| true,
+        &query_tolerance,
+    );
+    let mz = ObservedMz::from_samples(
+        searched.mz_samples.samples(),
+        configured,
+        config.fallback_mz_ppm,
+    );
+    // Measure mobility and intensity within those windows, on the likely real picks.
+    let query_tolerance = mz.narrow(&query_tolerance);
     let measured = measure_at_apexes(
         scorer,
         inputs.library,
@@ -136,7 +162,7 @@ where
     derivation.floors.rt_minutes = config.min_rt_tolerance_minutes;
 
     let peak_tolerance = query_tolerance.peak_tolerance();
-    let [ms1_samples, ms2_samples] = measured.mz_samples.samples();
+    let [n_ms1_mz, n_ms2_mz] = searched.mz_samples.samples().map(<[f32]>::len);
     let ms2_intensity_per_count = measure_ms2_intensity_per_count(
         &scorer.index,
         inputs.library,
@@ -145,8 +171,8 @@ where
     );
     info!(
         "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}, likely noise={}",
-        ms1_samples.len(),
-        ms2_samples.len(),
+        n_ms1_mz,
+        n_ms2_mz,
         measured
             .mobility_samples
             .iter()
@@ -161,7 +187,7 @@ where
         grid,
         configured,
         scorer.index.ms1_cycle_mapping(),
-        [ms1_samples, ms2_samples],
+        mz,
         ErrorStats::from_slice(&measured.mobility_errors_pct),
         ErrorStats::from_slice(&measured.rt_residuals_seconds),
         derivation,

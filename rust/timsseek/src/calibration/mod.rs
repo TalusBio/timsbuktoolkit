@@ -14,9 +14,10 @@
 //! that linked RT. After each batch a borrowed observer sees the set and may
 //! abort; then the convergence stop is checked. Selection is decoy-blind.
 //!
-//! [`calibrate`] fits the RT curve on the linked RTs and measures m/z and
-//! mobility errors and MS2 intensity per count at the calibrant apexes,
-//! returning a [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
+//! [`calibrate`] fits the RT curve on the linked RTs and sets the m/z windows
+//! from the m/z errors at the calibrant apexes. Within those windows it then
+//! measures mobility errors and MS2 intensity per count, and returns a
+//! [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
 
 mod convergence;
 mod intensity_scale;
@@ -45,8 +46,12 @@ pub(crate) use top_n::CalibrantSplitHasher;
 pub struct CalibrationConfig {
     pub n_calibrants: usize,
     pub grid_size: usize,
-    /// Accepted for older configs. The m/z mixture uses a fixed 3 sigma.
+    /// Unused. Kept so that older configs still parse.
     pub mz_sigma: f32,
+    /// Half-width in ppm of the m/z window of an MS level whose errors show no
+    /// clear peak.
+    #[serde(default = "default_fallback_mz_ppm")]
+    pub fallback_mz_ppm: f64,
     pub mobility_sigma: f32,
     pub rt_sigma_factor: f32,
     pub min_rt_tolerance_minutes: f32,
@@ -60,6 +65,10 @@ pub struct CalibrationConfig {
 /// contamination into the stats.
 const DEFAULT_CALIBRATION_RT_WINDOW_SECONDS: f32 = 5.0;
 
+const fn default_fallback_mz_ppm() -> f64 {
+    15.0
+}
+
 impl Default for CalibrationConfig {
     fn default() -> Self {
         Self {
@@ -70,6 +79,7 @@ impl Default for CalibrationConfig {
             // sigmas, and `config::tests::default_template_parses`
             // fails if the two drift apart.
             mz_sigma: 3.0,
+            fallback_mz_ppm: default_fallback_mz_ppm(),
             mobility_sigma: 3.0,
             rt_sigma_factor: 3.0,
             min_rt_tolerance_minutes: 0.5,

@@ -65,6 +65,8 @@ rescore_seed_salt = 0
 
 
 ## Extraction tolerances for the broad first-pass scoring (pre-calibration).
+## Keep the m/z tolerance well above the instrument's m/z error. Calibration
+## measures the errors within it and sets narrower windows for extraction.
 ## Each field is an externally-tagged enum:
 ##   ms       : { Ppm = [left, right] } | { Absolute = [left, right] }
 ##   ms1, ms2 : optional per-level overrides with the same syntax as ms
@@ -72,7 +74,7 @@ rescore_seed_salt = 0
 ##   quad     : { Absolute = [left, right] }
 ##   rt       : "Unrestricted" | { Minutes = [before, after] } | { Pct = [before, after] }
 [analysis.tolerance]
-ms       = { Ppm = [15.0, 15.0] }
+ms       = { Ppm = [50.0, 50.0] }
 mobility = "Unrestricted"
 quad     = { Absolute = [0.1, 0.1] }
 rt       = "Unrestricted"
@@ -109,8 +111,12 @@ grid_size = 100
 ## DP lookback width during pathfinding (larger = smoother curve, slower fit).
 dp_lookback = 30
 
-## m/z calibration uses the Gaussian center ± 3 standard deviations from a
-## Gaussian + uniform fit. mz_sigma is accepted for older configs.
+## Each MS level's m/z window covers the errors where real matches outnumber
+## chance ones. If the errors show no clear peak, the window is
+## ± fallback_mz_ppm and a warning shows their histogram. Libraries without
+## decoys are not calibrated and always use the fallback. It never widens the
+## first-pass tolerance, and Absolute tolerances are used as set. mz_sigma is
+## unused; older configs may still set it.
 ## The MS2 mobility fit predicts 1/K0 from m/z and numeric charge.
 ## Fit log(half-width) = a + b / charge to log(mobility_sigma * 1.4826 * MAD)
 ## of residuals for charges with >=32 observations, weighted by count.
@@ -119,6 +125,7 @@ dp_lookback = 30
 ## RT uses
 ## rt_sigma_factor * 1.4826 * MAD, floored by min_rt_tolerance_minutes.
 mz_sigma                 = 3.0
+fallback_mz_ppm          = 15.0
 mobility_sigma           = 3.0
 rt_sigma_factor          = 3.0
 

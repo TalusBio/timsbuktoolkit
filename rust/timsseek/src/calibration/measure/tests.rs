@@ -340,9 +340,16 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             assert_eq!(&calibration.peak_tolerance().mobility, &configured.mobility);
         }
         let queries = scorer.index.queries.lock().unwrap();
-        assert_eq!(queries.len(), 1);
-        assert_eq!(queries[0].0, 30.0);
-        assert_eq!(queries[0].1, configured.peak_tolerance());
+        // The first query measures m/z errors at the configured tolerance. They
+        // are too few for a fit, so the second uses the m/z fallback.
+        let narrowed = crate::rt_calibration::unobserved_mz(&configured, config.fallback_mz_ppm);
+        assert_eq!(
+            *queries,
+            [
+                (30.0, configured.peak_tolerance()),
+                (30.0, narrowed.peak_tolerance())
+            ]
+        );
         drop(queries);
         // An empty main-library link must not suppress auxiliary-library mass
         // calibration; its calibrants link to nothing.
@@ -366,7 +373,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 .run(&mut |_, _| ControlFlow::Continue(()))
                 .unwrap();
             assert_eq!(calibrants.timings.n_passed_filter, 1);
-            assert_eq!(scorer.index.queries.lock().unwrap().len(), 2);
+            assert_eq!(scorer.index.queries.lock().unwrap().len(), 4);
         }
     }
 }

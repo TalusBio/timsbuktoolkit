@@ -22,7 +22,10 @@ use timsseek::ml::{
     RescoreFeatureStats,
     rescore_with,
 };
-use timsseek::rt_calibration::ScoringCalibration;
+use timsseek::rt_calibration::{
+    ScoringCalibration,
+    unobserved_mz,
+};
 use timsseek::scoring::parquet_writer::ResultParquetWriter;
 use timsseek::scoring::pipeline::{
     BatchScorer,
@@ -68,21 +71,24 @@ impl SearchSetup<'_> {
         let library = self.library;
         let analysis = &self.config.analysis;
         let mut trace = self.trace_selection.map(PrecursorTrace::new);
-        let broad =
-            ScoringCalibration::broad(&analysis.tolerance, scorer.index.ms1_cycle_mapping());
         let mode = ResultMode::for_library(library);
         let mut report = PipelineReport {
             raw_scores: mode == ResultMode::Raw,
             ..Default::default()
         };
+        let cycles = scorer.index.ms1_cycle_mapping();
         let calibration = match mode {
             ResultMode::Raw => {
+                let fallback_ppm = self.config.calibration.fallback_mz_ppm;
+                let tolerance = unobserved_mz(&analysis.tolerance, fallback_ppm);
                 info!(
-                    "No decoys: raw spectrum scoring over full acquisition RT; calibration, competition, rescoring and q-value filtering disabled"
+                    "No decoys: raw spectrum scoring over full acquisition RT, MS1 m/z {:?} and MS2 m/z {:?} (at most calibration.fallback_mz_ppm); calibration, competition, rescoring and q-value filtering disabled",
+                    tolerance.ms1, tolerance.ms2,
                 );
-                broad
+                ScoringCalibration::broad(&tolerance, cycles)
             }
             ResultMode::Rescored => {
+                let broad = ScoringCalibration::broad(&analysis.tolerance, cycles);
                 self.calibrate_sample(&scorer, broad.bounds(), output_dir, &mut report)?
             }
         };

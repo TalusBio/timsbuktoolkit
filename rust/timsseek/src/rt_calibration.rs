@@ -234,51 +234,171 @@ fn mad_symmetric_bounds(stats: &ErrorStats, n_sigma: f32, min_val: f32) -> (f32,
     (left, right)
 }
 
-fn mz_spread(
+/// The m/z errors measured at each MS level and the extraction windows set
+/// from them.
+#[derive(Debug, Clone)]
+pub struct ObservedMz {
+    ms1: MzTolerance,
+    ms2: MzTolerance,
+    errors: [ErrorStats; 2],
+    histograms: MzErrorHistograms,
+    fits: MzFits,
+}
+
+impl ObservedMz {
+    /// Sets each level's window from errors measured within `searched`. A level
+    /// whose errors show no clear peak gets ± `fallback_ppm`, or `searched` if
+    /// that is narrower.
+    pub(crate) fn from_samples(
+        [ms1_samples, ms2_samples]: [&[f32]; 2],
+        searched: &Tolerance,
+        fallback_ppm: f64,
+    ) -> Self {
+        let errors = [ms1_samples, ms2_samples].map(ErrorStats::from_slice);
+        let (ms1, ms1_fit) = mz_window(ms1_samples, &errors[0], searched.ms1, fallback_ppm);
+        let (ms2, ms2_fit) = mz_window(ms2_samples, &errors[1], searched.ms2, fallback_ppm);
+        let histograms = MzErrorHistograms {
+            ms1: MzErrorHistogram::from_samples(ms1_samples, searched.ms1),
+            ms2: MzErrorHistogram::from_samples(ms2_samples, searched.ms2),
+        };
+        warn_mz_fallback("MS1", ms1_fit, ms1, &histograms.ms1);
+        warn_mz_fallback("MS2", ms2_fit, ms2, &histograms.ms2);
+        Self {
+            ms1,
+            ms2,
+            errors,
+            histograms,
+            fits: MzFits {
+                ms1: ms1_fit,
+                ms2: ms2_fit,
+            },
+        }
+    }
+
+    /// Replaces the m/z windows of `searched` with the ones set here.
+    #[must_use]
+    pub fn narrow(&self, searched: &Tolerance) -> Tolerance {
+        Tolerance {
+            ms1: self.ms1,
+            ms2: self.ms2,
+            ..searched.clone()
+        }
+    }
+}
+
+/// Limits the ppm windows of `searched` to ± `fallback_ppm`, for runs whose m/z
+/// errors were not measured.
+#[must_use]
+pub fn unobserved_mz(searched: &Tolerance, fallback_ppm: f64) -> Tolerance {
+    Tolerance {
+        ms1: unobserved_level(searched.ms1, fallback_ppm),
+        ms2: unobserved_level(searched.ms2, fallback_ppm),
+        ..searched.clone()
+    }
+}
+
+fn unobserved_level(searched: MzTolerance, fallback_ppm: f64) -> MzTolerance {
+    let MzTolerance::Ppm((left, right)) = searched else {
+        return searched;
+    };
+    let (narrow_left, narrow_right) = (left.min(fallback_ppm), right.min(fallback_ppm));
+    // A window entirely on one side of zero may not overlap the fallback.
+    if narrow_left + narrow_right <= 0.0 {
+        return searched;
+    }
+    MzTolerance::Ppm((narrow_left, narrow_right))
+}
+
+fn mz_window(
     samples: &[f32],
     stats: &ErrorStats,
-    configured: MzTolerance,
+    searched: MzTolerance,
+    fallback_ppm: f64,
 ) -> (MzTolerance, MzFitOutcome) {
-    let MzTolerance::Ppm((left, right)) = configured else {
+    let MzTolerance::Ppm((left, right)) = searched else {
         return (
-            configured,
+            searched,
             MzFitOutcome::fallback(MzFitFailure::NoSharedPpmWindow, 0, None),
         );
     };
+    let unobserved = unobserved_level(searched, fallback_ppm);
     let (lo, hi) = (-left, right);
     let width = hi - lo;
     if !width.is_finite() || width <= 0.0 {
         return (
-            configured,
+            unobserved,
             MzFitOutcome::fallback(MzFitFailure::InvalidWindow, 0, None),
         );
     }
     // Index windows use f32 m/z endpoints, which can admit peaks just outside
-    // the configured ppm bounds. Keep those in the stats and histogram only.
+    // the searched ppm bounds. Keep those in the stats and histogram only.
     let in_window = |x: &f32| (lo..=hi).contains(&f64::from(*x));
-    let outcome = if samples.iter().all(in_window) {
+    let inside: Vec<f32> = samples.iter().copied().filter(in_window).collect();
+    let outcome = if inside.len() == samples.len() {
         fit_mixture(samples, stats, (lo, hi))
     } else {
-        let inside: Vec<_> = samples.iter().copied().filter(in_window).collect();
         fit_mixture(&inside, &ErrorStats::from_slice(&inside), (lo, hi))
     };
     let MzFitOutcome::Fitted(fit) = outcome else {
-        return (configured, outcome);
+        return (unobserved, outcome);
     };
-    let Some(bounds) = calibrated_mz_window((left, right), &fit) else {
+    if !(lo..=hi).contains(&fit.mu) {
         return (
-            configured,
+            unobserved,
             MzFitOutcome::fallback(MzFitFailure::WindowDoesNotOverlap, fit.n, Some(fit)),
+        );
+    }
+    let Some(bounds) = signal_window(&inside, (lo, hi), fit.mu) else {
+        return (
+            unobserved,
+            MzFitOutcome::fallback(MzFitFailure::BackgroundDominated, fit.n, Some(fit)),
         );
     };
     (MzTolerance::Ppm(bounds), outcome)
 }
 
-fn calibrated_mz_window(broad: (f64, f64), fit: &MzFit) -> Option<(f64, f64)> {
-    let half_width = MZ_SIGMA_MULTIPLIER * fit.sigma;
-    let left = (half_width - fit.mu).min(broad.0);
-    let right = (half_width + fit.mu).min(broad.1);
-    (left + right >= 0.0).then_some((left, right))
+/// Finds the window around `center` where an error more likely comes from a
+/// real match than from a chance one. Returns it as `(-lower, upper)`, the form
+/// [`MzTolerance::Ppm`] takes; one of them is negative if zero is outside.
+///
+/// The errors in `(lo, hi)` are binned, and the mean of the bins furthest from
+/// `center` is the chance level. The window extends from `center` while the
+/// smoothed count stays at or above twice that level, where real and chance
+/// matches are equally common. Returns `None` if `center` is already below it.
+fn signal_window(errors: &[f32], (lo, hi): (f64, f64), center: f64) -> Option<(f64, f64)> {
+    const MIN_BINS: usize = 20;
+    /// Bins further from `center` than this fraction of the half-width set the
+    /// chance level.
+    const BACKGROUND_FROM: f64 = 0.7;
+    assert!(lo < hi && (lo..=hi).contains(&center));
+    let n_bins = ((hi - lo).round() as usize).max(MIN_BINS);
+    let bin_width = (hi - lo) / n_bins as f64;
+    let bin_of = |ppm: f64| (((ppm - lo) / bin_width) as usize).min(n_bins - 1);
+    let mut counts = vec![0_u32; n_bins];
+    for &ppm in errors {
+        counts[bin_of(f64::from(ppm))] += 1;
+    }
+
+    let background_from = BACKGROUND_FROM * 0.5 * (hi - lo);
+    let outer: Vec<u32> = (0..n_bins)
+        .filter(|&bin| (lo + (bin as f64 + 0.5) * bin_width - center).abs() > background_from)
+        .map(|bin| counts[bin])
+        .collect();
+    // `center` is inside the window, so one side always extends this far.
+    assert!(!outer.is_empty());
+    let background = f64::from(outer.iter().sum::<u32>()) / outer.len() as f64;
+
+    let stands_out = |bin: usize| {
+        let around = &counts[bin.saturating_sub(1)..(bin + 2).min(n_bins)];
+        let mean = f64::from(around.iter().sum::<u32>()) / around.len() as f64;
+        mean > 0.0 && mean >= 2.0 * background
+    };
+    let peak = bin_of(center);
+    let first = (0..=peak).rev().take_while(|&bin| stands_out(bin)).last()?;
+    let last = (peak..n_bins).take_while(|&bin| stands_out(bin)).last()?;
+    let lower = lo + first as f64 * bin_width;
+    let upper = lo + (last + 1) as f64 * bin_width;
+    Some((-lower, upper))
 }
 
 fn warn_mz_fallback(
@@ -296,7 +416,7 @@ fn warn_mz_fallback(
         ?reason,
         n,
         ?tolerance,
-        "m/z calibration kept the configured tolerance: {cause}\n{}",
+        "no m/z window could be set from the errors, using a fixed one: {cause}\n{}",
         histogram.sketch()
     );
 }
@@ -304,7 +424,7 @@ fn warn_mz_fallback(
 fn mz_fallback_cause(reason: MzFitFailure) -> &'static str {
     match reason {
         MzFitFailure::NoSharedPpmWindow => "an absolute tolerance has no single ppm window to fit",
-        MzFitFailure::InvalidWindow => "the configured window is empty or not finite",
+        MzFitFailure::InvalidWindow => "the searched window is empty or not finite",
         MzFitFailure::TooFewSamples => "too few calibrant peaks to fit",
         MzFitFailure::CollapsedSigma => "the calibrant errors have no spread",
         MzFitFailure::BackgroundDominated | MzFitFailure::NoEvidenceAgainstUniform => {
@@ -592,32 +712,26 @@ impl CalibrationResult {
         self.scoring.bounds.rt_curve().is_some()
     }
 
-    /// Each axis with no measurements retains its configured extraction window.
+    /// Mobility keeps its configured window when not measured.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_measurements(
         state: CalibratedGrid,
         configured: &Tolerance,
         cycles: &CycleToRTMapping<MS1CycleIndex>,
-        mz_samples: [&[f32]; 2],
+        mz: ObservedMz,
         mobility_pct: ErrorStats,
         rt_seconds: ErrorStats,
         derivation: DerivationParams,
         ms2_intensity_per_count: Option<f64>,
     ) -> Self {
-        let [ms1_samples, ms2_samples] = mz_samples;
-        let ms1_mz_ppm = ErrorStats::from_slice(ms1_samples);
-        let ms2_mz_ppm = ErrorStats::from_slice(ms2_samples);
-        let (ms1, ms1_fit) = mz_spread(ms1_samples, &ms1_mz_ppm, configured.ms1);
-        let (ms2, ms2_fit) = mz_spread(ms2_samples, &ms2_mz_ppm, configured.ms2);
-        let histograms = MzErrorHistograms {
-            ms1: MzErrorHistogram::from_samples(ms1_samples, configured.ms1),
-            ms2: MzErrorHistogram::from_samples(ms2_samples, configured.ms2),
-        };
-        warn_mz_fallback("MS1", ms1_fit, ms1, &histograms.ms1);
-        warn_mz_fallback("MS2", ms2_fit, ms2, &histograms.ms2);
-        let mut peak = configured.peak_tolerance();
-        peak.ms1 = ms1;
-        peak.ms2 = ms2;
+        let mut peak = mz.narrow(configured).peak_tolerance();
+        let ObservedMz {
+            ms1: _,
+            ms2: _,
+            errors: [ms1_mz_ppm, ms2_mz_ppm],
+            histograms,
+            fits,
+        } = mz;
         let errors = DimensionErrors {
             ms1_mz_ppm,
             ms2_mz_ppm,
@@ -644,10 +758,7 @@ impl CalibrationResult {
             unfit,
             errors,
             mz_error_histograms: Some(histograms),
-            mz_fits: Some(MzFits {
-                ms1: ms1_fit,
-                ms2: ms2_fit,
-            }),
+            mz_fits: Some(fits),
             derivation: Some(derivation),
             library_rt_axis: timsquery::RtAxis::Unspecified,
         }
@@ -775,7 +886,7 @@ impl CalibrationResult {
             CalibratedGrid::deferred(10, 10).expect("valid default grid geometry"),
             configured,
             cycles,
-            [&[], &[]],
+            ObservedMz::from_samples([&[], &[]], configured, f64::INFINITY),
             ErrorStats::default(),
             ErrorStats::default(),
             DerivationParams::default(),
@@ -811,7 +922,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn dimensions_calibrate_independently_and_missing_axes_keep_configuration() {
+    fn dimensions_calibrate_independently_and_unobserved_mz_uses_the_fallback() {
         let configured = Tolerance {
             ms1: MzTolerance::Ppm((15.0, 15.0)),
             ms2: MzTolerance::Ppm((20.0, 25.0)),
@@ -831,10 +942,14 @@ mod tests {
                 CalibratedGrid::deferred(10, 3).unwrap(),
                 &configured,
                 &test_cycles(),
-                [
-                    if ms1 { &ms1_samples } else { &[] },
-                    if ms2 { &ms2_samples } else { &[] },
-                ],
+                ObservedMz::from_samples(
+                    [
+                        if ms1 { &ms1_samples } else { &[] },
+                        if ms2 { &ms2_samples } else { &[] },
+                    ],
+                    &configured,
+                    18.0,
+                ),
                 ErrorStats::from_slice(if mob { &[0.2, 0.3, 0.4] } else { &[] }),
                 ErrorStats::default(),
                 DerivationParams::default(),
@@ -853,8 +968,9 @@ mod tests {
             );
             let primary = bounds.peak();
             assert_eq!(primary.quad, configured.quad);
-            assert_eq!(primary.ms1 != configured.ms1, ms1);
-            assert_eq!(primary.ms2 != configured.ms2, ms2);
+            // The fallback is 18 ppm, so it only narrows MS2.
+            assert_eq!(primary.ms1 != MzTolerance::Ppm((15.0, 15.0)), ms1);
+            assert_eq!(primary.ms2 != MzTolerance::Ppm((18.0, 18.0)), ms2);
             if mob {
                 assert!(matches!(primary.mobility, MobilityTolerance::Pct(_)));
                 assert_eq!(
@@ -931,18 +1047,65 @@ mod tests {
         assert_eq!(rows[6], "   -2 to +2 ppm");
     }
 
+    /// `background` errors in every 1 ppm bin of `[lo, hi)`, plus `peak` more in
+    /// each bin of `[from, to)`.
+    fn stepped_errors(
+        (lo, hi): (i32, i32),
+        background: usize,
+        peak: usize,
+        (from, to): (i32, i32),
+    ) -> Vec<f32> {
+        (lo..hi)
+            .flat_map(|ppm| {
+                let n = background + if (from..to).contains(&ppm) { peak } else { 0 };
+                std::iter::repeat_n(ppm as f32 + 0.5, n)
+            })
+            .collect()
+    }
+
     #[test]
-    fn measured_mz_window_clips_and_preserves_signed_left_bound() {
-        let fit = MzFit {
-            mu: 14.0,
-            sigma: 2.0,
-            background_fraction: 0.0,
-            iterations: 1,
-            converged: true,
-            n: 64,
-        };
-        assert_eq!(calibrated_mz_window((8.0, 15.0), &fit), Some((-8.0, 15.0)));
-        assert_eq!(calibrated_mz_window((-2.0, 3.0), &fit), None);
+    fn the_signal_window_ends_where_the_background_begins() {
+        let errors = stepped_errors((-50, 50), 10, 200, (-8, 20));
+        let (left, right) = signal_window(&errors, (-50.0, 50.0), 4.0).unwrap();
+        // Smoothing over three bins can move each edge out by one bin.
+        assert!((8.0..=9.0).contains(&left), "left={left}");
+        assert!((20.0..=21.0).contains(&right), "right={right}");
+    }
+
+    #[test]
+    fn a_signal_window_off_zero_keeps_its_signed_left_bound() {
+        let errors = stepped_errors((-50, 50), 10, 200, (5, 12));
+        let (left, right) = signal_window(&errors, (-50.0, 50.0), 8.0).unwrap();
+        assert!((-5.0..=-4.0).contains(&left), "left={left}");
+        assert!((12.0..=13.0).contains(&right), "right={right}");
+    }
+
+    #[test]
+    fn no_signal_window_without_a_peak_or_errors() {
+        let flat = stepped_errors((-50, 50), 10, 0, (0, 0));
+        assert_eq!(signal_window(&flat, (-50.0, 50.0), 0.0), None);
+        assert_eq!(signal_window(&[], (-50.0, 50.0), 0.0), None);
+        // This peak is below twice the background.
+        let faint = stepped_errors((-50, 50), 10, 8, (-5, 5));
+        assert_eq!(signal_window(&faint, (-50.0, 50.0), 0.0), None);
+    }
+
+    #[test]
+    fn unobserved_windows_stay_inside_the_search_and_never_invert() {
+        let ppm = |left, right| MzTolerance::Ppm((left, right));
+        assert_eq!(unobserved_level(ppm(50.0, 50.0), 15.0), ppm(15.0, 15.0));
+        assert_eq!(unobserved_level(ppm(10.0, 50.0), 15.0), ppm(10.0, 15.0));
+        assert_eq!(unobserved_level(ppm(-5.0, 50.0), 15.0), ppm(-5.0, 15.0));
+        assert_eq!(unobserved_level(ppm(-20.0, 50.0), 15.0), ppm(-20.0, 50.0));
+        let absolute = MzTolerance::Absolute((0.4, 0.4));
+        assert_eq!(unobserved_level(absolute, 15.0), absolute);
+    }
+
+    #[test]
+    fn a_narrow_search_still_yields_a_window_inside_it() {
+        let errors = synthetic_samples(4000, 0.5, 0.8, 0.2, (-5.0, 5.0), 8);
+        let (left, right) = signal_window(&errors, (-5.0, 5.0), 0.5).unwrap();
+        assert!(left > 0.0 && left < 5.0 && right > 0.5 && right < 5.0);
     }
 
     #[test]
@@ -950,7 +1113,7 @@ mod tests {
         let samples = synthetic_samples(1000, 1.0, 1.0, 0.25, (-10.0, 15.0), 7);
         let absolute = MzTolerance::Absolute((0.01, 0.02));
         assert_eq!(
-            mz_spread(&samples, &ErrorStats::from_slice(&samples), absolute),
+            mz_window(&samples, &ErrorStats::from_slice(&samples), absolute, 15.0),
             (
                 absolute,
                 MzFitOutcome::fallback(MzFitFailure::NoSharedPpmWindow, 0, None)
@@ -960,10 +1123,11 @@ mod tests {
         let broad = MzTolerance::Ppm((10.0, 15.0));
         let mut with_rounded_edges = samples.clone();
         with_rounded_edges.extend([-10.001, 15.001]);
-        let result = mz_spread(
+        let result = mz_window(
             &with_rounded_edges,
             &ErrorStats::from_slice(&with_rounded_edges),
             broad,
+            15.0,
         );
         let MzFitOutcome::Fitted(fit) = result.1 else {
             panic!("{result:?}");
@@ -971,7 +1135,7 @@ mod tests {
         assert_eq!(fit.n, samples.len());
         assert_eq!(
             result,
-            mz_spread(&samples, &ErrorStats::from_slice(&samples), broad)
+            mz_window(&samples, &ErrorStats::from_slice(&samples), broad, 15.0)
         );
     }
 
@@ -1017,7 +1181,7 @@ mod tests {
             CalibratedGrid::deferred(10, 3).unwrap(),
             &Tolerance::default(),
             &test_cycles(),
-            [&[], &[]],
+            ObservedMz::from_samples([&[], &[]], &Tolerance::default(), 15.0),
             ErrorStats::default(),
             ErrorStats::default(),
             DerivationParams::default(),
