@@ -147,8 +147,8 @@ skips its value.
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
-`on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
-drops calibrants by). When the state holds no curve (for example
+`on_ridge` holds one flag per `calibration.points` entry (is it inside the
+RT window; Phase 2 also drops those the RT fit finds more likely noise). When the state holds no curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit
 `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are

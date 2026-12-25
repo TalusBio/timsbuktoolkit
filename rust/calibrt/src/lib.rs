@@ -610,8 +610,7 @@ impl CalibrationState {
 
     /// The current fit in its file form: the curve's nodes, the ridge columns,
     /// and one on-ridge flag per [`Self::fit_points`] entry, placed by
-    /// [`ridge_placement`] -- the predicate Phase 2 drops calibrants by. `None`
-    /// without a curve.
+    /// [`ridge_placement`]. `None` without a curve.
     pub fn saved_fit(&self) -> Option<SavedFit> {
         let curve = self.curve.as_ref()?;
         let on_ridge: Vec<bool> = self

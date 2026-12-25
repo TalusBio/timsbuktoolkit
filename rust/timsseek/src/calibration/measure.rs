@@ -144,7 +144,7 @@ where
         &peak_tolerance,
     );
     info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}",
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}, likely noise={}",
         ms1_samples.len(),
         ms2_samples.len(),
         measured
@@ -155,6 +155,7 @@ where
         measured.mobility_errors_pct.len(),
         measured.rt_residuals_seconds.len(),
         measured.n_off_ridge,
+        measured.n_likely_noise,
     );
     Ok(CalibrationResult::from_measurements(
         grid,
@@ -202,14 +203,17 @@ struct ApexMeasurements {
     mobility_errors_pct: Vec<f32>,
     mobility_samples: Vec<crate::mobility_fit::Sample>,
     rt_residuals_seconds: Vec<f32>,
-    /// The calibrants kept, with their query windows.
+    /// The calibrants measured, with their query windows.
     accepted: Vec<(FlatIdx, ResolvedRt)>,
     n_off_ridge: usize,
+    /// On the ridge, but more likely noise than real.
+    n_likely_noise: usize,
 }
 
-/// Queries each likely real calibrant the ridge keeps at its apex and records the m/z
-/// and mobility errors there. Without a fitted ridge every calibrant is kept;
-/// with one, a calibrant without a linked RT is not.
+/// Queries each likely real calibrant the ridge keeps at its apex and records the
+/// m/z and mobility errors there. RT residuals cover every calibrant the ridge
+/// keeps. Without a fitted ridge it keeps all; with one, a calibrant without a
+/// linked RT is not kept.
 fn measure_at_apexes<I>(
     scorer: &Scorer<I>,
     library: &ReferenceLibrary,
@@ -234,6 +238,7 @@ where
         rt_residuals_seconds: Vec::with_capacity(picks.len()),
         accepted: Vec::with_capacity(picks.len()),
         n_off_ridge: 0,
+        n_likely_noise: 0,
     };
     for pick in picks {
         let apex_rt = f64::from(pick.apex_rt.0);
@@ -252,12 +257,12 @@ where
             (Some(_), None) if !ridge_widths.is_empty() => continue,
             _ => None,
         };
-        if !is_likely_real(pick.flat) {
-            out.n_off_ridge += 1;
-            continue;
-        }
         if let Some(residual) = rt_residual {
             out.rt_residuals_seconds.push(residual);
+        }
+        if !is_likely_real(pick.flat) {
+            out.n_likely_noise += 1;
+            continue;
         }
 
         let item = library.item_at(pick.flat);
