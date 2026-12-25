@@ -7,6 +7,7 @@ use crate::smooth::{
     NODES,
     NodeAxis,
     ScoredPoint,
+    SmoothCurve,
     SmoothFit,
     sample,
 };
@@ -57,13 +58,6 @@ impl Smoother {
             })
             .collect()
     }
-
-    /// The fit over the range its own paths span.
-    pub fn fit(self, points: &[ScoredPoint]) -> Option<SmoothFit> {
-        let paths = self.paths(points);
-        let axis = NodeAxis::spanning(&paths)?;
-        fit_from(points, axis, observed_span(points), &paths, None)
-    }
 }
 
 fn fit_from(
@@ -95,6 +89,8 @@ pub struct Settling {
     smoother: Smoother,
     halves: [Option<SmoothFit>; 2],
     history: Vec<Checkpoint>,
+    /// Whether the latest calibrants gave the last fit in `history`.
+    fitted: bool,
     passes: u8,
 }
 
@@ -104,6 +100,7 @@ impl Settling {
             smoother,
             halves: [None, None],
             history: Vec::new(),
+            fitted: false,
             passes: 0,
         }
     }
@@ -112,16 +109,27 @@ impl Settling {
         self.history.last().map(|checkpoint| &checkpoint.fit)
     }
 
+    /// The latest calibrants' curve. `None` without a fit, or when it does not
+    /// rise.
+    pub fn curve(&self) -> Option<SmoothCurve> {
+        let fit = self.latest().filter(|fit| self.fitted && is_rising(fit))?;
+        Some(fit.curve())
+    }
+
     /// Refits after `batch` on the calibrants kept so far, split into two
     /// independent `halves`. `entered` holds the batch each kept calibrant
     /// arrived in. `true` once the fit has been good and settled for
-    /// [`PASSES_IN_A_ROW`] batches.
+    /// several batches in a row.
     pub fn observe(
         &mut self,
         batch: usize,
         halves: [&[ScoredPoint]; 2],
         entered: &[usize],
     ) -> bool {
+        // The same calibrants give the same fit, which is not another pass.
+        if !entered.contains(&batch) {
+            return false;
+        }
         self.passes = if self.passes_once(batch, halves, entered) {
             self.passes.saturating_add(1)
         } else {
@@ -136,6 +144,7 @@ impl Settling {
         halves: [&[ScoredPoint]; 2],
         entered: &[usize],
     ) -> bool {
+        self.fitted = false;
         let union = halves.concat();
         let run_seconds = observed_span(&union);
         let paths = self.smoother.paths(&union);
@@ -161,6 +170,7 @@ impl Settling {
         let settled = match &self.halves {
             [Some(a), Some(b)] => {
                 is_good(&fit, run_seconds)
+                    && is_rising(&fit)
                     && is_rising(a)
                     && is_rising(b)
                     && halves_agree(a, b, &fit)
@@ -169,6 +179,7 @@ impl Settling {
             [None, _] | [_, None] => false,
         };
         self.history.push(Checkpoint { batch, fit });
+        self.fitted = true;
         settled
     }
 
@@ -300,5 +311,15 @@ mod tests {
     #[test]
     fn noise_never_stops_the_search() {
         assert_eq!(stop_batch(0).0, None);
+    }
+
+    /// Looking again at the same calibrants is not another pass.
+    #[test]
+    fn a_batch_that_adds_no_calibrant_cannot_stop_the_search() {
+        let (_, mut settling) = stop_batch(40);
+        let curve = settling.curve();
+        assert!(curve.is_some());
+        assert!(!settling.observe(BATCHES, [&[], &[]], &[1, 2]));
+        assert_eq!(settling.curve(), curve);
     }
 }

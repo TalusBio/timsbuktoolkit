@@ -322,6 +322,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             &scorer,
             &inputs,
             &[pick(library_rt.map(f64::from))],
+            None,
             &configured,
         );
         assert!(!calibration.has_rt_calibration());
@@ -353,6 +354,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 ..inputs
             },
             &[pick(None)],
+            None,
             &configured,
         );
         assert_eq!(calibration.errors().ms1_mz_ppm.n, 6);

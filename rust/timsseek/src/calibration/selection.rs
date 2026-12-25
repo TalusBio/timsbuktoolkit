@@ -3,6 +3,7 @@
 
 use std::ops::ControlFlow;
 
+use calibrt::smooth::SmoothCurve;
 use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
 use tracing::warn;
@@ -57,6 +58,8 @@ pub struct CalibrantInputs<'a> {
 pub struct Calibrants {
     /// Fold by fold, band by band, each band best first.
     pub picks: Vec<CalibrantPick>,
+    /// The smooth RT curve through `picks`, if they have one.
+    pub curve: Option<SmoothCurve>,
     pub timings: PrescoreTimings,
 }
 
@@ -125,7 +128,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
 
     /// Scores batch after batch. After each merge `observer` sees the
     /// run-level calibrants and may stop the search; then the convergence
-    /// stop is checked, except after the last batch.
+    /// stop is checked.
     ///
     /// # Errors
     ///
@@ -173,17 +176,18 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             if observer(index, CalibrantView { heaps: &heaps }).is_break() {
                 return Err(Aborted { batch: index });
             }
-            if visited < total
-                && convergence
-                    .as_mut()
-                    .is_some_and(|tracker| tracker.observe(&heaps, visited))
-            {
+            // Observed after the last batch too: its fit is the search's curve.
+            let settled = convergence
+                .as_mut()
+                .is_some_and(|tracker| tracker.observe(&heaps, visited));
+            if settled {
                 break;
             }
         }
         assert!(visited <= total, "visited={visited} total={total}");
         Ok(Calibrants {
             picks: heaps.into_vec(),
+            curve: convergence.and_then(|tracker| tracker.curve()),
             timings,
         })
     }

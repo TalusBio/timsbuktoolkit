@@ -1,7 +1,7 @@
 //! Calibration from the selected calibrants: the RT fit, m/z and mobility
 //! errors measured at each calibrant's apex, and the MS2 intensity per count.
 
-use calibrt::settle::Smoother;
+use calibrt::smooth::SmoothCurve;
 use timsquery::models::FlatIdx;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
 use timsquery::models::tolerance::RtTolerance;
@@ -19,7 +19,6 @@ use tracing::{
     warn,
 };
 
-use super::convergence::scored_points;
 use super::intensity_scale::measure_ms2_intensity_per_count;
 use super::link::MIN_SHARED_FRAGMENTS;
 use super::selection::CalibrantInputs;
@@ -45,7 +44,7 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs: fits the RT curve on the linked RTs, measures m/z and mobility errors
+/// RTs: takes `curve`, else fits a grid path on the linked RTs, measures m/z and mobility errors
 /// at each apex the ridge keeps (every apex without a fit), and the MS2
 /// intensity per count. A failed RT fit keeps the m/z and mobility measurements.
 /// A grid that cannot be built (`grid_size = 0`) gives
@@ -54,12 +53,13 @@ pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
+    curve: Option<SmoothCurve>,
     configured: &Tolerance,
 ) -> CalibrationResult
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    match try_calibrate(scorer, inputs, picks, configured) {
+    match try_calibrate(scorer, inputs, picks, curve, configured) {
         Ok(calibration) => {
             info!("Calibration succeeded");
             calibration
@@ -75,6 +75,7 @@ fn try_calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
+    curve: Option<SmoothCurve>,
     configured: &Tolerance,
 ) -> Result<CalibrationResult, CalibRtError>
 where
@@ -83,24 +84,24 @@ where
     let config = inputs.config;
     // The curve's x-axis is each calibrant's linked RT, the axis the ridge
     // filter and the residuals below read too.
-    let points = scored_points(picks.iter());
+    let points: Vec<(f64, f64)> = picks
+        .iter()
+        .filter_map(|pick| Some((pick.linked_rt?, f64::from(pick.apex_rt.0))))
+        .collect();
     if inputs.link.matches_main() {
         report_match_rate(points.len(), picks.len());
     }
 
     let mut grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
-    if let Err(error) = grid.refit(
-        config.grid_size,
-        points.iter().map(|p| (p.library, p.observed)),
-    ) {
+    if let Err(error) = grid.refit(config.grid_size, points.iter().copied()) {
         info!(
             ?error,
             "No RT fit; measuring m/z and mobility without a ridge filter"
         );
         grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
     }
-    if let Some(fit) = Smoother::new(config.grid_size, config.dp_lookback)?.fit(&points) {
-        grid.adopt(fit.curve())?;
+    if let Some(curve) = curve {
+        grid.adopt(curve)?;
     }
     if let Some(s) = RidgeSummary::of(grid.ridge_widths()) {
         info!(

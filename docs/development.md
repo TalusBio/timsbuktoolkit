@@ -136,7 +136,8 @@ or missing version or a mismatched body returns a typed
 serialize through the in-memory types' own serde, so changing one of those types
 changes the file. A golden test in `calibration_file` pins the layout. The
 top level, the snapshot and the residual structs reject unknown keys and
-require every key (nullable ones are written as `null`); the tolerance block
+require every key (nullable ones are written as `null`), except the snapshot's
+`smooth`, which older files lack; the tolerance block
 uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases. The
 viewer's unversioned session store embeds a snapshot too; one it cannot read
 drops the restored calibration with a warning, not the session.

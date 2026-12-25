@@ -7,7 +7,10 @@ use calibrt::settle::{
     Settling,
     Smoother,
 };
-use calibrt::smooth::ScoredPoint;
+use calibrt::smooth::{
+    ScoredPoint,
+    SmoothCurve,
+};
 use timsquery::models::FlatIdx;
 use tracing::info;
 
@@ -26,9 +29,7 @@ pub(super) struct Convergence {
 }
 
 /// The picks with a linked RT, as the smooth fit reads them.
-pub(super) fn scored_points<'a>(
-    picks: impl Iterator<Item = &'a CalibrantPick>,
-) -> Vec<ScoredPoint> {
+fn scored_points<'a>(picks: impl Iterator<Item = &'a CalibrantPick>) -> Vec<ScoredPoint> {
     picks
         .filter_map(|pick| {
             Some(ScoredPoint {
@@ -48,6 +49,11 @@ impl Convergence {
             entered: HashMap::new(),
             batch: 0,
         })
+    }
+
+    /// The curve through the calibrants last observed.
+    pub(super) fn curve(&self) -> Option<SmoothCurve> {
+        self.settling.curve()
     }
 
     /// Records the calibrants kept after another batch; `true` once the search
