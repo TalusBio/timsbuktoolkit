@@ -15,7 +15,10 @@ use calibrt::smooth::{
     SmoothCurve,
 };
 use timsquery::models::FlatIdx;
-use tracing::info;
+use tracing::{
+    debug,
+    info,
+};
 
 use super::CalibrationConfig;
 use super::top_n::{
@@ -53,6 +56,11 @@ fn scored_points<'a>(picks: impl Iterator<Item = &'a CalibrantPick>) -> Vec<Scor
         .collect()
 }
 
+/// Rounded to three decimals, for the log.
+fn readable(value: f64) -> f64 {
+    (value * 1e3).round() / 1e3
+}
+
 impl Convergence {
     pub(super) fn new(config: &CalibrationConfig) -> Result<Self, CalibRtError> {
         let smoother = Smoother::new(config.grid_size, config.dp_lookback)?;
@@ -72,9 +80,14 @@ impl Convergence {
         })
     }
 
-    /// Records the calibrants kept after another batch; `true` once the search
-    /// can stop.
-    pub(super) fn observe(&mut self, heaps: &StratifiedTopN<Option<f64>>, visited: usize) -> bool {
+    /// Records the calibrants kept after another batch, `visited` of the `total`
+    /// library slots in; `true` once the search can stop.
+    pub(super) fn observe(
+        &mut self,
+        heaps: &StratifiedTopN<Option<f64>>,
+        visited: usize,
+        total: usize,
+    ) -> bool {
         self.batch += 1;
         self.entered = heaps
             .iter()
@@ -89,6 +102,7 @@ impl Convergence {
         let stop = self
             .settling
             .observe(self.batch, [&halves[0], &halves[1]], &entered);
+        self.log_batch(visited, total, entered.len());
         if stop && let Some(fit) = self.settling.latest() {
             info!(
                 visited,
@@ -98,5 +112,36 @@ impl Convergence {
             );
         }
         stop
+    }
+
+    fn log_batch(&self, visited: usize, total: usize, calibrants: usize) {
+        let batch = self.batch;
+        let (Some(look), Some(fit)) = (self.settling.look(), self.settling.latest()) else {
+            debug!(
+                batch,
+                visited,
+                total,
+                calibrants,
+                passes = self.settling.passes(),
+                "Phase 1 calibration: calibrants unchanged, or no fit"
+            );
+            return;
+        };
+        debug!(
+            batch,
+            visited,
+            total,
+            calibrants,
+            real = readable(fit.real),
+            spread_seconds = readable(fit.spread),
+            on_curve = look.on_curve,
+            rising = look.rising,
+            same_ridge = look.same_ridge,
+            halves_gap = look.halves_gap.map(readable),
+            moved = look.moved.map(readable),
+            passes = self.settling.passes(),
+            loss = readable(fit.loss()),
+            "Phase 1 calibration fit"
+        );
     }
 }

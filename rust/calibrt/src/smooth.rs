@@ -172,12 +172,19 @@ pub struct SmoothFit<Id> {
     /// The calibrants more likely real than noise.
     pub likely_real: Vec<Id>,
     log_likelihood: f64,
+    n_points: usize,
 }
 
 impl<Id: Copy> SmoothFit<Id> {
     /// The observed RT at `library`; the end values outside the range.
     pub fn at(&self, library: f64) -> f64 {
         interpolate(&self.curve, self.axis.locate(library))
+    }
+
+    /// Negative log likelihood per calibrant. Each batch changes the calibrants,
+    /// so a lower value need not mean a better fit.
+    pub fn loss(&self) -> f64 {
+        -self.log_likelihood / self.n_points as f64
     }
 
     pub fn covers(&self, library: f64) -> bool {
@@ -356,6 +363,7 @@ impl<Id: Copy> Calibrants<Id> {
                 .filter_map(|(p, &real)| (real > 0.5).then_some(p.id))
                 .collect(),
             log_likelihood,
+            n_points: n,
         }
     }
 
