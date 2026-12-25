@@ -54,7 +54,8 @@ setup and read by the Parquet writer, the rescorer and the rescore dashboard;
 shadows; Parquet),
 `calibration` (calibrant selection: `CalibrantSearch` walks the library in
 batches into stratified top-N sets, links each pick to the main library's RT axis
-through `RtLink`, stops on convergence and reports each batch to an
+through `RtLink`, stops once `calibrt::settle` finds the RT curve good and
+settled, and reports each batch to an
 observer; `calibrate` turns the picks into a `CalibrationResult`, falling
 back to broad bounds),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
@@ -100,14 +101,16 @@ center on detected apex RT and observed mobility.
 Results format 6 removes the unused competition-group margin columns. Format 5
 added `library_rt_axis` Parquet metadata. Unavailable library
 RT, calibrated RT and RT residuals are NaN; observed apex RT remains seconds.
-Calibration format v7 adds a required top-level `mobility` key to v6.
+Calibration format v8 adds `smooth` to the snapshot: the curve and spread of
+[`calibrt::smooth`](../rust/calibrt/src/smooth.rs), or `null` when the grid path is
+the fit. Format v7 added a required top-level `mobility` key to v6.
 It is `null` when no mobility observations were collected. Otherwise it
 holds `samples` (precursor m/z, charge and nullable MS1 and MS2 centroids)
 and `fit` (nullable when fitting fails). The [mobility model](../rust/timsseek/src/mobility_fit.rs)
 defines the coefficient order, charge counts and log half-width curve.
 The run-wide fallback remains in `residuals.tolerance.mobility`.
 
-Both versions record separate MS1 and MS2 m/z tolerances, per-level
+Every version records separate MS1 and MS2 m/z tolerances, per-level
 peak-error distributions, Gaussian + uniform fit diagnostics, and a required
 `fit` record (below). Each ppm
 window is the fitted Gaussian center ± three standard deviations, clipped to
@@ -122,17 +125,19 @@ builds a `timsseek::rt_calibration::CalibrationRecord` around the fitted state
 and records `state.snapshot()` and the state's own fit; nothing refits on
 write. The snapshot holds the points, `grid_size`, `lookback` and the grid's
 `x_range` and `y_range`, so `CalibrationState::from_snapshot` rebuilds the same
-grid even when it was fit on bounds wider than its points. A reader gets
+grid even when it was fit on bounds wider than its points. A smooth curve is
+stored, not refit. A reader gets
 `SavedCalibration`. The `calibration_file` module keeps the versioned
 top-level layout private: a reader takes the `version` key first, parses the
 body with that version's struct, and converts it into `SavedCalibration`.
-Readers accept v6 and v7. A v6 file has no mobility record. An unsupported
+Readers accept v6, v7 and v8. A v6 file has no mobility record. An unsupported
 or missing version or a mismatched body returns a typed
-`CalibrationFileError`. Writers always emit v7. The nested blocks
+`CalibrationFileError`. Writers always emit v8. The nested blocks
 serialize through the in-memory types' own serde, so changing one of those types
 changes the file. A golden test in `calibration_file` pins the layout. The
 top level, the snapshot and the residual structs reject unknown keys and
-require every key (nullable ones are written as `null`); the tolerance block
+require every key (nullable ones are written as `null`), except the snapshot's
+`smooth`, which older files lack; the tolerance block
 uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases. The
 viewer's unversioned session store embeds a snapshot too; one it cannot read
 drops the restored calibration with a warning, not the session.
@@ -142,8 +147,8 @@ skips its value.
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
-`on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
-drops calibrants by). When the state holds no curve (for example
+`on_ridge` holds one flag per `calibration.points` entry (is it inside the
+RT window; Phase 2 also drops those the RT fit finds more likely noise). When the state holds no curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit
 `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are

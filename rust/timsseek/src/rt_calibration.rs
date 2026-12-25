@@ -1062,7 +1062,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(json["version"], "v7");
+        assert_eq!(json["version"], "v8");
         let model = &json["mobility"];
         assert_eq!(model["fit"]["counts"], serde_json::json!({"2":64, "3":64}));
         assert_eq!(model["samples"].as_array().unwrap().len(), 128);
@@ -1188,18 +1188,19 @@ mod tests {
         assert_eq!(written["fit"], serde_json::json!({"status": "no_curve"}));
     }
 
-    /// A named edit of a written v7 file.
+    /// A named edit of a written file.
     type Edit = (&'static str, fn(&mut serde_json::Value));
 
-    /// v7 residuals require every key and refuse keys v7 does not define,
+    /// Residuals require every key and refuse keys the format does not define,
     /// including v4's `errors.mz_ppm`. The tolerance block goes through
     /// `timsquery::Tolerance`'s own, more lenient, deserializer.
     #[test]
     fn v7_residuals_require_every_key_and_refuse_unknown_ones() {
         let dir = save_fixture(&sample_calibration());
         let path = dir.path().join("calibration.json");
-        let v7: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(SavedCalibration::from_json_str(&v7.to_string()).is_ok());
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(SavedCalibration::from_json_str(&written.to_string()).is_ok());
 
         let edits: [Edit; 5] = [
             ("v4 mz_ppm errors", |json| {
@@ -1227,7 +1228,7 @@ mod tests {
             }),
         ];
         for (what, edit) in edits {
-            let mut json = v7.clone();
+            let mut json = written.clone();
             edit(&mut json);
             assert!(
                 matches!(

@@ -7,7 +7,10 @@ use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
 use tracing::warn;
 
-use super::convergence::Convergence;
+use super::convergence::{
+    CalibrantFit,
+    Convergence,
+};
 use super::top_n::{
     CALIBRANT_RT_BANDS,
     CalibrantPick,
@@ -57,6 +60,8 @@ pub struct CalibrantInputs<'a> {
 pub struct Calibrants {
     /// Fold by fold, band by band, each band best first.
     pub picks: Vec<CalibrantPick>,
+    /// The smooth RT fit of `picks`, if they have one.
+    pub fit: Option<CalibrantFit>,
     pub timings: PrescoreTimings,
 }
 
@@ -125,7 +130,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
 
     /// Scores batch after batch. After each merge `observer` sees the
     /// run-level calibrants and may stop the search; then the convergence
-    /// stop is checked, except after the last batch.
+    /// stop is checked.
     ///
     /// # Errors
     ///
@@ -147,16 +152,14 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         let acquisition_rt_range = scorer.acquisition_rt_range_seconds();
         let mut heaps =
             StratifiedTopN::for_library(capacity_per_band, rt_range, acquisition_rt_range);
-        let mut convergence = inputs.link.convergence_rt_range(library).and_then(|range| {
-            Convergence::new(inputs.config, range, acquisition_rt_range)
-                .inspect_err(|error| {
-                    warn!(
-                        ?error,
-                        "could not initialize Phase-1 convergence; running exhaustively"
-                    );
-                })
-                .ok()
-        });
+        let mut convergence = Convergence::new(inputs.config)
+            .inspect_err(|error| {
+                warn!(
+                    ?error,
+                    "could not initialize Phase-1 convergence; running exhaustively"
+                );
+            })
+            .ok();
         let mut batches = CalibrantBatchScorer {
             scorer,
             library,
@@ -175,17 +178,18 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             if observer(index, CalibrantView { heaps: &heaps }).is_break() {
                 return Err(Aborted { batch: index });
             }
-            if visited < total
-                && convergence
-                    .as_mut()
-                    .is_some_and(|tracker| tracker.observe(&heaps, visited))
-            {
+            // Observed after the last batch too: its fit is the search's curve.
+            let settled = convergence
+                .as_mut()
+                .is_some_and(|tracker| tracker.observe(&heaps, visited));
+            if settled {
                 break;
             }
         }
         assert!(visited <= total, "visited={visited} total={total}");
         Ok(Calibrants {
             picks: heaps.into_vec(),
+            fit: convergence.and_then(|tracker| tracker.fit()),
             timings,
         })
     }

@@ -18,6 +18,7 @@ use tracing::{
     warn,
 };
 
+use super::convergence::CalibrantFit;
 use super::intensity_scale::measure_ms2_intensity_per_count;
 use super::link::MIN_SHARED_FRAGMENTS;
 use super::selection::CalibrantInputs;
@@ -43,7 +44,7 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs: fits the RT curve on the linked RTs, measures m/z and mobility errors
+/// RTs: takes `fit`'s curve, else fits a grid path on the linked RTs, measures m/z and mobility errors
 /// at each apex the ridge keeps (every apex without a fit), and the MS2
 /// intensity per count. A failed RT fit keeps the m/z and mobility measurements.
 /// A grid that cannot be built (`grid_size = 0`) gives
@@ -52,12 +53,13 @@ pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
+    fit: Option<CalibrantFit>,
     configured: &Tolerance,
 ) -> CalibrationResult
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    match try_calibrate(scorer, inputs, picks, configured) {
+    match try_calibrate(scorer, inputs, picks, fit, configured) {
         Ok(calibration) => {
             info!("Calibration succeeded");
             calibration
@@ -73,6 +75,7 @@ fn try_calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
+    fit: Option<CalibrantFit>,
     configured: &Tolerance,
 ) -> Result<CalibrationResult, CalibRtError>
 where
@@ -97,6 +100,16 @@ where
         );
         grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
     }
+    let likely_real = match fit {
+        Some(CalibrantFit { curve, likely_real }) => {
+            grid.adopt(curve)?;
+            Some(likely_real)
+        }
+        None => None,
+    };
+    // Without the smooth fit nothing says which are real, and all are measured.
+    let is_likely_real =
+        |flat: FlatIdx| likely_real.as_ref().is_none_or(|real| real.contains(&flat));
     if let Some(s) = RidgeSummary::of(grid.ridge_widths()) {
         info!(
             "Ridge width: weighted avg {:.1}s across {} columns (min {:.1}s, max {:.1}s)",
@@ -108,7 +121,14 @@ where
         config.calibration_query_rt_window_minutes,
         config.calibration_query_rt_window_minutes,
     )));
-    let measured = measure_at_apexes(scorer, inputs.library, &grid, picks, &query_tolerance);
+    let measured = measure_at_apexes(
+        scorer,
+        inputs.library,
+        &grid,
+        picks,
+        &is_likely_real,
+        &query_tolerance,
+    );
 
     let mut derivation = DerivationParams::default();
     derivation.sigma.mobility = config.mobility_sigma;
@@ -124,7 +144,7 @@ where
         &peak_tolerance,
     );
     info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}",
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}, likely noise={}",
         ms1_samples.len(),
         ms2_samples.len(),
         measured
@@ -135,6 +155,7 @@ where
         measured.mobility_errors_pct.len(),
         measured.rt_residuals_seconds.len(),
         measured.n_off_ridge,
+        measured.n_likely_noise,
     );
     Ok(CalibrationResult::from_measurements(
         grid,
@@ -182,19 +203,23 @@ struct ApexMeasurements {
     mobility_errors_pct: Vec<f32>,
     mobility_samples: Vec<crate::mobility_fit::Sample>,
     rt_residuals_seconds: Vec<f32>,
-    /// The calibrants the ridge kept, with their query windows.
+    /// The calibrants measured, with their query windows.
     accepted: Vec<(FlatIdx, ResolvedRt)>,
     n_off_ridge: usize,
+    /// On the ridge, but more likely noise than real.
+    n_likely_noise: usize,
 }
 
-/// Queries each calibrant the ridge keeps at its apex and records the m/z
-/// and mobility errors there. Without a fitted ridge every calibrant is kept;
-/// with one, a calibrant without a linked RT is not.
+/// Queries each likely real calibrant the ridge keeps at its apex and records the
+/// m/z and mobility errors there. RT residuals cover every calibrant the ridge
+/// keeps. Without a fitted ridge it keeps all; with one, a calibrant without a
+/// linked RT is not kept.
 fn measure_at_apexes<I>(
     scorer: &Scorer<I>,
     library: &ReferenceLibrary,
     grid: &CalibratedGrid,
     picks: &[CalibrantPick],
+    is_likely_real: &dyn Fn(FlatIdx) -> bool,
     query_tolerance: &Tolerance,
 ) -> ApexMeasurements
 where
@@ -213,6 +238,7 @@ where
         rt_residuals_seconds: Vec::with_capacity(picks.len()),
         accepted: Vec::with_capacity(picks.len()),
         n_off_ridge: 0,
+        n_likely_noise: 0,
     };
     for pick in picks {
         let apex_rt = f64::from(pick.apex_rt.0);
@@ -233,6 +259,10 @@ where
         };
         if let Some(residual) = rt_residual {
             out.rt_residuals_seconds.push(residual);
+        }
+        if !is_likely_real(pick.flat) {
+            out.n_likely_noise += 1;
+            continue;
         }
 
         let item = library.item_at(pick.flat);

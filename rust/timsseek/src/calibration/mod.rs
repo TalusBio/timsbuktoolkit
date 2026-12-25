@@ -25,6 +25,7 @@ mod measure;
 mod selection;
 mod top_n;
 
+pub use convergence::CalibrantFit;
 pub use link::RtLink;
 pub use measure::calibrate;
 pub use selection::{
