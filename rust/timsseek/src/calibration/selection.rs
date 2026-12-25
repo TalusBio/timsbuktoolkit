@@ -3,12 +3,14 @@
 
 use std::ops::ControlFlow;
 
-use calibrt::smooth::SmoothCurve;
 use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
 use tracing::warn;
 
-use super::convergence::Convergence;
+use super::convergence::{
+    CalibrantFit,
+    Convergence,
+};
 use super::top_n::{
     CALIBRANT_RT_BANDS,
     CalibrantPick,
@@ -58,8 +60,8 @@ pub struct CalibrantInputs<'a> {
 pub struct Calibrants {
     /// Fold by fold, band by band, each band best first.
     pub picks: Vec<CalibrantPick>,
-    /// The smooth RT curve through `picks`, if they have one.
-    pub curve: Option<SmoothCurve>,
+    /// The smooth RT fit of `picks`, if they have one.
+    pub fit: Option<CalibrantFit>,
     pub timings: PrescoreTimings,
 }
 
@@ -187,7 +189,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         assert!(visited <= total, "visited={visited} total={total}");
         Ok(Calibrants {
             picks: heaps.into_vec(),
-            curve: convergence.and_then(|tracker| tracker.curve()),
+            fit: convergence.and_then(|tracker| tracker.fit()),
             timings,
         })
     }

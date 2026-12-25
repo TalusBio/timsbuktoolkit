@@ -98,7 +98,7 @@ impl SearchSetup<'_> {
         let (
             Calibrants {
                 picks: calibrants,
-                curve,
+                fit,
                 timings: phase1_timings,
             },
             mut calib_dash_state,
@@ -136,7 +136,7 @@ impl SearchSetup<'_> {
             scorer,
             &inputs,
             &calibrants,
-            curve,
+            fit,
             &self.config.analysis.tolerance,
         )
         .with_rt_axis(library.geometry().rt_axis());

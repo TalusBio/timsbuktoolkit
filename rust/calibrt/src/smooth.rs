@@ -31,9 +31,11 @@ const TRIAL_ITERATIONS: usize = 12;
 const FINAL_ITERATIONS: usize = 60;
 const RELATIVE_TOLERANCE: f64 = 1e-3;
 
-/// A calibrant and the score that ranked it.
+/// A calibrant and the score that ranked it. `calibrant` is the caller's handle
+/// to it: the fit only hands it back.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScoredPoint {
+pub struct ScoredPoint<Id> {
+    pub calibrant: Id,
     pub library: f64,
     pub observed: f64,
     pub score: f64,
@@ -81,12 +83,29 @@ impl NodeAxis {
         library >= self.low - margin && library <= self.at(NODES - 1) + margin
     }
 
-    /// The node at or below `library` and the fraction of the way to the next.
-    fn locate(self, library: f64) -> (usize, f64) {
+    fn locate(self, library: f64) -> BetweenNodes {
         let position = ((library - self.low) / self.step).clamp(0.0, (NODES - 1) as f64);
-        let node = (position as usize).min(NODES - 2);
-        (node, position - node as f64)
+        let left_node = (position as usize).min(NODES - 2);
+        BetweenNodes {
+            left_node,
+            fraction_to_right: position - left_node as f64,
+        }
     }
+}
+
+/// Where a library RT falls between two neighboring nodes of the curve.
+///
+/// ```text
+/// node:   7 ─────●─────────────── 8
+///                ▲
+///            library RT
+///
+/// left_node = 7, fraction_to_right = 0.25
+/// ```
+#[derive(Debug, Clone, Copy)]
+struct BetweenNodes {
+    left_node: usize,
+    fraction_to_right: f64,
 }
 
 /// Kernel-weighted calibrants near a node.
@@ -141,7 +160,7 @@ impl SmoothCurve {
 }
 
 #[derive(Debug, Clone)]
-pub struct SmoothFit {
+pub struct SmoothFit<Id> {
     pub axis: NodeAxis,
     /// Observed RT at each node.
     pub curve: [f64; NODES],
@@ -150,10 +169,12 @@ pub struct SmoothFit {
     pub support: [Support; NODES],
     /// Expected number of real calibrants.
     pub real: f64,
+    /// The calibrants more likely real than noise.
+    pub likely_real: Vec<Id>,
     log_likelihood: f64,
 }
 
-impl SmoothFit {
+impl<Id: Copy> SmoothFit<Id> {
     /// The observed RT at `library`; the end values outside the range.
     pub fn at(&self, library: f64) -> f64 {
         interpolate(&self.curve, self.axis.locate(library))
@@ -180,7 +201,7 @@ impl SmoothFit {
     /// the observed-RT span the spread is floored against. `None` with too few
     /// points on `axis`, or no start.
     pub fn new(
-        points: &[ScoredPoint],
+        points: &[ScoredPoint<Id>],
         axis: NodeAxis,
         run_seconds: f64,
         starts: impl Iterator<Item = [f64; NODES]>,
@@ -208,28 +229,30 @@ pub fn sample(curve: &CalibrationCurve, axis: NodeAxis) -> [f64; NODES] {
     })
 }
 
-fn interpolate(curve: &[f64; NODES], (node, fraction): (usize, f64)) -> f64 {
-    curve[node] + fraction * (curve[node + 1] - curve[node])
+fn interpolate(curve: &[f64; NODES], at: BetweenNodes) -> f64 {
+    let (left, right) = (curve[at.left_node], curve[at.left_node + 1]);
+    left + at.fraction_to_right * (right - left)
 }
 
-struct Calibrant {
+struct Calibrant<Id> {
+    id: Id,
     library: f64,
     observed: f64,
-    place: (usize, f64),
+    library_position: BetweenNodes,
     noise_bin: usize,
 }
 
 /// Points on the axis, best local score first.
-struct Calibrants {
-    points: Vec<Calibrant>,
+struct Calibrants<Id> {
+    points: Vec<Calibrant<Id>>,
     axis: NodeAxis,
     noise_bin_seconds: f64,
     spread_floor: f64,
 }
 
-impl Calibrants {
-    fn new(points: &[ScoredPoint], axis: NodeAxis, run_seconds: f64) -> Option<Self> {
-        let mut points: Vec<ScoredPoint> = points
+impl<Id: Copy> Calibrants<Id> {
+    fn new(points: &[ScoredPoint<Id>], axis: NodeAxis, run_seconds: f64) -> Option<Self> {
+        let mut points: Vec<ScoredPoint<Id>> = points
             .iter()
             .filter(|p| axis.covers(p.library))
             .copied()
@@ -260,9 +283,10 @@ impl Calibrants {
         let points = ranked
             .into_iter()
             .map(|(_, _, i)| Calibrant {
+                id: points[i].calibrant,
                 library: points[i].library,
                 observed: points[i].observed,
-                place: axis.locate(points[i].library),
+                library_position: axis.locate(points[i].library),
                 noise_bin: (((points[i].observed - low) / noise_bin_seconds) as usize)
                     .min(NOISE_BINS - 1),
             })
@@ -279,14 +303,19 @@ impl Calibrants {
     fn spread_of_best(&self, curve: &[f64; NODES]) -> f64 {
         let mut errors: Vec<f64> = self.points[..self.points.len().div_ceil(5)]
             .iter()
-            .map(|p| (p.observed - interpolate(curve, p.place)).abs())
+            .map(|p| (p.observed - interpolate(curve, p.library_position)).abs())
             .collect();
         let mid = errors.len() / 2;
         let (_, median, _) = errors.select_nth_unstable_by(mid, f64::total_cmp);
         1.4826 * *median + self.spread_floor
     }
 
-    fn maximize(&self, mut curve: [f64; NODES], mut spread: f64, iterations: usize) -> SmoothFit {
+    fn maximize(
+        &self,
+        mut curve: [f64; NODES],
+        mut spread: f64,
+        iterations: usize,
+    ) -> SmoothFit<Id> {
         let n = self.points.len();
         let mut prior: Vec<f64> = (0..n)
             .map(|i| 0.95 - 0.9 * i as f64 / (n - 1) as f64)
@@ -297,7 +326,7 @@ impl Calibrants {
             let noise = self.noise_density(&real);
             log_likelihood = 0.0;
             for ((p, real), prior) in self.points.iter().zip(&mut real).zip(&prior) {
-                let z = (p.observed - interpolate(&curve, p.place)) / spread;
+                let z = (p.observed - interpolate(&curve, p.library_position)) / spread;
                 let on_curve =
                     prior * (-0.5 * z * z).exp() / (spread * std::f64::consts::TAU.sqrt());
                 let total = on_curve + (1.0 - prior) * noise[p.noise_bin] + 1e-300;
@@ -307,7 +336,7 @@ impl Calibrants {
             curve = self.stiff_curve(&real);
             let (mut squares, mut weight) = (0.0, 1e-300);
             for (p, real) in self.points.iter().zip(&real) {
-                squares += real * (p.observed - interpolate(&curve, p.place)).powi(2);
+                squares += real * (p.observed - interpolate(&curve, p.library_position)).powi(2);
                 weight += real;
             }
             let previous = spread;
@@ -323,6 +352,9 @@ impl Calibrants {
             spread,
             support: self.support(&real),
             real: real.iter().sum(),
+            likely_real: (self.points.iter().zip(&real))
+                .filter_map(|(p, &real)| (real > 0.5).then_some(p.id))
+                .collect(),
             log_likelihood,
         }
     }
@@ -349,7 +381,10 @@ impl Calibrants {
         let mut matrix = [[0.0; 3]; NODES];
         let mut rhs = [0.0; NODES];
         for (p, real) in self.points.iter().zip(real) {
-            let (node, right) = p.place;
+            let BetweenNodes {
+                left_node: node,
+                fraction_to_right: right,
+            } = p.library_position;
             let left = 1.0 - right;
             matrix[node][0] += real * left * left;
             matrix[node + 1][0] += real * right * right;
@@ -442,17 +477,29 @@ mod tests {
 
     /// Real calibrants on `observed = 100 + 5 * library`, plus noise that sits
     /// mid-run whatever its library RT.
-    fn points(real_at: impl Fn(usize) -> f64, n_real: usize, n_noise: usize) -> Vec<ScoredPoint> {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Kind {
+        Real,
+        Noise,
+    }
+
+    fn points(
+        real_at: impl Fn(usize) -> f64,
+        n_real: usize,
+        n_noise: usize,
+    ) -> Vec<ScoredPoint<Kind>> {
         let jitter = |i: usize| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5;
         let real = (0..n_real).map(|i| {
             let library = real_at(i);
             ScoredPoint {
+                calibrant: Kind::Real,
                 library,
                 observed: 100.0 + 5.0 * library + 10.0 * jitter(i),
                 score: 10.0 + jitter(i + 13),
             }
         });
         let noise = (0..n_noise).map(|i| ScoredPoint {
+            calibrant: Kind::Noise,
             library: 100.0 * (jitter(i + 5) + 0.5),
             observed: 350.0 + 200.0 * jitter(i * 31 + 7),
             score: 9.5 + jitter(i + 29),
@@ -460,7 +507,7 @@ mod tests {
         real.chain(noise).collect()
     }
 
-    fn fit(points: &[ScoredPoint]) -> SmoothFit {
+    fn fit(points: &[ScoredPoint<Kind>]) -> SmoothFit<Kind> {
         let axis = NodeAxis::new(0.0, 100.0).unwrap();
         // A flat start: what a path through the noise looks like.
         SmoothFit::new(points, axis, 500.0, std::iter::once([350.0; NODES])).unwrap()
@@ -481,6 +528,9 @@ mod tests {
         }
         assert!(fit.spread < 10.0, "spread={}", fit.spread);
         assert!((fit.real - 600.0).abs() < 120.0, "real={}", fit.real);
+        let kept = |kind| fit.likely_real.iter().filter(|&&k| k == kind).count();
+        let (real, noise) = (kept(Kind::Real), kept(Kind::Noise));
+        assert!(real > 500 && noise < 120, "real={real} noise={noise}");
     }
 
     #[test]

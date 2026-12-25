@@ -1,7 +1,6 @@
 //! Calibration from the selected calibrants: the RT fit, m/z and mobility
 //! errors measured at each calibrant's apex, and the MS2 intensity per count.
 
-use calibrt::smooth::SmoothCurve;
 use timsquery::models::FlatIdx;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
 use timsquery::models::tolerance::RtTolerance;
@@ -19,6 +18,7 @@ use tracing::{
     warn,
 };
 
+use super::convergence::CalibrantFit;
 use super::intensity_scale::measure_ms2_intensity_per_count;
 use super::link::MIN_SHARED_FRAGMENTS;
 use super::selection::CalibrantInputs;
@@ -44,7 +44,7 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs: takes `curve`, else fits a grid path on the linked RTs, measures m/z and mobility errors
+/// RTs: takes `fit`'s curve, else fits a grid path on the linked RTs, measures m/z and mobility errors
 /// at each apex the ridge keeps (every apex without a fit), and the MS2
 /// intensity per count. A failed RT fit keeps the m/z and mobility measurements.
 /// A grid that cannot be built (`grid_size = 0`) gives
@@ -53,13 +53,13 @@ pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
-    curve: Option<SmoothCurve>,
+    fit: Option<CalibrantFit>,
     configured: &Tolerance,
 ) -> CalibrationResult
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    match try_calibrate(scorer, inputs, picks, curve, configured) {
+    match try_calibrate(scorer, inputs, picks, fit, configured) {
         Ok(calibration) => {
             info!("Calibration succeeded");
             calibration
@@ -75,7 +75,7 @@ fn try_calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
-    curve: Option<SmoothCurve>,
+    fit: Option<CalibrantFit>,
     configured: &Tolerance,
 ) -> Result<CalibrationResult, CalibRtError>
 where
@@ -100,9 +100,16 @@ where
         );
         grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
     }
-    if let Some(curve) = curve {
-        grid.adopt(curve)?;
-    }
+    let likely_real = match fit {
+        Some(CalibrantFit { curve, likely_real }) => {
+            grid.adopt(curve)?;
+            Some(likely_real)
+        }
+        None => None,
+    };
+    // Without the smooth fit nothing says which are real, and all are measured.
+    let is_likely_real =
+        |flat: FlatIdx| likely_real.as_ref().is_none_or(|real| real.contains(&flat));
     if let Some(s) = RidgeSummary::of(grid.ridge_widths()) {
         info!(
             "Ridge width: weighted avg {:.1}s across {} columns (min {:.1}s, max {:.1}s)",
@@ -114,7 +121,14 @@ where
         config.calibration_query_rt_window_minutes,
         config.calibration_query_rt_window_minutes,
     )));
-    let measured = measure_at_apexes(scorer, inputs.library, &grid, picks, &query_tolerance);
+    let measured = measure_at_apexes(
+        scorer,
+        inputs.library,
+        &grid,
+        picks,
+        &is_likely_real,
+        &query_tolerance,
+    );
 
     let mut derivation = DerivationParams::default();
     derivation.sigma.mobility = config.mobility_sigma;
@@ -188,12 +202,12 @@ struct ApexMeasurements {
     mobility_errors_pct: Vec<f32>,
     mobility_samples: Vec<crate::mobility_fit::Sample>,
     rt_residuals_seconds: Vec<f32>,
-    /// The calibrants the ridge kept, with their query windows.
+    /// The calibrants kept, with their query windows.
     accepted: Vec<(FlatIdx, ResolvedRt)>,
     n_off_ridge: usize,
 }
 
-/// Queries each calibrant the ridge keeps at its apex and records the m/z
+/// Queries each likely real calibrant the ridge keeps at its apex and records the m/z
 /// and mobility errors there. Without a fitted ridge every calibrant is kept;
 /// with one, a calibrant without a linked RT is not.
 fn measure_at_apexes<I>(
@@ -201,6 +215,7 @@ fn measure_at_apexes<I>(
     library: &ReferenceLibrary,
     grid: &CalibratedGrid,
     picks: &[CalibrantPick],
+    is_likely_real: &dyn Fn(FlatIdx) -> bool,
     query_tolerance: &Tolerance,
 ) -> ApexMeasurements
 where
@@ -237,6 +252,10 @@ where
             (Some(_), None) if !ridge_widths.is_empty() => continue,
             _ => None,
         };
+        if !is_likely_real(pick.flat) {
+            out.n_off_ridge += 1;
+            continue;
+        }
         if let Some(residual) = rt_residual {
             out.rt_residuals_seconds.push(residual);
         }

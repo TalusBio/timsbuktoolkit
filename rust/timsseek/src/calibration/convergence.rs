@@ -1,7 +1,10 @@
 //! The convergence stop: calibrant search ends early once the RT curve is good
 //! and has settled. The tests are [`Settling`]'s; this feeds it the kept picks.
 
-use std::collections::HashMap;
+use std::collections::{
+    HashMap,
+    HashSet,
+};
 
 use calibrt::settle::{
     Settling,
@@ -22,17 +25,26 @@ use super::top_n::{
 use crate::rt_calibration::CalibRtError;
 
 pub(super) struct Convergence {
-    settling: Settling,
+    settling: Settling<FlatIdx>,
     /// The batch each kept calibrant arrived in.
     entered: HashMap<FlatIdx, usize>,
     batch: usize,
 }
 
+/// The smooth RT fit of a search's calibrants.
+pub struct CalibrantFit {
+    pub curve: SmoothCurve,
+    /// The calibrants more likely real than noise. Many others lie within the
+    /// curve's window by chance.
+    pub likely_real: HashSet<FlatIdx>,
+}
+
 /// The picks with a linked RT, as the smooth fit reads them.
-fn scored_points<'a>(picks: impl Iterator<Item = &'a CalibrantPick>) -> Vec<ScoredPoint> {
+fn scored_points<'a>(picks: impl Iterator<Item = &'a CalibrantPick>) -> Vec<ScoredPoint<FlatIdx>> {
     picks
         .filter_map(|pick| {
             Some(ScoredPoint {
+                calibrant: pick.flat,
                 library: pick.linked_rt?,
                 observed: f64::from(pick.apex_rt.0),
                 score: f64::from(pick.rank.get()),
@@ -51,9 +63,13 @@ impl Convergence {
         })
     }
 
-    /// The curve through the calibrants last observed.
-    pub(super) fn curve(&self) -> Option<SmoothCurve> {
-        self.settling.curve()
+    /// The fit of the calibrants last observed.
+    pub(super) fn fit(&self) -> Option<CalibrantFit> {
+        let fit = self.settling.usable()?;
+        Some(CalibrantFit {
+            curve: fit.curve(),
+            likely_real: fit.likely_real.iter().copied().collect(),
+        })
     }
 
     /// Records the calibrants kept after another batch; `true` once the search

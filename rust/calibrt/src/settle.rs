@@ -7,7 +7,6 @@ use crate::smooth::{
     NODES,
     NodeAxis,
     ScoredPoint,
-    SmoothCurve,
     SmoothFit,
     WINDOW_SPREADS,
     sample,
@@ -44,7 +43,7 @@ impl Smoother {
     }
 
     /// Grid paths through the best-scoring calibrants, at several set sizes.
-    fn paths(self, points: &[ScoredPoint]) -> Vec<CalibrationCurve> {
+    fn paths<Id: Copy>(self, points: &[ScoredPoint<Id>]) -> Vec<CalibrationCurve> {
         let mut grid = CalibrationState::deferred(self.bins, self.lookback)
             .expect("`new` built a grid of this shape");
         let mut best_first = points.to_vec();
@@ -61,43 +60,43 @@ impl Smoother {
     }
 }
 
-fn fit_from(
-    points: &[ScoredPoint],
+fn fit_from<Id: Copy>(
+    points: &[ScoredPoint<Id>],
     axis: NodeAxis,
     run_seconds: f64,
     paths: &[CalibrationCurve],
-    previous: Option<&SmoothFit>,
-) -> Option<SmoothFit> {
+    previous: Option<&SmoothFit<Id>>,
+) -> Option<SmoothFit<Id>> {
     let previous = previous.map(|fit| std::array::from_fn(|node| fit.at(axis.at(node))));
     let starts = paths.iter().map(|path| sample(path, axis)).chain(previous);
     SmoothFit::new(points, axis, run_seconds, starts)
 }
 
-fn observed_span(points: &[ScoredPoint]) -> f64 {
+fn observed_span<Id>(points: &[ScoredPoint<Id>]) -> f64 {
     let low = points.iter().map(|p| p.observed).fold(f64::MAX, f64::min);
     let high = points.iter().map(|p| p.observed).fold(f64::MIN, f64::max);
     high - low
 }
 
 /// The union's fit after one batch.
-struct Checkpoint {
+struct Checkpoint<Id> {
     batch: usize,
-    fit: SmoothFit,
+    fit: SmoothFit<Id>,
 }
 
 /// Watches the fit as calibrants arrive.
-pub struct Settling {
+pub struct Settling<Id> {
     smoother: Smoother,
-    halves: [Option<SmoothFit>; 2],
-    history: Vec<Checkpoint>,
+    halves: [Option<SmoothFit<Id>>; 2],
+    history: Vec<Checkpoint<Id>>,
     /// The calibrants last observed.
-    seen: [Vec<ScoredPoint>; 2],
+    seen: [Vec<ScoredPoint<Id>>; 2],
     /// Whether they gave the last fit in `history`.
     fitted: bool,
     passes: u8,
 }
 
-impl Settling {
+impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
     pub fn new(smoother: Smoother) -> Self {
         Self {
             smoother,
@@ -109,15 +108,14 @@ impl Settling {
         }
     }
 
-    pub fn latest(&self) -> Option<&SmoothFit> {
+    pub fn latest(&self) -> Option<&SmoothFit<Id>> {
         self.history.last().map(|checkpoint| &checkpoint.fit)
     }
 
-    /// The latest calibrants' curve. `None` without a fit, or when it does not
-    /// rise.
-    pub fn curve(&self) -> Option<SmoothCurve> {
-        let fit = self.latest().filter(|fit| self.fitted && is_rising(fit))?;
-        Some(fit.curve())
+    /// The latest calibrants' fit, over the two halves chained. `None` without
+    /// one, or when it does not rise.
+    pub fn usable(&self) -> Option<&SmoothFit<Id>> {
+        self.latest().filter(|fit| self.fitted && is_rising(fit))
     }
 
     /// Refits after `batch` on the calibrants kept so far, split into two
@@ -127,14 +125,14 @@ impl Settling {
     pub fn observe(
         &mut self,
         batch: usize,
-        halves: [&[ScoredPoint]; 2],
+        halves: [&[ScoredPoint<Id>]; 2],
         entered: &[usize],
     ) -> bool {
         // The same calibrants give the same fit, which is not another pass.
         if halves == [&self.seen[0][..], &self.seen[1][..]] {
             return false;
         }
-        self.seen = halves.map(<[ScoredPoint]>::to_vec);
+        self.seen = halves.map(<[ScoredPoint<Id>]>::to_vec);
         self.passes = if self.passes_once(batch, halves, entered) {
             self.passes.saturating_add(1)
         } else {
@@ -146,7 +144,7 @@ impl Settling {
     fn passes_once(
         &mut self,
         batch: usize,
-        halves: [&[ScoredPoint]; 2],
+        halves: [&[ScoredPoint<Id>]; 2],
         entered: &[usize],
     ) -> bool {
         self.fitted = false;
@@ -191,7 +189,7 @@ impl Settling {
 
     /// Whether `fit` matches every earlier fit, back to the newest one whose
     /// calibrants have since been mostly replaced.
-    fn outlived_its_calibrants(&self, fit: &SmoothFit, entered: &[usize]) -> bool {
+    fn outlived_its_calibrants(&self, fit: &SmoothFit<Id>, entered: &[usize]) -> bool {
         let replaced = |batch: usize| {
             let newer = entered.iter().filter(|&&entry| entry > batch).count();
             2 * newer >= entered.len()
@@ -206,7 +204,7 @@ impl Settling {
 }
 
 /// Real calibrants outnumber noise on the curve, except at a tenth of the nodes.
-fn is_good(fit: &SmoothFit, run_seconds: f64) -> bool {
+fn is_good<Id: Copy>(fit: &SmoothFit<Id>, run_seconds: f64) -> bool {
     let peak = 1.0 / (fit.spread * std::f64::consts::TAU.sqrt());
     let drowned = fit
         .support
@@ -218,7 +216,7 @@ fn is_good(fit: &SmoothFit, run_seconds: f64) -> bool {
 
 /// Later in the library is later in the run. A curve that is not rising follows
 /// noise there.
-fn is_rising(fit: &SmoothFit) -> bool {
+fn is_rising<Id: Copy>(fit: &SmoothFit<Id>) -> bool {
     fit.curve.windows(2).all(|pair| pair[1] > pair[0])
 }
 
@@ -226,7 +224,7 @@ fn standard_error(spread: f64, near: f64) -> f64 {
     spread / (KERNEL_EFFECTIVE * near.max(1e-3)).sqrt()
 }
 
-fn halves_agree(a: &SmoothFit, b: &SmoothFit, union: &SmoothFit) -> bool {
+fn halves_agree<Id: Copy>(a: &SmoothFit<Id>, b: &SmoothFit<Id>, union: &SmoothFit<Id>) -> bool {
     // Each half holds half the union's calibrants, so the difference of the two
     // has four times the union's variance.
     let curves = (0..NODES).all(|node| {
@@ -240,12 +238,12 @@ fn halves_agree(a: &SmoothFit, b: &SmoothFit, union: &SmoothFit) -> bool {
 /// The union bends more than a half, which has half its calibrants against the
 /// same stiffness, so standard errors do not bound their gap. Another ridge is
 /// outside the window.
-fn is_same_ridge(half: &SmoothFit, union: &SmoothFit) -> bool {
+fn is_same_ridge<Id: Copy>(half: &SmoothFit<Id>, union: &SmoothFit<Id>) -> bool {
     let window = WINDOW_SPREADS * union.spread;
     (0..NODES).all(|node| (half.curve[node] - union.curve[node]).abs() <= window)
 }
 
-fn is_unchanged(fit: &SmoothFit, earlier: &SmoothFit) -> bool {
+fn is_unchanged<Id: Copy>(fit: &SmoothFit<Id>, earlier: &SmoothFit<Id>) -> bool {
     let curves = (0..NODES).all(|node| {
         let library = fit.axis.at(node);
         let error = std::f64::consts::SQRT_2 * standard_error(fit.spread, fit.support[node].real);
@@ -276,9 +274,9 @@ mod tests {
 
     /// Streams batches with `real` calibrants on a line among noise, keeping the
     /// best scores of each half as a search does. The batch that stopped it.
-    fn stop_batch(real: usize) -> (Option<usize>, Settling) {
+    fn stop_batch(real: usize) -> (Option<usize>, Settling<usize>) {
         let mut settling = Settling::new(Smoother::new(100, 30).unwrap());
-        let mut halves: [Vec<(ScoredPoint, usize)>; 2] = [Vec::new(), Vec::new()];
+        let mut halves: [Vec<(ScoredPoint<usize>, usize)>; 2] = [Vec::new(), Vec::new()];
         for batch in 1..=BATCHES {
             for i in 0..400 {
                 let draw = |k: usize| uniform((batch * 400 + i) * 4 + k);
@@ -289,6 +287,7 @@ mod tests {
                     (1000.0 * draw(1), draw(2))
                 };
                 let point = ScoredPoint {
+                    calibrant: batch * 400 + i,
                     library,
                     observed,
                     score,
@@ -332,12 +331,12 @@ mod tests {
     #[test]
     fn only_changed_calibrants_are_another_look() {
         let (_, mut settling) = stop_batch(40);
-        let curve = settling.curve();
+        let curve = settling.usable().map(SmoothFit::curve);
         assert!(curve.is_some());
         let seen = settling.seen.clone();
         assert!(!settling.observe(BATCHES, [&seen[0], &seen[1]], &[BATCHES]));
-        assert_eq!(settling.curve(), curve);
+        assert_eq!(settling.usable().map(SmoothFit::curve), curve);
         assert!(!settling.observe(BATCHES + 1, [&[], &[]], &[]));
-        assert_eq!(settling.curve(), None);
+        assert_eq!(settling.usable().map(SmoothFit::curve), None);
     }
 }
