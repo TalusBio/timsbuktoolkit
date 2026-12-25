@@ -12,7 +12,11 @@ use timscentroid::indexing::{
     IndexedPeakGroup,
     Ms2WindowGroup,
 };
-use timscentroid::rt_mapping::WindowCycleIndex;
+use timscentroid::rt_mapping::{
+    MS1CycleIndex,
+    RTIndex,
+    WindowCycleIndex,
+};
 
 const MAX_SHAPES_PER_GROUP: usize = 8;
 const MAX_SHAPE_VERTICES: usize = 16;
@@ -117,9 +121,42 @@ impl<'a> WindowMap<'a> {
             .filter(move |entry| entry.upper >= lo)
     }
 
-    pub(super) fn static_group(&self, mono_mz: f64) -> Option<u16> {
+    /// The window to read a precursor's fragments from at cycle `apex`, and every
+    /// window it is a rival in. The first is the nearest-centred one acquired in
+    /// that cycle, or the nearest-centred one if none was. Runs that alternate
+    /// between offset window sets add the one acquired a cycle before or after,
+    /// so precursors that peak while either set is acquired are rivals.
+    pub(super) fn static_groups(
+        &self,
+        mono_mz: f64,
+        apex: u32,
+        n_cycles: u32,
+    ) -> Option<(u16, Groups)> {
+        assert!(apex < n_cycles);
+        let nearest_acquired = |cycle: u32| {
+            let cycle = WindowCycleIndex::from(MS1CycleIndex::new(cycle));
+            self.nearest_group(mono_mz, |id| self.peaks(id).has_frame(cycle))
+        };
+        let primary = nearest_acquired(apex).or_else(|| self.nearest_group(mono_mz, |_| true))?;
+        let mut groups = Groups::from_slice(&[primary]);
+        // Both sides, so a dropped scan on one of them does not hide the other set.
+        for cycle in [
+            apex.checked_sub(1),
+            Some(apex + 1).filter(|&c| c < n_cycles),
+        ] {
+            if let Some(id) = cycle.and_then(nearest_acquired)
+                && !groups.contains(&id)
+            {
+                groups.push(id);
+            }
+        }
+        Some((primary, groups))
+    }
+
+    fn nearest_group(&self, mono_mz: f64, eligible: impl Fn(u16) -> bool) -> Option<u16> {
         assert!(!self.mobility);
         self.overlapping((mono_mz, mono_mz))
+            .filter(|entry| eligible(entry.id))
             .min_by(|left, right| {
                 let distance =
                     |entry: &MzEntry| (mono_mz - entry.lower.midpoint(entry.upper)).abs();
