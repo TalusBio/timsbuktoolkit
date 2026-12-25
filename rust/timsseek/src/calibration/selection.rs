@@ -7,7 +7,10 @@ use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
 use tracing::warn;
 
-use super::convergence::Convergence;
+use super::convergence::{
+    CalibrantFit,
+    Convergence,
+};
 use super::top_n::{
     CALIBRANT_RT_BANDS,
     CalibrantPick,
@@ -39,11 +42,6 @@ use crate::utils::maybe_par::BlockWorkers;
 /// Fixed so a run and its calibrant-search history can be reproduced exactly.
 const VISIT_ORDER_SEED: u64 = 0x05EE_D130;
 
-/// How many times more candidates the first pass shortlists than calibration
-/// needs. [`rescore`] ranks the shortlist again inside the measured m/z windows
-/// and keeps the best.
-const SHORTLIST_FACTOR: usize = 4;
-
 /// What calibrant search and calibration read.
 pub struct CalibrantInputs<'a> {
     /// The library calibrant search walks: `--calib-lib`, else the main
@@ -62,9 +60,8 @@ pub struct CalibrantInputs<'a> {
 pub struct Calibrants {
     /// Fold by fold, band by band, each band best first.
     pub picks: Vec<CalibrantPick>,
-    /// The best candidates of the first pass, `picks` among them, to be ranked
-    /// again once the m/z windows are known.
-    pub shortlist: Vec<CalibrantPick>,
+    /// The smooth RT fit of `picks`, if they have one.
+    pub fit: Option<CalibrantFit>,
     pub timings: PrescoreTimings,
 }
 
@@ -133,7 +130,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
 
     /// Scores batch after batch. After each merge `observer` sees the
     /// run-level calibrants and may stop the search; then the convergence
-    /// stop is checked, except after the last batch.
+    /// stop is checked.
     ///
     /// # Errors
     ///
@@ -153,25 +150,21 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         let rt_range = library.rt_range();
         let capacity_per_band = capacity_per_rt_band(inputs.config);
         let acquisition_rt_range = scorer.acquisition_rt_range_seconds();
-        let shortlist_per_band = capacity_per_band * SHORTLIST_FACTOR;
         let mut heaps =
-            StratifiedTopN::for_library(shortlist_per_band, rt_range, acquisition_rt_range)
-                .leading(capacity_per_band);
-        let mut convergence = inputs.link.convergence_rt_range(library).and_then(|range| {
-            Convergence::new(inputs.config, range, acquisition_rt_range)
-                .inspect_err(|error| {
-                    warn!(
-                        ?error,
-                        "could not initialize Phase-1 convergence; running exhaustively"
-                    );
-                })
-                .ok()
-        });
+            StratifiedTopN::for_library(capacity_per_band, rt_range, acquisition_rt_range);
+        let mut convergence = Convergence::new(inputs.config)
+            .inspect_err(|error| {
+                warn!(
+                    ?error,
+                    "could not initialize Phase-1 convergence; running exhaustively"
+                );
+            })
+            .ok();
         let mut batches = CalibrantBatchScorer {
             scorer,
             library,
             bounds: inputs.bounds,
-            capacity_per_band: shortlist_per_band,
+            capacity_per_band,
             library_rt_range: rt_range,
             workers: BlockWorkers::new(),
             dump,
@@ -185,52 +178,21 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             if observer(index, CalibrantView { heaps: &heaps }).is_break() {
                 return Err(Aborted { batch: index });
             }
-            if visited < total
-                && convergence
-                    .as_mut()
-                    .is_some_and(|tracker| tracker.observe(&heaps, visited))
-            {
+            // Observed after the last batch too: its fit is the search's curve.
+            let settled = convergence
+                .as_mut()
+                .is_some_and(|tracker| tracker.observe(&heaps, visited, total));
+            if settled {
                 break;
             }
         }
         assert!(visited <= total, "visited={visited} total={total}");
         Ok(Calibrants {
-            picks: heaps.iter().cloned().collect(),
-            shortlist: heaps.into_vec(),
+            picks: heaps.into_vec(),
+            fit: convergence.and_then(|tracker| tracker.fit()),
             timings,
         })
     }
-}
-
-/// Scores `shortlist` again within `bounds`, narrower than those it was found in, and
-/// keeps the best as calibrant search does: a chance pick that needed the wide
-/// window falls behind.
-pub(super) fn rescore<I: ScorerQueriable>(
-    scorer: &Scorer<I>,
-    inputs: &CalibrantInputs<'_>,
-    shortlist: &[CalibrantPick],
-    bounds: &QueryBounds,
-) -> Vec<CalibrantPick> {
-    let library = inputs.library;
-    let capacity_per_band = capacity_per_rt_band(inputs.config);
-    let flats: Vec<FlatIdx> = shortlist.iter().map(|pick| pick.flat).collect();
-    let scored = CalibrantBatchScorer {
-        scorer,
-        library,
-        bounds,
-        capacity_per_band,
-        library_rt_range: library.rt_range(),
-        workers: BlockWorkers::new(),
-        dump: None,
-    }
-    .score(&flats, &mut PrescoreTimings::default());
-    let mut best = StratifiedTopN::for_library(
-        capacity_per_band,
-        library.rt_range(),
-        scorer.acquisition_rt_range_seconds(),
-    );
-    best.merge_linked(scored, |pick| inputs.link.linked_rt(library, pick));
-    best.into_vec()
 }
 
 fn capacity_per_rt_band(config: &CalibrationConfig) -> usize {

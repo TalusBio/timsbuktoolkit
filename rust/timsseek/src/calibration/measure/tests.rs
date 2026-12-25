@@ -24,10 +24,8 @@ pub(in crate::calibration) struct TestIndex {
         timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex>,
     pub(in crate::calibration) queries: std::sync::Mutex<Vec<(f32, timsquery::PeakTolerance)>>,
     pub(in crate::calibration) mobility_kind: timscentroid::MobilityKind,
-    /// Intensity by fragment m/z, global MS1 cycle and searched tolerance.
-    /// `None` adds nothing.
-    pub(in crate::calibration) fragment_trace:
-        Option<fn(f64, usize, &timsquery::PeakTolerance) -> f32>,
+    /// Intensity by fragment m/z and global MS1 cycle. `None` adds nothing.
+    pub(in crate::calibration) fragment_trace: Option<fn(f64, usize) -> f32>,
 }
 
 impl crate::traits::MappableRTCycles for TestIndex {
@@ -45,7 +43,7 @@ impl timsquery::QueriableData<timsquery::ChromatogramCollector<IonAnnot, f32>> f
     fn add_query(
         &self,
         query: &mut timsquery::ChromatogramCollector<IonAnnot, f32>,
-        tolerance: &timsquery::PeakTolerance,
+        _: &timsquery::PeakTolerance,
     ) {
         let Some(trace) = self.fragment_trace else {
             return;
@@ -54,7 +52,7 @@ impl timsquery::QueriableData<timsquery::ChromatogramCollector<IonAnnot, f32>> f
         let mut fragments_added = 0;
         for ((_, mz), mut chromatogram) in query.iter_mut_fragments() {
             for cycle in offset..offset + chromatogram.len() {
-                let intensity = trace(*mz, cycle, tolerance);
+                let intensity = trace(*mz, cycle);
                 chromatogram.add_at_index(u32::try_from(cycle).unwrap(), intensity);
                 fragments_added += u64::from(intensity > 0.0);
             }
@@ -149,7 +147,7 @@ fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
             ),
             queries: Default::default(),
             mobility_kind: timscentroid::MobilityKind::Absent,
-            fragment_trace: Some(|mz, cycle, _| {
+            fragment_trace: Some(|mz, cycle| {
                 if mz < 325.0 {
                     return 100.0;
                 }
@@ -295,7 +293,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 rt: timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 30_000, 60_000]),
                 queries: Default::default(),
                 mobility_kind,
-                fragment_trace: Some(|_, cycle, _| if cycle == 1 { 100.0 } else { 0.0 }),
+                fragment_trace: None,
             },
             fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
             scoring: crate::scoring::params::ScoringParams::default(),
@@ -324,7 +322,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             &scorer,
             &inputs,
             &[pick(library_rt.map(f64::from))],
-            &[pick(library_rt.map(f64::from))],
+            None,
             &configured,
         );
         assert!(!calibration.has_rt_calibration());
@@ -342,8 +340,8 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             assert_eq!(&calibration.peak_tolerance().mobility, &configured.mobility);
         }
         let queries = scorer.index.queries.lock().unwrap();
-        // The m/z errors are observed within the configured tolerance, the rest
-        // within the windows read from them, here the fallback.
+        // The first query measures m/z errors at the configured tolerance. They
+        // are too few for a fit, so the second uses the m/z fallback.
         let narrowed = crate::rt_calibration::unobserved_mz(&configured, config.fallback_mz_ppm);
         assert_eq!(
             *queries,
@@ -363,7 +361,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 ..inputs
             },
             &[pick(None)],
-            &[pick(None)],
+            None,
             &configured,
         );
         assert_eq!(calibration.errors().ms1_mz_ppm.n, 6);
@@ -378,49 +376,6 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             assert_eq!(scorer.index.queries.lock().unwrap().len(), 4);
         }
     }
-}
-
-/// A candidate whose peaks lie outside the observed m/z windows ranks high in
-/// the wide search only, and is not a calibrant for the other fits.
-#[test]
-fn rescoring_drops_a_candidate_that_needs_the_wide_window() {
-    use timsquery::models::tolerance::MzTolerance;
-
-    use crate::traits::MappableRTCycles;
-
-    let (library, mut scorer) = flat_and_spike_candidates();
-    scorer.index.fragment_trace = Some(|mz, cycle, tolerance| {
-        let in_reach =
-            mz < 325.0 || matches!(tolerance.ms2, MzTolerance::Ppm((low, _)) if low > 20.0);
-        if in_reach && cycle == 10 { 150.0 } else { 0.0 }
-    });
-    let within = |ppm| {
-        let tolerance = timsquery::Tolerance {
-            ms2: MzTolerance::Ppm((ppm, ppm)),
-            ..Default::default()
-        };
-        QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping())
-    };
-    let (wide, observed) = (within(50.0), within(10.0));
-    let config = CalibrationConfig::default();
-    let link = RtLink::identity();
-    let inputs = CalibrantInputs {
-        library: &library,
-        link: &link,
-        config: &config,
-        bounds: &wide,
-        batch_size: 2,
-    };
-    let found = CalibrantSearch::new(&scorer, &inputs, None)
-        .run(&mut |_, _| ControlFlow::Continue(()))
-        .unwrap();
-    assert_eq!(found.shortlist.len(), 2);
-
-    let kept = rescore(&scorer, &inputs, &found.shortlist, &observed);
-    let real = library.geometry().flats().next().unwrap();
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].flat, real);
-    assert_eq!(kept[0].linked_rt, Some(10.0));
 }
 
 /// The observer sees the merged calibrants after every batch, and the

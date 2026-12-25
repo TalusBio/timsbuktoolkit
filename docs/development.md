@@ -54,7 +54,8 @@ setup and read by the Parquet writer, the rescorer and the rescore dashboard;
 shadows; Parquet),
 `calibration` (calibrant selection: `CalibrantSearch` walks the library in
 batches into stratified top-N sets, links each pick to the main library's RT axis
-through `RtLink`, stops on convergence and reports each batch to an
+through `RtLink`, stops once `calibrt::settle` finds the RT curve good and
+settled, and reports each batch to an
 observer; `calibrate` turns the picks into a `CalibrationResult`, falling
 back to broad bounds),
 `rt_calibration` (`CalibrationResult`: measured `QueryBounds` plus
@@ -92,27 +93,29 @@ when decoys are available. RT, m/z and mobility calibrate independently. Without
 an RT fit, score-selected apexes still supply m/z and mobility measurements,
 without ridge filtering. RT-free prescoring retains bounded candidates across
 observed RT bands. Mobility calibration requires a searchable run axis; FAIMS and
-absent mobility do not contribute sentinel measurements. RT and mobility without
-measurements keep their configured tolerance in primary and secondary
-extraction. A failed RT fit never reinterprets an index
+absent mobility do not contribute sentinel measurements. Without measurements,
+mobility keeps its configured tolerance in primary and secondary extraction. A
+failed RT fit never reinterprets an index
 as seconds; initial extraction searches unrestricted RT. Secondary queries still
 center on detected apex RT and observed mobility.
 
 Results format 6 removes the unused competition-group margin columns. Format 5
 added `library_rt_axis` Parquet metadata. Unavailable library
 RT, calibrated RT and RT residuals are NaN; observed apex RT remains seconds.
-Calibration format v7 adds a required top-level `mobility` key to v6.
+Calibration format v8 adds `smooth` to the snapshot: the curve and spread of
+[`calibrt::smooth`](../rust/calibrt/src/smooth.rs), or `null` when the grid path is
+the fit. Format v7 added a required top-level `mobility` key to v6.
 It is `null` when no mobility observations were collected. Otherwise it
 holds `samples` (precursor m/z, charge and nullable MS1 and MS2 centroids)
 and `fit` (nullable when fitting fails). The [mobility model](../rust/timsseek/src/mobility_fit.rs)
 defines the coefficient order, charge counts and log half-width curve.
 The run-wide fallback remains in `residuals.tolerance.mobility`.
 
-Both versions record separate MS1 and MS2 m/z tolerances, per-level
+Every version records separate MS1 and MS2 m/z tolerances, per-level
 peak-error distributions, Gaussian + uniform fit diagnostics, and a required
 `fit` record (below). [`ObservedMz`](../rust/timsseek/src/rt_calibration.rs)
-reads the m/z windows from those errors and defines what happens when it
-cannot. The file records the input library axis and effective tolerance
+sets the m/z windows from those errors, or from a fallback when they show no
+clear peak. The file records the input library axis and effective tolerance
 enums. An empty RT snapshot means no RT fit, and residuals can still contain
 m/z and mobility calibration.
 
@@ -121,17 +124,19 @@ builds a `timsseek::rt_calibration::CalibrationRecord` around the fitted state
 and records `state.snapshot()` and the state's own fit; nothing refits on
 write. The snapshot holds the points, `grid_size`, `lookback` and the grid's
 `x_range` and `y_range`, so `CalibrationState::from_snapshot` rebuilds the same
-grid even when it was fit on bounds wider than its points. A reader gets
+grid even when it was fit on bounds wider than its points. A smooth curve is
+stored, not refit. A reader gets
 `SavedCalibration`. The `calibration_file` module keeps the versioned
 top-level layout private: a reader takes the `version` key first, parses the
 body with that version's struct, and converts it into `SavedCalibration`.
-Readers accept v6 and v7. A v6 file has no mobility record. An unsupported
+Readers accept v6, v7 and v8. A v6 file has no mobility record. An unsupported
 or missing version or a mismatched body returns a typed
-`CalibrationFileError`. Writers always emit v7. The nested blocks
+`CalibrationFileError`. Writers always emit v8. The nested blocks
 serialize through the in-memory types' own serde, so changing one of those types
 changes the file. A golden test in `calibration_file` pins the layout. The
 top level, the snapshot and the residual structs reject unknown keys and
-require every key (nullable ones are written as `null`); the tolerance block
+require every key (nullable ones are written as `null`), except the snapshot's
+`smooth`, which older files lack; the tolerance block
 uses `timsquery::Tolerance`'s deserializer, which also accepts its aliases. The
 viewer's unversioned session store embeds a snapshot too; one it cannot read
 drops the restored calibration with a warning, not the session.
@@ -141,8 +146,8 @@ skips its value.
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
-`on_ridge` holds one flag per `calibration.points` entry (the predicate Phase 2
-drops calibrants by). When the state holds no curve (for example
+`on_ridge` holds one flag per `calibration.points` entry (is it inside the
+RT window; Phase 2 also drops those the RT fit finds more likely noise). When the state holds no curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit
 `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are
@@ -242,7 +247,7 @@ Not shown by `--help`. Read directly via `std::env::var` / `var_os`.
 
 | Env var | Binaries | Default | Purpose |
 |---------|----------|---------|---------|
-| `RUST_LOG` | all | `info` (where defaulted) | `tracing-subscriber` EnvFilter. Examples: `RUST_LOG=debug`, `RUST_LOG=timsseek=trace,timscentroid=debug`. |
+| `RUST_LOG` | all | `info` (where defaulted) | `tracing-subscriber` EnvFilter. Examples: `RUST_LOG=debug`, `RUST_LOG=timsseek=trace,timscentroid=debug`. `RUST_LOG=info,timsseek::calibration=debug` logs what the calibrant search's stopping rule reads after each batch (`calibrt::settle::Look`). |
 | `BUCKET_SIZE` | `timsseek` | `256` | Overrides peak-index rebucket size after load. Raw `.d` files ship with `bucket_size=4096`, too large for tight mz tolerances. Lower → faster Phase 1/3 (~−24% wall at 256). For perf experiments. |
 | `TIMSCENTROID_WORKER_THREADS` | any using `timscentroid` (`timsseek`, `timsquery_cli`, `timsquery_viewer`) | `8` | Tokio runtime worker threads for cloud (`object_store` / S3) reads. Bump for higher remote concurrency. |
 | `TIMSSEEK_RESCORE_DASHBOARD` | `timsseek`, built with `--features dashboard` | unset (off) | Any value but `0`/`false` opens the rescore dashboard TUI after the Phase 6 write; without `--features dashboard` the check is compiled out entirely. Warns and skips when stdout is not a terminal. Invocation: `cargo run -r --bin timsseek --features dashboard -- ...`. |

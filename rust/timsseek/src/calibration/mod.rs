@@ -14,10 +14,10 @@
 //! that linked RT. After each batch a borrowed observer sees the set and may
 //! abort; then the convergence stop is checked. Selection is decoy-blind.
 //!
-//! [`calibrate`] reads the m/z windows from the calibrants' errors, rescores a
-//! longer shortlist of candidates within them, and from the best of those fits the RT
-//! curve on the linked RTs and measures mobility errors and MS2 intensity per
-//! count, returning a [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
+//! [`calibrate`] fits the RT curve on the linked RTs and sets the m/z windows
+//! from the m/z errors at the calibrant apexes. Within those windows it then
+//! measures mobility errors and MS2 intensity per count, and returns a
+//! [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
 
 mod convergence;
 mod intensity_scale;
@@ -26,6 +26,7 @@ mod measure;
 mod selection;
 mod top_n;
 
+pub use convergence::CalibrantFit;
 pub use link::RtLink;
 pub use measure::calibrate;
 pub use selection::{
@@ -45,10 +46,10 @@ pub(crate) use top_n::CalibrantSplitHasher;
 pub struct CalibrationConfig {
     pub n_calibrants: usize,
     pub grid_size: usize,
-    /// Accepted for older configs. The m/z window is read from the errors.
+    /// Unused. Kept so that older configs still parse.
     pub mz_sigma: f32,
-    /// m/z extraction half-width, in ppm, of an MS level whose error
-    /// distribution cannot be observed.
+    /// Half-width in ppm of the m/z window of an MS level whose errors show no
+    /// clear peak.
     #[serde(default = "default_fallback_mz_ppm")]
     pub fallback_mz_ppm: f64,
     pub mobility_sigma: f32,

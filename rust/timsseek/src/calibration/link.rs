@@ -28,11 +28,7 @@ type Buckets = HashMap<(i64, u8), Vec<(f32, Vec<i64>)>>;
 
 enum Link {
     Identity,
-    Main {
-        buckets: Buckets,
-        /// The main library's RT range: the domain convergence samples.
-        rt_range: Option<(f32, f32)>,
-    },
+    Main { buckets: Buckets },
 }
 
 impl RtLink {
@@ -58,10 +54,7 @@ impl RtLink {
             "Built precursor+fragment lookup with {} unique (mz, charge) buckets from main speclib",
             buckets.len()
         );
-        Self(Link::Main {
-            buckets,
-            rt_range: main.rt_range(),
-        })
+        Self(Link::Main { buckets })
     }
 
     /// The main-library RT of `pick`, a slot of `library` (the library
@@ -86,15 +79,6 @@ impl RtLink {
             })
             .min_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)))
             .map(|(_, rt)| f64::from(rt))
-    }
-
-    /// The library-RT range convergence samples its curves over: the main
-    /// library's under `--calib-lib`, else `library`'s own.
-    pub(crate) fn convergence_rt_range(&self, library: &ReferenceLibrary) -> Option<(f32, f32)> {
-        match &self.0 {
-            Link::Identity => library.rt_range(),
-            Link::Main { rt_range, .. } => *rt_range,
-        }
     }
 
     /// Whether calibrants are matched against a non-empty main library, so a
@@ -149,7 +133,6 @@ pub(crate) mod tests {
     pub(crate) fn empty_main_link() -> RtLink {
         RtLink(Link::Main {
             buckets: HashMap::new(),
-            rt_range: None,
         })
     }
 
@@ -190,10 +173,7 @@ pub(crate) mod tests {
             (50000, 2),
             vec![(0.0, fingerprint.clone()), (-20.0, fingerprint)],
         );
-        let link = RtLink(Link::Main {
-            buckets,
-            rt_range: None,
-        });
+        let link = RtLink(Link::Main { buckets });
         let pick = CalibrantPick {
             flat: calibration.geometry().flats().next().unwrap(),
             library_rt: LibraryRT(9000.0),

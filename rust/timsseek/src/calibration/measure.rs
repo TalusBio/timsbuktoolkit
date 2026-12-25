@@ -18,12 +18,10 @@ use tracing::{
     warn,
 };
 
+use super::convergence::CalibrantFit;
 use super::intensity_scale::measure_ms2_intensity_per_count;
 use super::link::MIN_SHARED_FRAGMENTS;
-use super::selection::{
-    CalibrantInputs,
-    rescore,
-};
+use super::selection::CalibrantInputs;
 use super::top_n::CalibrantPick;
 use crate::data_sources::reference_library::ReferenceLibrary;
 use crate::mobility_fit::FragmentConsensus;
@@ -40,7 +38,6 @@ use crate::rt_calibration::{
     ridge_placement,
     unobserved_mz,
 };
-use crate::scoring::QueryBounds;
 use crate::scoring::offsets::MzMobilityOffsets;
 use crate::scoring::pipeline::Scorer;
 use crate::{
@@ -49,27 +46,25 @@ use crate::{
 };
 
 /// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs, and the longer `shortlist` they come from.
-///
-/// `picks` were found within `configured` and give the m/z windows; their
-/// chance picks are the background those are read against. `shortlist` is then
-/// rescored within the windows and its best give the rest: the RT curve on the
-/// linked RTs, the mobility errors at each apex the ridge keeps (every apex
-/// without a fit), and the MS2 intensity per count. A failed RT fit keeps the
-/// m/z and mobility measurements.
-/// A grid that cannot be built (`grid_size = 0`) gives
-/// [`CalibrationResult::fallback`] over `configured`.
+/// RTs. Takes `fit`'s curve, else fits a grid path on the linked RTs, then
+/// measures twice at the apexes the ridge keeps (every apex without a fit):
+/// first the m/z errors of all of them within `configured`, which set the m/z
+/// windows, then mobility errors and MS2 intensity per count of the likely real
+/// ones within those windows. A failed RT fit keeps the m/z and mobility
+/// measurements. A grid that cannot be built (`grid_size = 0`) gives
+/// [`CalibrationResult::fallback`] over `configured` with the fallback m/z
+/// windows.
 pub fn calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
-    shortlist: &[CalibrantPick],
+    fit: Option<CalibrantFit>,
     configured: &Tolerance,
 ) -> CalibrationResult
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    match try_calibrate(scorer, inputs, picks, shortlist, configured) {
+    match try_calibrate(scorer, inputs, picks, fit, configured) {
         Ok(calibration) => {
             info!("Calibration succeeded");
             calibration
@@ -88,77 +83,12 @@ fn try_calibrate<I>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     picks: &[CalibrantPick],
-    shortlist: &[CalibrantPick],
+    fit: Option<CalibrantFit>,
     configured: &Tolerance,
 ) -> Result<CalibrationResult, CalibRtError>
 where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
-    let config = inputs.config;
-    let grid = fit_rt(inputs, picks)?;
-    let query_tolerance = configured.clone().with_rt_tolerance(RtTolerance::Minutes((
-        config.calibration_query_rt_window_minutes,
-        config.calibration_query_rt_window_minutes,
-    )));
-    // `configured` is wide enough to show the whole m/z error distribution.
-    // Everything else is measured inside the windows read from it.
-    let searched = measure_at_apexes(scorer, inputs.library, &grid, picks, &query_tolerance);
-    let mz = ObservedMz::from_samples(
-        searched.mz_samples.samples(),
-        configured,
-        config.fallback_mz_ppm,
-    );
-    let query_tolerance = mz.narrow(&query_tolerance);
-    let bounds = QueryBounds::broad(&query_tolerance, scorer.index.ms1_cycle_mapping());
-    let picks = rescore(scorer, inputs, shortlist, &bounds);
-    let grid = fit_rt(inputs, &picks)?;
-    let measured = measure_at_apexes(scorer, inputs.library, &grid, &picks, &query_tolerance);
-
-    let mut derivation = DerivationParams::default();
-    derivation.sigma.mobility = config.mobility_sigma;
-    derivation.sigma.rt = config.rt_sigma_factor;
-    derivation.floors.rt_minutes = config.min_rt_tolerance_minutes;
-
-    let peak_tolerance = query_tolerance.peak_tolerance();
-    let [ms1_samples, ms2_samples] = searched.mz_samples.samples();
-    let ms2_intensity_per_count = measure_ms2_intensity_per_count(
-        &scorer.index,
-        inputs.library,
-        &measured.accepted,
-        &peak_tolerance,
-    );
-    info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}",
-        ms1_samples.len(),
-        ms2_samples.len(),
-        measured
-            .mobility_samples
-            .iter()
-            .filter(|sample| sample.ms2.is_some())
-            .count(),
-        measured.mobility_errors_pct.len(),
-        measured.rt_residuals_seconds.len(),
-        measured.n_off_ridge,
-    );
-    Ok(CalibrationResult::from_measurements(
-        grid,
-        configured,
-        scorer.index.ms1_cycle_mapping(),
-        mz,
-        ErrorStats::from_slice(&measured.mobility_errors_pct),
-        ErrorStats::from_slice(&measured.rt_residuals_seconds),
-        derivation,
-        ms2_intensity_per_count,
-    )
-    .with_ms2_mobility(measured.mobility_samples, config.mobility_sigma))
-}
-
-/// The RT curve through the linked RTs of `picks`; without a curve when they do
-/// not support one.
-fn fit_rt(
-    inputs: &CalibrantInputs<'_>,
-    picks: &[CalibrantPick],
-) -> Result<CalibratedGrid, CalibRtError> {
     let config = inputs.config;
     // The curve's x-axis is each calibrant's linked RT, the axis the ridge
     // filter and the residuals below read too.
@@ -178,13 +108,92 @@ fn fit_rt(
         );
         grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
     }
+    let likely_real = match fit {
+        Some(CalibrantFit { curve, likely_real }) => {
+            grid.adopt(curve)?;
+            Some(likely_real)
+        }
+        None => None,
+    };
+    // Without the smooth fit nothing says which are real, and all are measured.
+    let is_likely_real =
+        |flat: FlatIdx| likely_real.as_ref().is_none_or(|real| real.contains(&flat));
     if let Some(s) = RidgeSummary::of(grid.ridge_widths()) {
         info!(
             "Ridge width: weighted avg {:.1}s across {} columns (min {:.1}s, max {:.1}s)",
             s.weighted_half_width, s.n_columns, s.min_half_width, s.max_half_width,
         );
     }
-    Ok(grid)
+
+    let query_tolerance = configured.clone().with_rt_tolerance(RtTolerance::Minutes((
+        config.calibration_query_rt_window_minutes,
+        config.calibration_query_rt_window_minutes,
+    )));
+    // Set the m/z windows from every pick on the ridge, searched at the wide
+    // first-pass tolerance. Chance matches are needed here: they show where the
+    // real ones stop.
+    let searched = measure_at_apexes(
+        scorer,
+        inputs.library,
+        &grid,
+        picks,
+        &|_| true,
+        &query_tolerance,
+    );
+    let mz = ObservedMz::from_samples(
+        searched.mz_samples.samples(),
+        configured,
+        config.fallback_mz_ppm,
+    );
+    // Measure mobility and intensity within those windows, on the likely real picks.
+    let query_tolerance = mz.narrow(&query_tolerance);
+    let measured = measure_at_apexes(
+        scorer,
+        inputs.library,
+        &grid,
+        picks,
+        &is_likely_real,
+        &query_tolerance,
+    );
+
+    let mut derivation = DerivationParams::default();
+    derivation.sigma.mobility = config.mobility_sigma;
+    derivation.sigma.rt = config.rt_sigma_factor;
+    derivation.floors.rt_minutes = config.min_rt_tolerance_minutes;
+
+    let peak_tolerance = query_tolerance.peak_tolerance();
+    let [n_ms1_mz, n_ms2_mz] = searched.mz_samples.samples().map(<[f32]>::len);
+    let ms2_intensity_per_count = measure_ms2_intensity_per_count(
+        &scorer.index,
+        inputs.library,
+        &measured.accepted,
+        &peak_tolerance,
+    );
+    info!(
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}, likely noise={}",
+        n_ms1_mz,
+        n_ms2_mz,
+        measured
+            .mobility_samples
+            .iter()
+            .filter(|sample| sample.ms2.is_some())
+            .count(),
+        measured.mobility_errors_pct.len(),
+        measured.rt_residuals_seconds.len(),
+        measured.n_off_ridge,
+        measured.n_likely_noise,
+    );
+    Ok(CalibrationResult::from_measurements(
+        grid,
+        configured,
+        scorer.index.ms1_cycle_mapping(),
+        mz,
+        ErrorStats::from_slice(&measured.mobility_errors_pct),
+        ErrorStats::from_slice(&measured.rt_residuals_seconds),
+        derivation,
+        ms2_intensity_per_count,
+    )
+    .with_ms2_mobility(measured.mobility_samples, config.mobility_sigma))
 }
 
 fn report_match_rate(matched: usize, total: usize) {
@@ -220,19 +229,23 @@ struct ApexMeasurements {
     mobility_errors_pct: Vec<f32>,
     mobility_samples: Vec<crate::mobility_fit::Sample>,
     rt_residuals_seconds: Vec<f32>,
-    /// The calibrants the ridge kept, with their query windows.
+    /// The calibrants measured, with their query windows.
     accepted: Vec<(FlatIdx, ResolvedRt)>,
     n_off_ridge: usize,
+    /// On the ridge, but more likely noise than real.
+    n_likely_noise: usize,
 }
 
-/// Queries each calibrant the ridge keeps at its apex and records the m/z
-/// and mobility errors there. Without a fitted ridge every calibrant is kept;
-/// with one, a calibrant without a linked RT is not.
+/// Queries each likely real calibrant the ridge keeps at its apex and records the
+/// m/z and mobility errors there. RT residuals cover every calibrant the ridge
+/// keeps. Without a fitted ridge it keeps all; with one, a calibrant without a
+/// linked RT is not kept.
 fn measure_at_apexes<I>(
     scorer: &Scorer<I>,
     library: &ReferenceLibrary,
     grid: &CalibratedGrid,
     picks: &[CalibrantPick],
+    is_likely_real: &dyn Fn(FlatIdx) -> bool,
     query_tolerance: &Tolerance,
 ) -> ApexMeasurements
 where
@@ -251,6 +264,7 @@ where
         rt_residuals_seconds: Vec::with_capacity(picks.len()),
         accepted: Vec::with_capacity(picks.len()),
         n_off_ridge: 0,
+        n_likely_noise: 0,
     };
     for pick in picks {
         let apex_rt = f64::from(pick.apex_rt.0);
@@ -271,6 +285,10 @@ where
         };
         if let Some(residual) = rt_residual {
             out.rt_residuals_seconds.push(residual);
+        }
+        if !is_likely_real(pick.flat) {
+            out.n_likely_noise += 1;
+            continue;
         }
 
         let item = library.item_at(pick.flat);

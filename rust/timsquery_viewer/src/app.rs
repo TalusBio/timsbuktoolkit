@@ -1764,6 +1764,7 @@ mod tests {
             x_range: (-5.0, 105.0),
             y_range: (25.0, 185.0),
             lookback: 3,
+            smooth: None,
         };
         let session = Session {
             calibration_snapshot: Some(snapshot.clone()),

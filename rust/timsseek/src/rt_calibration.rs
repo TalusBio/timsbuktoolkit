@@ -234,8 +234,8 @@ fn mad_symmetric_bounds(stats: &ErrorStats, n_sigma: f32, min_val: f32) -> (f32,
     (left, right)
 }
 
-/// The m/z errors a calibrant search observed at each MS level, and the
-/// extraction windows read from them.
+/// The m/z errors measured at each MS level and the extraction windows set
+/// from them.
 #[derive(Debug, Clone)]
 pub struct ObservedMz {
     ms1: MzTolerance,
@@ -246,9 +246,9 @@ pub struct ObservedMz {
 }
 
 impl ObservedMz {
-    /// Reads each level's window from errors sampled within `searched`. A level
-    /// whose error distribution does not show extracts within `fallback_ppm`,
-    /// or `searched` where that is narrower.
+    /// Sets each level's window from errors measured within `searched`. A level
+    /// whose errors show no clear peak gets ± `fallback_ppm`, or `searched` if
+    /// that is narrower.
     pub(crate) fn from_samples(
         [ms1_samples, ms2_samples]: [&[f32]; 2],
         searched: &Tolerance,
@@ -275,7 +275,7 @@ impl ObservedMz {
         }
     }
 
-    /// `searched` with its m/z windows replaced by the observed ones.
+    /// Replaces the m/z windows of `searched` with the ones set here.
     #[must_use]
     pub fn narrow(&self, searched: &Tolerance) -> Tolerance {
         Tolerance {
@@ -286,8 +286,8 @@ impl ObservedMz {
     }
 }
 
-/// `searched` for a run whose m/z errors are not measured: each ppm level at
-/// `fallback_ppm`, or as searched where that is narrower.
+/// Limits the ppm windows of `searched` to ± `fallback_ppm`, for runs whose m/z
+/// errors were not measured.
 #[must_use]
 pub fn unobserved_mz(searched: &Tolerance, fallback_ppm: f64) -> Tolerance {
     Tolerance {
@@ -302,7 +302,7 @@ fn unobserved_level(searched: MzTolerance, fallback_ppm: f64) -> MzTolerance {
         return searched;
     };
     let (narrow_left, narrow_right) = (left.min(fallback_ppm), right.min(fallback_ppm));
-    // A window searched entirely to one side of zero can lie outside the fallback.
+    // A window entirely on one side of zero may not overlap the fallback.
     if narrow_left + narrow_right <= 0.0 {
         return searched;
     }
@@ -357,17 +357,18 @@ fn mz_window(
     (MzTolerance::Ppm(bounds), outcome)
 }
 
-/// The window around `center` in which a peak is more likely matched than
-/// there by chance, as the distances below and above zero that
-/// [`MzTolerance::Ppm`] takes.
+/// Finds the window around `center` where an error more likely comes from a
+/// real match than from a chance one. Returns it as `(-lower, upper)`, the form
+/// [`MzTolerance::Ppm`] takes; one of them is negative if zero is outside.
 ///
-/// Bins the errors searched in `(lo, hi)` and walks out from `center` while a
-/// bin holds twice the background or more, which is where matched and chance
-/// peaks are equally common. The background is the mean of the bins furthest
-/// from `center`. `None` when `center` itself does not stand out.
+/// The errors in `(lo, hi)` are binned, and the mean of the bins furthest from
+/// `center` is the chance level. The window extends from `center` while the
+/// smoothed count stays at or above twice that level, where real and chance
+/// matches are equally common. Returns `None` if `center` is already below it.
 fn signal_window(errors: &[f32], (lo, hi): (f64, f64), center: f64) -> Option<(f64, f64)> {
     const MIN_BINS: usize = 20;
-    /// Bins further from the center than this share of the half-width.
+    /// Bins further from `center` than this fraction of the half-width set the
+    /// chance level.
     const BACKGROUND_FROM: f64 = 0.7;
     assert!(lo < hi && (lo..=hi).contains(&center));
     let n_bins = ((hi - lo).round() as usize).max(MIN_BINS);
@@ -383,7 +384,7 @@ fn signal_window(errors: &[f32], (lo, hi): (f64, f64), center: f64) -> Option<(f
         .filter(|&bin| (lo + (bin as f64 + 0.5) * bin_width - center).abs() > background_from)
         .map(|bin| counts[bin])
         .collect();
-    // The far side always reaches the full half-width.
+    // `center` is inside the window, so one side always extends this far.
     assert!(!outer.is_empty());
     let background = f64::from(outer.iter().sum::<u32>()) / outer.len() as f64;
 
@@ -415,7 +416,7 @@ fn warn_mz_fallback(
         ?reason,
         n,
         ?tolerance,
-        "m/z error distribution not observed, extracting within a fixed tolerance: {cause}\n{}",
+        "no m/z window could be set from the errors, using a fixed one: {cause}\n{}",
         histogram.sketch()
     );
 }
@@ -711,7 +712,7 @@ impl CalibrationResult {
         self.scoring.bounds.rt_curve().is_some()
     }
 
-    /// RT and mobility without measurements retain their configured windows.
+    /// Mobility keeps its configured window when not measured.
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn from_measurements(
         state: CalibratedGrid,
@@ -967,7 +968,7 @@ mod tests {
             );
             let primary = bounds.peak();
             assert_eq!(primary.quad, configured.quad);
-            // The fallback never widens what was searched.
+            // The fallback is 18 ppm, so it only narrows MS2.
             assert_eq!(primary.ms1 != MzTolerance::Ppm((15.0, 15.0)), ms1);
             assert_eq!(primary.ms2 != MzTolerance::Ppm((18.0, 18.0)), ms2);
             if mob {
@@ -1046,8 +1047,8 @@ mod tests {
         assert_eq!(rows[6], "   -2 to +2 ppm");
     }
 
-    /// Errors on a grid: `background` per ppm over the searched window, plus
-    /// `peak` more per ppm in `[from, to)`.
+    /// `background` errors in every 1 ppm bin of `[lo, hi)`, plus `peak` more in
+    /// each bin of `[from, to)`.
     fn stepped_errors(
         (lo, hi): (i32, i32),
         background: usize,
@@ -1066,7 +1067,7 @@ mod tests {
     fn the_signal_window_ends_where_the_background_begins() {
         let errors = stepped_errors((-50, 50), 10, 200, (-8, 20));
         let (left, right) = signal_window(&errors, (-50.0, 50.0), 4.0).unwrap();
-        // Smoothing over three bins can carry each edge one bin outward.
+        // Smoothing over three bins can move each edge out by one bin.
         assert!((8.0..=9.0).contains(&left), "left={left}");
         assert!((20.0..=21.0).contains(&right), "right={right}");
     }
@@ -1084,7 +1085,7 @@ mod tests {
         let flat = stepped_errors((-50, 50), 10, 0, (0, 0));
         assert_eq!(signal_window(&flat, (-50.0, 50.0), 0.0), None);
         assert_eq!(signal_window(&[], (-50.0, 50.0), 0.0), None);
-        // Below twice the background, more matches are chance than not.
+        // This peak is below twice the background.
         let faint = stepped_errors((-50, 50), 10, 8, (-5, 5));
         assert_eq!(signal_window(&faint, (-50.0, 50.0), 0.0), None);
     }
@@ -1225,7 +1226,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(json["version"], "v7");
+        assert_eq!(json["version"], "v8");
         let model = &json["mobility"];
         assert_eq!(model["fit"]["counts"], serde_json::json!({"2":64, "3":64}));
         assert_eq!(model["samples"].as_array().unwrap().len(), 128);
@@ -1351,18 +1352,19 @@ mod tests {
         assert_eq!(written["fit"], serde_json::json!({"status": "no_curve"}));
     }
 
-    /// A named edit of a written v7 file.
+    /// A named edit of a written file.
     type Edit = (&'static str, fn(&mut serde_json::Value));
 
-    /// v7 residuals require every key and refuse keys v7 does not define,
+    /// Residuals require every key and refuse keys the format does not define,
     /// including v4's `errors.mz_ppm`. The tolerance block goes through
     /// `timsquery::Tolerance`'s own, more lenient, deserializer.
     #[test]
     fn v7_residuals_require_every_key_and_refuse_unknown_ones() {
         let dir = save_fixture(&sample_calibration());
         let path = dir.path().join("calibration.json");
-        let v7: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert!(SavedCalibration::from_json_str(&v7.to_string()).is_ok());
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(SavedCalibration::from_json_str(&written.to_string()).is_ok());
 
         let edits: [Edit; 5] = [
             ("v4 mz_ppm errors", |json| {
@@ -1390,7 +1392,7 @@ mod tests {
             }),
         ];
         for (what, edit) in edits {
-            let mut json = v7.clone();
+            let mut json = written.clone();
             edit(&mut json);
             assert!(
                 matches!(
