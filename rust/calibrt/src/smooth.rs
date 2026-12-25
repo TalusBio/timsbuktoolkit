@@ -23,7 +23,7 @@ const STIFFNESS: f64 = 3e4;
 /// Library-RT kernel of [`SmoothFit::support`], as a fraction of the curve's range.
 const SUPPORT_BANDWIDTH: f64 = 0.06;
 /// Half-width of the search window, in spreads.
-const WINDOW_SPREADS: f64 = 3.0;
+pub(crate) const WINDOW_SPREADS: f64 = 3.0;
 /// Bins of observed RT for the noise density.
 const NOISE_BINS: usize = 20;
 /// Iterations that compare starting curves, and that finish the best one.
@@ -32,7 +32,7 @@ const FINAL_ITERATIONS: usize = 60;
 const RELATIVE_TOLERANCE: f64 = 1e-3;
 
 /// A calibrant and the score that ranked it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScoredPoint {
     pub library: f64,
     pub observed: f64,

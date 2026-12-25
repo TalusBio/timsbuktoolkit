@@ -9,6 +9,7 @@ use crate::smooth::{
     ScoredPoint,
     SmoothCurve,
     SmoothFit,
+    WINDOW_SPREADS,
     sample,
 };
 use crate::{
@@ -89,7 +90,9 @@ pub struct Settling {
     smoother: Smoother,
     halves: [Option<SmoothFit>; 2],
     history: Vec<Checkpoint>,
-    /// Whether the latest calibrants gave the last fit in `history`.
+    /// The calibrants last observed.
+    seen: [Vec<ScoredPoint>; 2],
+    /// Whether they gave the last fit in `history`.
     fitted: bool,
     passes: u8,
 }
@@ -100,6 +103,7 @@ impl Settling {
             smoother,
             halves: [None, None],
             history: Vec::new(),
+            seen: [Vec::new(), Vec::new()],
             fitted: false,
             passes: 0,
         }
@@ -127,9 +131,10 @@ impl Settling {
         entered: &[usize],
     ) -> bool {
         // The same calibrants give the same fit, which is not another pass.
-        if !entered.contains(&batch) {
+        if halves == [&self.seen[0][..], &self.seen[1][..]] {
             return false;
         }
+        self.seen = halves.map(<[ScoredPoint]>::to_vec);
         self.passes = if self.passes_once(batch, halves, entered) {
             self.passes.saturating_add(1)
         } else {
@@ -174,6 +179,7 @@ impl Settling {
                     && is_rising(a)
                     && is_rising(b)
                     && halves_agree(a, b, &fit)
+                    && [a, b].iter().all(|half| is_same_ridge(half, &fit))
                     && self.outlived_its_calibrants(&fit, entered)
             }
             [None, _] | [_, None] => false,
@@ -229,6 +235,14 @@ fn halves_agree(a: &SmoothFit, b: &SmoothFit, union: &SmoothFit) -> bool {
     });
     let spread_error = union.spread * (2.0 / union.real.max(2.0)).sqrt();
     curves && (a.spread - b.spread).abs() <= AGREEMENT * spread_error
+}
+
+/// The union bends more than a half, which has half its calibrants against the
+/// same stiffness, so standard errors do not bound their gap. Another ridge is
+/// outside the window.
+fn is_same_ridge(half: &SmoothFit, union: &SmoothFit) -> bool {
+    let window = WINDOW_SPREADS * union.spread;
+    (0..NODES).all(|node| (half.curve[node] - union.curve[node]).abs() <= window)
 }
 
 fn is_unchanged(fit: &SmoothFit, earlier: &SmoothFit) -> bool {
@@ -313,13 +327,17 @@ mod tests {
         assert_eq!(stop_batch(0).0, None);
     }
 
-    /// Looking again at the same calibrants is not another pass.
+    /// Looking again at the same calibrants is not another pass, and losing them
+    /// drops their curve.
     #[test]
-    fn a_batch_that_adds_no_calibrant_cannot_stop_the_search() {
+    fn only_changed_calibrants_are_another_look() {
         let (_, mut settling) = stop_batch(40);
         let curve = settling.curve();
         assert!(curve.is_some());
-        assert!(!settling.observe(BATCHES, [&[], &[]], &[1, 2]));
+        let seen = settling.seen.clone();
+        assert!(!settling.observe(BATCHES, [&seen[0], &seen[1]], &[BATCHES]));
         assert_eq!(settling.curve(), curve);
+        assert!(!settling.observe(BATCHES + 1, [&[], &[]], &[]));
+        assert_eq!(settling.curve(), None);
     }
 }
