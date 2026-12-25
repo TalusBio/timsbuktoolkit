@@ -181,7 +181,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             // Observed after the last batch too: its fit is the search's curve.
             let settled = convergence
                 .as_mut()
-                .is_some_and(|tracker| tracker.observe(&heaps, visited));
+                .is_some_and(|tracker| tracker.observe(&heaps, visited, total));
             if settled {
                 break;
             }

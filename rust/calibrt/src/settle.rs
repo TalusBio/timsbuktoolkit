@@ -21,6 +21,8 @@ use crate::{
 const AGREEMENT: f64 = 3.0;
 /// Batches in a row that must pass: one look may pass by luck.
 const PASSES_IN_A_ROW: u8 = 3;
+/// Least share of the nodes where real calibrants outnumber noise.
+const MIN_ON_CURVE: f64 = 0.9;
 /// Halvings of the calibrant set, best scores first, that propose a start.
 const START_HALVINGS: usize = 6;
 /// The kernel's sum of squares over its sum, for the calibrants near a node.
@@ -84,6 +86,36 @@ struct Checkpoint<Id> {
     fit: SmoothFit<Id>,
 }
 
+/// What the stopping rule read off one batch's fits. Gaps are the largest over
+/// curve and spread, in standard errors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Look {
+    /// Share of the nodes where real calibrants outnumber noise on the curve.
+    pub on_curve: f64,
+    /// Whether the fit and both halves' rise everywhere. `false` when a half has
+    /// no fit.
+    pub rising: bool,
+    /// Between the halves. `None` when one has no fit.
+    pub halves_gap: Option<f64>,
+    /// Whether both halves lie within the fit's window. `false` when one has no
+    /// fit.
+    pub same_ridge: bool,
+    /// To the earlier fits, back to the newest one whose calibrants have since
+    /// been mostly replaced. `None` when there is none that old.
+    pub moved: Option<f64>,
+}
+
+impl Look {
+    fn passes(&self) -> bool {
+        let agrees = |gap: Option<f64>| gap.is_some_and(|gap| gap <= AGREEMENT);
+        self.on_curve >= MIN_ON_CURVE
+            && self.rising
+            && self.same_ridge
+            && agrees(self.halves_gap)
+            && agrees(self.moved)
+    }
+}
+
 /// Watches the fit as calibrants arrive.
 pub struct Settling<Id> {
     smoother: Smoother,
@@ -93,6 +125,7 @@ pub struct Settling<Id> {
     seen: [Vec<ScoredPoint<Id>>; 2],
     /// Whether they gave the last fit in `history`.
     fitted: bool,
+    look: Option<Look>,
     passes: u8,
 }
 
@@ -104,8 +137,20 @@ impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
             history: Vec::new(),
             seen: [Vec::new(), Vec::new()],
             fitted: false,
+            look: None,
             passes: 0,
         }
+    }
+
+    /// What the rule read off the last batch. `None` when its calibrants had not
+    /// changed or gave no fit.
+    pub fn look(&self) -> Option<Look> {
+        self.look
+    }
+
+    /// Batches in a row that have passed.
+    pub fn passes(&self) -> u8 {
+        self.passes
     }
 
     pub fn latest(&self) -> Option<&SmoothFit<Id>> {
@@ -128,12 +173,14 @@ impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
         halves: [&[ScoredPoint<Id>]; 2],
         entered: &[usize],
     ) -> bool {
+        self.look = None;
         // The same calibrants give the same fit, which is not another pass.
         if halves == [&self.seen[0][..], &self.seen[1][..]] {
             return false;
         }
         self.seen = halves.map(<[ScoredPoint<Id>]>::to_vec);
-        self.passes = if self.passes_once(batch, halves, entered) {
+        self.look = self.look_at(batch, halves, entered);
+        self.passes = if self.look.is_some_and(|look| look.passes()) {
             self.passes.saturating_add(1)
         } else {
             0
@@ -141,19 +188,17 @@ impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
         self.passes >= PASSES_IN_A_ROW
     }
 
-    fn passes_once(
+    fn look_at(
         &mut self,
         batch: usize,
         halves: [&[ScoredPoint<Id>]; 2],
         entered: &[usize],
-    ) -> bool {
+    ) -> Option<Look> {
         self.fitted = false;
         let union = halves.concat();
         let run_seconds = observed_span(&union);
         let paths = self.smoother.paths(&union);
-        let Some(axis) = NodeAxis::spanning(&paths) else {
-            return false;
-        };
+        let axis = NodeAxis::spanning(&paths)?;
         let smoother = self.smoother;
         let latest = self.history.last().map(|checkpoint| &checkpoint.fit);
         let fit = std::thread::scope(|scope| {
@@ -167,51 +212,62 @@ impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
             }
             fit_from(&union, axis, run_seconds, &paths, latest)
         });
-        let Some(fit) = fit else {
-            return false;
+        let fit = fit?;
+        let both = |holds: &dyn Fn(&SmoothFit<Id>) -> bool| {
+            self.halves
+                .iter()
+                .all(|half| half.as_ref().is_some_and(holds))
         };
-        let settled = match &self.halves {
-            [Some(a), Some(b)] => {
-                is_good(&fit, run_seconds)
-                    && is_rising(&fit)
-                    && is_rising(a)
-                    && is_rising(b)
-                    && halves_agree(a, b, &fit)
-                    && [a, b].iter().all(|half| is_same_ridge(half, &fit))
-                    && self.outlived_its_calibrants(&fit, entered)
-            }
-            [None, _] | [_, None] => false,
+        let look = Look {
+            on_curve: on_curve(&fit, run_seconds),
+            rising: is_rising(&fit) && both(&is_rising),
+            halves_gap: match &self.halves {
+                [Some(a), Some(b)] => Some(halves_gap(a, b, &fit)),
+                [None, _] | [_, None] => None,
+            },
+            same_ridge: both(&|half| is_same_ridge(half, &fit)),
+            moved: self.moved(&fit, entered),
         };
         self.history.push(Checkpoint { batch, fit });
         self.fitted = true;
-        settled
+        Some(look)
     }
 
-    /// Whether `fit` matches every earlier fit, back to the newest one whose
+    /// The largest gap from `fit` to an earlier one, back to the newest one whose
     /// calibrants have since been mostly replaced.
-    fn outlived_its_calibrants(&self, fit: &SmoothFit<Id>, entered: &[usize]) -> bool {
+    fn moved(&self, fit: &SmoothFit<Id>, entered: &[usize]) -> Option<f64> {
         let replaced = |batch: usize| {
             let newer = entered.iter().filter(|&&entry| entry > batch).count();
             2 * newer >= entered.len()
         };
-        let Some(oldest) = self.history.iter().rposition(|c| replaced(c.batch)) else {
-            return false;
-        };
-        self.history[oldest..]
+        let oldest = self.history.iter().rposition(|c| replaced(c.batch))?;
+        let gaps = self.history[oldest..]
             .iter()
-            .all(|earlier| is_unchanged(fit, &earlier.fit))
+            .map(|earlier| gap_to_earlier(fit, &earlier.fit));
+        Some(largest(gaps))
     }
 }
 
-/// Real calibrants outnumber noise on the curve, except at a tenth of the nodes.
-fn is_good<Id: Copy>(fit: &SmoothFit<Id>, run_seconds: f64) -> bool {
+/// `NaN` if any is, so it agrees with nothing.
+fn largest(gaps: impl Iterator<Item = f64>) -> f64 {
+    gaps.fold(0.0, |largest, gap| {
+        if gap > largest || gap.is_nan() {
+            gap
+        } else {
+            largest
+        }
+    })
+}
+
+/// Share of the nodes where real calibrants outnumber noise on the curve.
+fn on_curve<Id: Copy>(fit: &SmoothFit<Id>, run_seconds: f64) -> f64 {
     let peak = 1.0 / (fit.spread * std::f64::consts::TAU.sqrt());
     let drowned = fit
         .support
         .iter()
         .filter(|near| near.real * peak <= (near.all - near.real) / run_seconds)
         .count();
-    10 * drowned <= NODES
+    (NODES - drowned) as f64 / NODES as f64
 }
 
 /// Later in the library is later in the run. A curve that is not rising follows
@@ -224,15 +280,16 @@ fn standard_error(spread: f64, near: f64) -> f64 {
     spread / (KERNEL_EFFECTIVE * near.max(1e-3)).sqrt()
 }
 
-fn halves_agree<Id: Copy>(a: &SmoothFit<Id>, b: &SmoothFit<Id>, union: &SmoothFit<Id>) -> bool {
+fn halves_gap<Id: Copy>(a: &SmoothFit<Id>, b: &SmoothFit<Id>, union: &SmoothFit<Id>) -> f64 {
     // Each half holds half the union's calibrants, so the difference of the two
     // has four times the union's variance.
-    let curves = (0..NODES).all(|node| {
+    let curves = (0..NODES).map(|node| {
         let error = 2.0 * standard_error(union.spread, union.support[node].real);
-        (a.curve[node] - b.curve[node]).abs() <= AGREEMENT * error
+        (a.curve[node] - b.curve[node]).abs() / error
     });
     let spread_error = union.spread * (2.0 / union.real.max(2.0)).sqrt();
-    curves && (a.spread - b.spread).abs() <= AGREEMENT * spread_error
+    let spreads = (a.spread - b.spread).abs() / spread_error;
+    largest(curves.chain(std::iter::once(spreads)))
 }
 
 /// The union bends more than a half, which has half its calibrants against the
@@ -243,15 +300,15 @@ fn is_same_ridge<Id: Copy>(half: &SmoothFit<Id>, union: &SmoothFit<Id>) -> bool 
     (0..NODES).all(|node| (half.curve[node] - union.curve[node]).abs() <= window)
 }
 
-fn is_unchanged<Id: Copy>(fit: &SmoothFit<Id>, earlier: &SmoothFit<Id>) -> bool {
-    let curves = (0..NODES).all(|node| {
-        let library = fit.axis.at(node);
+fn gap_to_earlier<Id: Copy>(fit: &SmoothFit<Id>, earlier: &SmoothFit<Id>) -> f64 {
+    let covered = (0..NODES).filter(|&node| earlier.covers(fit.axis.at(node)));
+    let curves = covered.map(|node| {
         let error = std::f64::consts::SQRT_2 * standard_error(fit.spread, fit.support[node].real);
-        !earlier.covers(library)
-            || (fit.curve[node] - earlier.at(library)).abs() <= AGREEMENT * error
+        (fit.curve[node] - earlier.at(fit.axis.at(node))).abs() / error
     });
     let spread_error = fit.spread / fit.real.max(2.0).sqrt();
-    curves && (fit.spread - earlier.spread).abs() <= AGREEMENT * spread_error
+    let spreads = (fit.spread - earlier.spread).abs() / spread_error;
+    largest(curves.chain(std::iter::once(spreads)))
 }
 
 #[cfg(test)]
