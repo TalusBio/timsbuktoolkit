@@ -1,0 +1,304 @@
+//! When to stop adding calibrants: once the curve is good and has settled.
+//!
+//! Every test reads the fit alone. Nothing here counts batches, calibrants or
+//! library entries.
+
+use crate::smooth::{
+    NODES,
+    NodeAxis,
+    ScoredPoint,
+    SmoothFit,
+    sample,
+};
+use crate::{
+    CalibRtError,
+    CalibrationCurve,
+    CalibrationState,
+};
+
+/// How many standard errors apart two estimates may be and still agree.
+const AGREEMENT: f64 = 3.0;
+/// Batches in a row that must pass: one look may pass by luck.
+const PASSES_IN_A_ROW: u8 = 3;
+/// Halvings of the calibrant set, best scores first, that propose a start.
+const START_HALVINGS: usize = 6;
+/// The kernel's sum of squares over its sum, for the calibrants near a node.
+const KERNEL_EFFECTIVE: f64 = std::f64::consts::SQRT_2;
+
+/// Fits [`SmoothFit`]s from starts that a grid of this shape proposes.
+#[derive(Debug, Clone, Copy)]
+pub struct Smoother {
+    bins: usize,
+    lookback: usize,
+}
+
+impl Smoother {
+    /// # Errors
+    ///
+    /// A shape no grid can have.
+    pub fn new(bins: usize, lookback: usize) -> Result<Self, CalibRtError> {
+        CalibrationState::deferred(bins, lookback)?;
+        Ok(Self { bins, lookback })
+    }
+
+    /// Grid paths through the best-scoring calibrants, at several set sizes.
+    fn paths(self, points: &[ScoredPoint]) -> Vec<CalibrationCurve> {
+        let mut grid = CalibrationState::deferred(self.bins, self.lookback)
+            .expect("`new` built a grid of this shape");
+        let mut best_first = points.to_vec();
+        best_first.sort_by(|a, b| b.score.total_cmp(&a.score));
+        (0..START_HALVINGS)
+            .map(|halving| best_first.len() >> halving)
+            .filter(|&len| len >= NODES)
+            .filter_map(|len| {
+                let set = best_first[..len].iter().map(|p| (p.library, p.observed));
+                grid.refit(self.bins, set).ok()?;
+                grid.curve().cloned()
+            })
+            .collect()
+    }
+
+    /// The fit over the range its own paths span.
+    pub fn fit(self, points: &[ScoredPoint]) -> Option<SmoothFit> {
+        let paths = self.paths(points);
+        let axis = NodeAxis::spanning(&paths)?;
+        fit_from(points, axis, observed_span(points), &paths, None)
+    }
+}
+
+fn fit_from(
+    points: &[ScoredPoint],
+    axis: NodeAxis,
+    run_seconds: f64,
+    paths: &[CalibrationCurve],
+    previous: Option<&SmoothFit>,
+) -> Option<SmoothFit> {
+    let previous = previous.map(|fit| std::array::from_fn(|node| fit.at(axis.at(node))));
+    let starts = paths.iter().map(|path| sample(path, axis)).chain(previous);
+    SmoothFit::new(points, axis, run_seconds, starts)
+}
+
+fn observed_span(points: &[ScoredPoint]) -> f64 {
+    let low = points.iter().map(|p| p.observed).fold(f64::MAX, f64::min);
+    let high = points.iter().map(|p| p.observed).fold(f64::MIN, f64::max);
+    high - low
+}
+
+/// The union's fit after one batch.
+struct Checkpoint {
+    batch: usize,
+    fit: SmoothFit,
+}
+
+/// Watches the fit as calibrants arrive.
+pub struct Settling {
+    smoother: Smoother,
+    halves: [Option<SmoothFit>; 2],
+    history: Vec<Checkpoint>,
+    passes: u8,
+}
+
+impl Settling {
+    pub fn new(smoother: Smoother) -> Self {
+        Self {
+            smoother,
+            halves: [None, None],
+            history: Vec::new(),
+            passes: 0,
+        }
+    }
+
+    pub fn latest(&self) -> Option<&SmoothFit> {
+        self.history.last().map(|checkpoint| &checkpoint.fit)
+    }
+
+    /// Refits after `batch` on the calibrants kept so far, split into two
+    /// independent `halves`. `entered` holds the batch each kept calibrant
+    /// arrived in. `true` once the fit has been good and settled for
+    /// [`PASSES_IN_A_ROW`] batches.
+    pub fn observe(
+        &mut self,
+        batch: usize,
+        halves: [&[ScoredPoint]; 2],
+        entered: &[usize],
+    ) -> bool {
+        self.passes = if self.passes_once(batch, halves, entered) {
+            self.passes.saturating_add(1)
+        } else {
+            0
+        };
+        self.passes >= PASSES_IN_A_ROW
+    }
+
+    fn passes_once(
+        &mut self,
+        batch: usize,
+        halves: [&[ScoredPoint]; 2],
+        entered: &[usize],
+    ) -> bool {
+        let union = halves.concat();
+        let run_seconds = observed_span(&union);
+        let paths = self.smoother.paths(&union);
+        let Some(axis) = NodeAxis::spanning(&paths) else {
+            return false;
+        };
+        let smoother = self.smoother;
+        let latest = self.history.last().map(|checkpoint| &checkpoint.fit);
+        let fit = std::thread::scope(|scope| {
+            for (points, half) in halves.into_iter().zip(&mut self.halves) {
+                // Its own paths and its own previous fit: a start shared with
+                // the other half would make them agree on a wrong curve.
+                scope.spawn(move || {
+                    let paths = smoother.paths(points);
+                    *half = fit_from(points, axis, run_seconds, &paths, half.as_ref());
+                });
+            }
+            fit_from(&union, axis, run_seconds, &paths, latest)
+        });
+        let Some(fit) = fit else {
+            return false;
+        };
+        let settled = match &self.halves {
+            [Some(a), Some(b)] => {
+                is_good(&fit, run_seconds)
+                    && is_rising(a)
+                    && is_rising(b)
+                    && halves_agree(a, b, &fit)
+                    && self.outlived_its_calibrants(&fit, entered)
+            }
+            [None, _] | [_, None] => false,
+        };
+        self.history.push(Checkpoint { batch, fit });
+        settled
+    }
+
+    /// Whether `fit` matches every earlier fit, back to the newest one whose
+    /// calibrants have since been mostly replaced.
+    fn outlived_its_calibrants(&self, fit: &SmoothFit, entered: &[usize]) -> bool {
+        let replaced = |batch: usize| {
+            let newer = entered.iter().filter(|&&entry| entry > batch).count();
+            2 * newer >= entered.len()
+        };
+        let Some(oldest) = self.history.iter().rposition(|c| replaced(c.batch)) else {
+            return false;
+        };
+        self.history[oldest..]
+            .iter()
+            .all(|earlier| is_unchanged(fit, &earlier.fit))
+    }
+}
+
+/// Real calibrants outnumber noise on the curve, except at a tenth of the nodes.
+fn is_good(fit: &SmoothFit, run_seconds: f64) -> bool {
+    let peak = 1.0 / (fit.spread * std::f64::consts::TAU.sqrt());
+    let drowned = fit
+        .support
+        .iter()
+        .filter(|near| near.real * peak <= (near.all - near.real) / run_seconds)
+        .count();
+    10 * drowned <= NODES
+}
+
+/// Later in the library is later in the run. A curve that is not rising follows
+/// noise there.
+fn is_rising(fit: &SmoothFit) -> bool {
+    fit.curve.windows(2).all(|pair| pair[1] > pair[0])
+}
+
+fn standard_error(spread: f64, near: f64) -> f64 {
+    spread / (KERNEL_EFFECTIVE * near.max(1e-3)).sqrt()
+}
+
+fn halves_agree(a: &SmoothFit, b: &SmoothFit, union: &SmoothFit) -> bool {
+    // Each half holds half the union's calibrants, so the difference of the two
+    // has four times the union's variance.
+    let curves = (0..NODES).all(|node| {
+        let error = 2.0 * standard_error(union.spread, union.support[node].real);
+        (a.curve[node] - b.curve[node]).abs() <= AGREEMENT * error
+    });
+    let spread_error = union.spread * (2.0 / union.real.max(2.0)).sqrt();
+    curves && (a.spread - b.spread).abs() <= AGREEMENT * spread_error
+}
+
+fn is_unchanged(fit: &SmoothFit, earlier: &SmoothFit) -> bool {
+    let curves = (0..NODES).all(|node| {
+        let library = fit.axis.at(node);
+        let error = std::f64::consts::SQRT_2 * standard_error(fit.spread, fit.support[node].real);
+        !earlier.covers(library)
+            || (fit.curve[node] - earlier.at(library)).abs() <= AGREEMENT * error
+    });
+    let spread_error = fit.spread / fit.real.max(2.0).sqrt();
+    curves && (fit.spread - earlier.spread).abs() <= AGREEMENT * spread_error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEPT_PER_HALF: usize = 1000;
+    const BATCHES: usize = 60;
+
+    /// Uniform in 0..1, from a counter.
+    fn uniform(seed: usize) -> f64 {
+        let mixed = (seed as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed = (mixed ^ (mixed >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (mixed >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn observed_at(library: f64) -> f64 {
+        100.0 + 8.0 * library
+    }
+
+    /// Streams batches with `real` calibrants on a line among noise, keeping the
+    /// best scores of each half as a search does. The batch that stopped it.
+    fn stop_batch(real: usize) -> (Option<usize>, Settling) {
+        let mut settling = Settling::new(Smoother::new(100, 30).unwrap());
+        let mut halves: [Vec<(ScoredPoint, usize)>; 2] = [Vec::new(), Vec::new()];
+        for batch in 1..=BATCHES {
+            for i in 0..400 {
+                let draw = |k: usize| uniform((batch * 400 + i) * 4 + k);
+                let library = 100.0 * draw(0);
+                let (observed, score) = if i < real {
+                    (observed_at(library) + 20.0 * (draw(1) - 0.5), 0.6 + draw(2))
+                } else {
+                    (1000.0 * draw(1), draw(2))
+                };
+                let point = ScoredPoint {
+                    library,
+                    observed,
+                    score,
+                };
+                halves[i % 2].push((point, batch));
+            }
+            for half in &mut halves {
+                half.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+                half.truncate(KEPT_PER_HALF);
+            }
+            let entered: Vec<usize> = halves.iter().flatten().map(|kept| kept.1).collect();
+            let points = halves
+                .each_ref()
+                .map(|half| half.iter().map(|kept| kept.0).collect::<Vec<_>>());
+            if settling.observe(batch, [&points[0], &points[1]], &entered) {
+                return (Some(batch), settling);
+            }
+        }
+        (None, settling)
+    }
+
+    #[test]
+    fn a_settled_curve_stops_the_search_early_and_on_the_line() {
+        let (batch, settling) = stop_batch(40);
+        let batch = batch.expect("a clear line settles");
+        assert!(batch < BATCHES / 2, "batch={batch}");
+        let fit = settling.latest().unwrap();
+        for library in [5.0, 50.0, 95.0] {
+            let error = fit.at(library) - observed_at(library);
+            assert!(error.abs() < 5.0, "library={library} error={error}");
+        }
+    }
+
+    #[test]
+    fn noise_never_stops_the_search() {
+        assert_eq!(stop_batch(0).0, None);
+    }
+}

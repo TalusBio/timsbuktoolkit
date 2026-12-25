@@ -6,6 +6,8 @@ pub mod grid;
 mod pathfinding;
 mod ridge;
 mod saved_fit;
+pub mod settle;
+pub mod smooth;
 pub mod types;
 pub use ridge::{
     RidgePlacement,
@@ -16,6 +18,7 @@ pub use saved_fit::{
     SavedFit,
     SavedRidgeColumn,
 };
+use smooth::SmoothCurve;
 pub use types::{
     LibraryRT,
     ObservedRTSeconds,
@@ -38,6 +41,8 @@ pub enum CalibRtError {
     OutOfBounds(f64),
     /// Returned when the weight of a point is invalid (e.g., Nan, infinite ...).
     UnsupportedWeight(f64),
+    /// Returned for a saved smooth curve with a non-finite node or no spread.
+    InvalidCurve,
 }
 
 /// Represents a single data point on the library-measured-RT plane.
@@ -237,7 +242,7 @@ impl RidgeSummary {
 
 /// A [`CalibrationState`]'s persistent form: its points and the exact grid they
 /// were binned on, so [`CalibrationState::from_snapshot`] rebuilds an equal
-/// state. Does not include the fitted curve (refit on load).
+/// state. The grid path is refit on load; a smooth curve is kept as it is.
 ///
 /// Unknown keys are rejected: an extra key could change what the others mean.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -248,6 +253,9 @@ pub struct CalibrationSnapshot {
     pub x_range: (f64, f64),
     pub y_range: (f64, f64),
     pub lookback: usize,
+    /// The curve that replaced the path's. Absent before calibration v8.
+    #[serde(default)]
+    pub smooth: Option<SmoothCurve>,
 }
 
 /// Grid geometry, so a consumer can lay out [`CalibrationState::grid_cells`]
@@ -277,6 +285,8 @@ pub struct CalibrationState {
     /// The fit's ridge widths at [`DEFAULT_RIDGE_FRACTION`], measured by
     /// [`Self::fit`] so that reading them takes `&self`.
     ridge_widths: Vec<RidgeMeasurement>,
+    /// Where the curve and ridge come from after [`Self::adopt`].
+    smooth: Option<SmoothCurve>,
     /// The points fed through [`Self::update`] since the grid was last cleared.
     /// Kept because the grid bins them on the way in: a fitted grid cannot say
     /// what it was fit on, and that is what [`Self::snapshot`] has to persist.
@@ -303,6 +313,7 @@ impl CalibrationState {
             scratch: pathfinding::PathfindingScratch::default(),
             curve: None,
             ridge_widths: Vec::new(),
+            smooth: None,
             fit_points: Vec::new(),
             cycle_order: Vec::with_capacity(0),
             lookback,
@@ -469,6 +480,7 @@ impl CalibrationState {
 
         self.curve = CalibrationCurve::new(path_points).ok();
         self.ridge_widths = self.measure_ridge_width();
+        self.smooth = None;
     }
 
     fn find_path(&mut self) -> (Vec<Point>, std::ops::Range<usize>) {
@@ -490,6 +502,7 @@ impl CalibrationState {
         self.path_indices.clear();
         self.dp_range = 0..0;
         self.ridge_widths.clear();
+        self.smooth = None;
     }
 
     pub fn reset(&mut self) {
@@ -549,6 +562,16 @@ impl CalibrationState {
         self.dp_range.clone()
     }
 
+    /// Replaces the path's curve and ridge with `smooth` and its window, until
+    /// the next fit. On `Err` the path's stay.
+    pub fn adopt(&mut self, smooth: SmoothCurve) -> Result<(), CalibRtError> {
+        let (curve, ridge_widths) = smooth.window()?;
+        self.curve = Some(curve);
+        self.ridge_widths = ridge_widths;
+        self.smooth = Some(smooth);
+        Ok(())
+    }
+
     pub fn curve(&self) -> Option<&CalibrationCurve> {
         self.curve.as_ref()
     }
@@ -574,6 +597,7 @@ impl CalibrationState {
             x_range: self.grid.x_range,
             y_range: self.grid.y_range,
             lookback: self.lookback,
+            smooth: self.smooth.clone(),
         }
     }
 
@@ -737,6 +761,9 @@ impl CalibrationState {
                 .map(|p| (LibraryRT(p[0]), ObservedRTSeconds(p[1]), p[2])),
         )?;
         state.fit();
+        if let Some(smooth) = &snapshot.smooth {
+            state.adopt(smooth.clone())?;
+        }
         Ok(state)
     }
 }

@@ -147,16 +147,14 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         let acquisition_rt_range = scorer.acquisition_rt_range_seconds();
         let mut heaps =
             StratifiedTopN::for_library(capacity_per_band, rt_range, acquisition_rt_range);
-        let mut convergence = inputs.link.convergence_rt_range(library).and_then(|range| {
-            Convergence::new(inputs.config, range, acquisition_rt_range)
-                .inspect_err(|error| {
-                    warn!(
-                        ?error,
-                        "could not initialize Phase-1 convergence; running exhaustively"
-                    );
-                })
-                .ok()
-        });
+        let mut convergence = Convergence::new(inputs.config)
+            .inspect_err(|error| {
+                warn!(
+                    ?error,
+                    "could not initialize Phase-1 convergence; running exhaustively"
+                );
+            })
+            .ok();
         let mut batches = CalibrantBatchScorer {
             scorer,
             library,
