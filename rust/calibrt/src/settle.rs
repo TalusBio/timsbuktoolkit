@@ -92,11 +92,13 @@ struct Checkpoint<Id> {
 pub struct Look {
     /// Share of the nodes where real calibrants outnumber noise on the curve.
     pub on_curve: f64,
-    /// Whether the fit and both halves' rise everywhere.
+    /// Whether the fit and both halves' rise everywhere. `false` when a half has
+    /// no fit.
     pub rising: bool,
     /// Between the halves. `None` when one has no fit.
     pub halves_gap: Option<f64>,
-    /// Whether both halves lie within the fit's window.
+    /// Whether both halves lie within the fit's window. `false` when one has no
+    /// fit.
     pub same_ridge: bool,
     /// To the earlier fits, back to the newest one whose calibrants have since
     /// been mostly replaced. `None` when there is none that old.
@@ -211,15 +213,19 @@ impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
             fit_from(&union, axis, run_seconds, &paths, latest)
         });
         let fit = fit?;
-        let halves = self.halves.iter().flatten();
+        let both = |holds: &dyn Fn(&SmoothFit<Id>) -> bool| {
+            self.halves
+                .iter()
+                .all(|half| half.as_ref().is_some_and(holds))
+        };
         let look = Look {
             on_curve: on_curve(&fit, run_seconds),
-            rising: is_rising(&fit) && halves.clone().all(is_rising),
+            rising: is_rising(&fit) && both(&is_rising),
             halves_gap: match &self.halves {
                 [Some(a), Some(b)] => Some(halves_gap(a, b, &fit)),
                 [None, _] | [_, None] => None,
             },
-            same_ridge: halves.clone().all(|half| is_same_ridge(half, &fit)),
+            same_ridge: both(&|half| is_same_ridge(half, &fit)),
             moved: self.moved(&fit, entered),
         };
         self.history.push(Checkpoint { batch, fit });
@@ -244,7 +250,13 @@ impl<Id: Copy + PartialEq + Send + Sync> Settling<Id> {
 
 /// `NaN` if any is, so it agrees with nothing.
 fn largest(gaps: impl Iterator<Item = f64>) -> f64 {
-    gaps.max_by(f64::total_cmp).unwrap_or(0.0)
+    gaps.fold(0.0, |largest, gap| {
+        if gap > largest || gap.is_nan() {
+            gap
+        } else {
+            largest
+        }
+    })
 }
 
 /// Share of the nodes where real calibrants outnumber noise on the curve.
