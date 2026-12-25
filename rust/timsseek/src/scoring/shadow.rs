@@ -131,6 +131,8 @@ impl ShadowRun<'_> {
         local: usize,
         fwhm: f32,
     ) -> Option<ShadowContext> {
+        let apex_cycle = global_apex(offset, local);
+        assert!(apex_cycle < self.n_cycles);
         let (group, mobility) = if self.windows.mobility {
             let (center, peak) =
                 crate::mobility_fit::primary(self.mobility_fit.as_ref(), &self.tolerance, query);
@@ -149,12 +151,12 @@ impl ShadowRun<'_> {
             (group, mobility)
         } else {
             (
-                self.windows.static_group(query.mono_precursor_mz())?,
+                self.windows
+                    .static_groups(query.mono_precursor_mz(), apex_cycle, self.n_cycles)?
+                    .0,
                 [f32::NEG_INFINITY, f32::INFINITY],
             )
         };
-        let apex_cycle = global_apex(offset, local);
-        assert!(apex_cycle < self.n_cycles);
         Some(ShadowContext {
             flat,
             apex_cycle,
@@ -171,15 +173,16 @@ impl ShadowRun<'_> {
     }
 
     fn memberships(&self, context: ShadowContext, library: &ReferenceLibrary) -> Groups {
-        if !self.windows.mobility {
-            return Groups::from_slice(&[context.group]);
-        }
         let query = library.item_at(context.flat);
-        let (primary, groups) = self
-            .windows
-            .mobility_groups(self.precursor_band(&query), span(context.mobility))
-            .expect("Phase 3 validated mobility group count")
-            .expect("Phase 3 found a mobility group");
+        let found = if self.windows.mobility {
+            self.windows
+                .mobility_groups(self.precursor_band(&query), span(context.mobility))
+                .expect("Phase 3 validated mobility group count")
+        } else {
+            self.windows
+                .static_groups(query.mono_precursor_mz(), context.apex_cycle, self.n_cycles)
+        };
+        let (primary, groups) = found.expect("Phase 3 found a window group");
         assert_eq!(primary, context.group);
         groups
     }
@@ -395,8 +398,6 @@ impl ShadowRun<'_> {
                     if !window_map::intersects(&scratch.subject_im, &scratch.rival_im) {
                         return None;
                     }
-                } else {
-                    assert_eq!(context.group, group);
                 }
                 Some(top_fragments(
                     &query,
@@ -1384,6 +1385,11 @@ mod tests {
         IndexedTimstofPeaks::from_parts(ms1, groups).with_mobility_kind(mobility)
     }
 
+    /// The window of a one-cycle run that `mono_mz` is read from.
+    fn nearest(map: &WindowMap<'_>, mono_mz: f64) -> Option<u16> {
+        map.static_groups(mono_mz, 0, 1).map(|(primary, _)| primary)
+    }
+
     fn windows(bounds: &[(f64, f64, f64, f64)], mobility: MobilityKind) -> IndexedTimstofPeaks {
         let groups = bounds
             .iter()
@@ -1408,9 +1414,9 @@ mod tests {
             );
             let index = index(vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))], kind);
             let map = WindowMap::new(&index).unwrap();
-            assert_eq!(map.static_group(500.0), Some(0));
-            assert_eq!(map.static_group(520.0), None);
-            assert_eq!(map.static_group(540.0), Some(0));
+            assert_eq!(nearest(&map, 500.0), Some(0));
+            assert_eq!(nearest(&map, 520.0), None);
+            assert_eq!(nearest(&map, 540.0), Some(0));
         }
     }
 
@@ -1426,8 +1432,8 @@ mod tests {
             .collect();
         let index = index(groups, MobilityKind::Absent);
         let map = WindowMap::new(&index).unwrap();
-        assert_eq!(map.static_group(500.0), Some(0));
-        assert_eq!(map.static_group(502.0), Some(1));
+        assert_eq!(nearest(&map, 500.0), Some(0));
+        assert_eq!(nearest(&map, 502.0), Some(1));
     }
 
     #[test]
@@ -1446,9 +1452,9 @@ mod tests {
         );
         let map = WindowMap::new(&index).unwrap();
         for mz in [480.0, 495.0, 510.0, 530.0, 540.0, 550.0] {
-            assert_eq!(map.static_group(mz), Some(0));
+            assert_eq!(nearest(&map, mz), Some(0));
         }
-        assert_eq!(map.static_group(520.0), None);
+        assert_eq!(nearest(&map, 520.0), None);
     }
 
     #[test]
@@ -1489,12 +1495,12 @@ mod tests {
         let map = WindowMap::new(&index).unwrap();
         // 505: groups 1-4 contain it, 1-3 centred at 500 tie with 4 (510);
         // 2 and 3 open lowest, and 2 has the lower id.
-        assert_eq!(map.static_group(505.0), Some(2));
+        assert_eq!(nearest(&map, 505.0), Some(2));
         // 515: group 4 (centre 510) is nearest.
-        assert_eq!(map.static_group(515.0), Some(4));
+        assert_eq!(nearest(&map, 515.0), Some(4));
         // 420: only group 0.
-        assert_eq!(map.static_group(420.0), Some(0));
-        assert_eq!(map.static_group(600.0), None);
+        assert_eq!(nearest(&map, 420.0), Some(0));
+        assert_eq!(nearest(&map, 600.0), None);
     }
 
     #[test]
@@ -1571,6 +1577,69 @@ mod tests {
         let mut alternate_only = [make(0), make(2)];
         run.score(&mut alternate_only, &library).unwrap();
         assert_scores(alternate_only[0].scoring.shadow, [1.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn alternating_window_sets_score_every_apex_against_rivals_from_both() {
+        let library = library(&[[1.0, 0.0], [2.0, 0.5]], &[1.0; 2]);
+        let flats: Vec<_> = library.geometry().flats().collect();
+        let window =
+            |lo, hi| QuadrupoleIsolationScheme::from_xxyy([(lo, hi, 0.0, 2.0)].into_iter());
+        let rts = [0, 100, 200, 300];
+        // Both windows hold the 500 m/z precursors. The nearest-centred one is
+        // acquired in even cycles only, the other in odd ones.
+        let even = peaks(&[], &rts).with_frame_presence(vec![true, false, true, false]);
+        let odd = peaks(&[(300.0, 4.0, 1.0, 1), (400.0, 1.0, 1.0, 1)], &rts)
+            .with_frame_presence(vec![false, true, false, true]);
+        let scorer = Scorer {
+            index: index(
+                vec![(window(490.0, 510.0), even), (window(498.0, 518.0), odd)],
+                MobilityKind::Absent,
+            ),
+            fragmented_range: (490.0, 518.0).try_into().unwrap(),
+            scoring: crate::scoring::params::ScoringParams::default(),
+        };
+        let tolerance = timsquery::Tolerance {
+            ms2: ABS,
+            ..Default::default()
+        };
+        let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
+        let run = scorer.prepare_shadows(&bounds).unwrap();
+        for rival_apex in 0..4 {
+            let mut rows = [(0, 1, 1.0), (1, rival_apex, 2.0)].map(|(row, apex, score)| {
+                let flat = flats[row];
+                let mut candidate = ScoredCandidate::new(ScoringFields::sample_default());
+                candidate.scoring.primary.main_score = score;
+                candidate.shadow_context = run.context(&library.item_at(flat), flat, 0, apex, 1.9);
+                candidate
+            });
+            run.score(&mut rows, &library).unwrap();
+            assert_scores(rows[0].scoring.shadow, [0.0, 0.0, 1.0]);
+        }
+    }
+
+    #[test]
+    fn a_dropped_scan_keeps_the_other_window_set() {
+        let window =
+            |lo, hi| QuadrupoleIsolationScheme::from_xxyy([(lo, hi, 0.0, 2.0)].into_iter());
+        let rts = [0, 100, 200, 300];
+        let even = peaks(&[], &rts).with_frame_presence(vec![true, false, true, false]);
+        // The scan of cycle 3 was dropped.
+        let odd = peaks(&[], &rts).with_frame_presence(vec![false, true, false, false]);
+        let index = index(
+            vec![(window(490.0, 510.0), even), (window(498.0, 518.0), odd)],
+            MobilityKind::Absent,
+        );
+        let map = WindowMap::new(&index).unwrap();
+        let groups = |apex| {
+            let (primary, groups) = map.static_groups(500.0, apex, 4).unwrap();
+            (primary, groups.to_vec())
+        };
+        assert_eq!(groups(0), (0, vec![0, 1]));
+        assert_eq!(groups(1), (1, vec![1, 0]));
+        assert_eq!(groups(2), (0, vec![0, 1]));
+        // No window was acquired at the apex: fall back to the nearest centre.
+        assert_eq!(groups(3), (0, vec![0]));
     }
 
     #[test]
