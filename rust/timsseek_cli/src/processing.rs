@@ -122,8 +122,8 @@ impl SearchSetup<'_> {
             timscentroid::indexing::dump_for_each_peak_funnel("Phase 3");
             timscentroid::indexing::reset_for_each_peak_funnel();
         }
-        let step = TimedStep::begin("Phase 3.5: Shadow scores");
-        batches.score_shadows(&mut results)?;
+        let step = TimedStep::begin("Phase 3.5: Scan fit");
+        batches.fit_scans(&mut results)?;
         step.finish();
         if mode == ResultMode::Rescored {
             timscentroid::indexing::reset_for_each_peak_funnel();

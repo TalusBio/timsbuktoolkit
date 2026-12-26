@@ -84,6 +84,7 @@ use super::blocks::poisson::{
     measure_poisson,
 };
 use super::blocks::rt::Rt;
+use super::blocks::scan_fit::ScanFitScores;
 use super::blocks::shadow::ShadowScores;
 use super::params::ScoringParams;
 use super::phase1_record::Phase1Record;
@@ -96,7 +97,7 @@ use super::results::{
     ScoredCandidate,
     ScoringFields,
 };
-use super::shadow::ShadowRun;
+use super::scan_fit::ScanFitRun;
 use super::skip::{
     SkipCounts,
     SkipReason,
@@ -175,7 +176,7 @@ impl Rejected {
 struct BatchScoring<'a> {
     calibration: &'a ScoringCalibration,
     sweep: Option<Sweep>,
-    shadow: ShadowRun<'a>,
+    scan_fit: ScanFitRun<'a>,
 }
 
 type TraceSlots = HashMap<FlatIdx, Mutex<Phase3Trace>>;
@@ -200,9 +201,9 @@ impl<'a, I: BatchIndex> BatchScorer<'a, I> {
     }
 
     /// Finish the run with the same windows, calibration and library used for extraction.
-    pub fn score_shadows(self, rows: &mut [ScoredCandidate]) -> Result<(), TimsSeekError> {
+    pub fn fit_scans(self, rows: &mut [ScoredCandidate]) -> Result<(), TimsSeekError> {
         drop(self.workers);
-        self.batch.shadow.score(rows, self.library)
+        self.batch.scan_fit.score(rows, self.library)
     }
 
     pub fn score(&mut self, flats: &[FlatIdx]) -> (Vec<ScoredCandidate>, ScoreTimings, SkipCounts) {
@@ -386,6 +387,7 @@ fn assemble_row<K: KeyLike>(
         ion_errors,
         rel_intensities,
         shadow: ShadowScores::default(),
+        scan_fit: ScanFitScores::default(),
         transmission,
         apex_profile: ApexProfile::measure(located.extraction(), located.pick().cycle()),
         // Filled after competition, on the winners.
@@ -562,7 +564,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             })
         );
 
-        let shadow_context = batch.shadow.context(
+        let scan_context = batch.scan_fit.context(
             query,
             flat,
             extraction.chromatograms.cycle_offset(),
@@ -587,7 +589,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         );
         Ok(ScoredCandidate {
             scoring,
-            shadow_context,
+            scan_context,
             apex: Some(ApexLocation {
                 flat,
                 cycle: u32::try_from(extraction.chromatograms.cycle_offset() + pick.cycle())
@@ -613,7 +615,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             batch: BatchScoring {
                 calibration,
                 sweep: Sweep::detect(&self.index),
-                shadow: self.prepare_shadows(calibration.bounds())?,
+                scan_fit: self.prepare_scan_fit(calibration.bounds())?,
             },
             traces,
             workers: BlockWorkers::new(),

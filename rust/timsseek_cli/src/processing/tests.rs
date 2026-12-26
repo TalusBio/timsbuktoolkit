@@ -42,20 +42,15 @@ pub(super) fn scorer_with_window(
         mobility_ook0: Default::default(),
         cycle_index: MS1CycleIndex::new(1),
     }];
-    let ms2 = [
-        IndexedPeak {
-            mz: 300.0,
-            intensity: 100.0,
-            mobility_ook0: Default::default(),
-            cycle_index: WindowCycleIndex::new(1),
-        },
-        IndexedPeak {
-            mz: 350.0,
-            intensity: 25.0,
-            mobility_ook0: Default::default(),
-            cycle_index: WindowCycleIndex::new(1),
-        },
-    ];
+    let ms2 =
+        [(300.0, 100.0), (350.0, 25.0), (400.0, 25.0), (450.0, 25.0)].map(|(mz, intensity)| {
+            IndexedPeak {
+                mz,
+                intensity,
+                mobility_ook0: Default::default(),
+                cycle_index: WindowCycleIndex::new(1),
+            }
+        });
     let (ms1, _) =
         IndexedPeakGroup::testing_new(ms1.into(), CycleToRTMapping::new(vec![0, end_ms]), 4);
     let (ms2, _) =
@@ -73,19 +68,21 @@ fn library(mode: ResultMode) -> ReferenceLibrary {
     let mut builder = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
     // The first two entries share a window and fragments. The third is admitted
     // but has no signal, and the fourth is rejected by the range gate.
-    let mut intensities = Vec::with_capacity(8);
-    for (sequence, mz, fragments, reference) in [
-        ("PEPTIDEK", 500.0, [300.0, 350.0], [1.0, 0.25]),
-        ("PEPTIDER", 501.0, [300.0, 350.0], [0.25, 1.0]),
-        ("PEPTIDDK", 502.0, [310.0, 360.0], [1.0, 0.25]),
-        ("PEPTIDAK", 600.0, [300.0, 350.0], [1.0, 0.25]),
+    let mut intensities = Vec::with_capacity(16);
+    for (sequence, mz, first_fragment, reference) in [
+        ("PEPTIDEK", 500.0, 300.0, [1.0, 0.25, 0.25, 0.25]),
+        ("PEPTIDER", 501.0, 300.0, [0.25, 1.0, 0.25, 0.25]),
+        ("PEPTIDDK", 502.0, 310.0, [1.0, 0.25, 0.25, 0.25]),
+        ("PEPTIDAK", 600.0, 300.0, [1.0, 0.25, 0.25, 0.25]),
     ] {
         builder.push_row(Row {
             precursor_mz: mz,
             charge: 2,
             frags: &[
-                (IonAnnot::try_from("b2").unwrap(), fragments[0]),
-                (IonAnnot::try_from("y3").unwrap(), fragments[1]),
+                (IonAnnot::try_from("b3").unwrap(), first_fragment),
+                (IonAnnot::try_from("y3").unwrap(), first_fragment + 50.0),
+                (IonAnnot::try_from("y4").unwrap(), first_fragment + 100.0),
+                (IonAnnot::try_from("y5").unwrap(), first_fragment + 150.0),
             ],
             analyte: Analyte::from_sequence(sequence).as_input(),
             is_decoy: mode == ResultMode::Rescored && mz == 501.0,
@@ -125,8 +122,8 @@ fn run_wide_passes_retain_rows_across_batches() {
         assert_eq!(report.phase3_skips.no_observed_signal, 1);
         assert_eq!(report.phase3_skips.precursor_out_of_fragmented_range, 1);
         assert_eq!(rows.capacity(), 2, "release the unscored entry's slot");
-        batches.score_shadows(&mut rows).unwrap();
-        assert!(rows[1].scoring.shadow.shadow_retained < 1.0);
+        batches.fit_scans(&mut rows).unwrap();
+        assert!(rows[1].scoring.shadow.shadow_retained < 0.01);
         if mode == ResultMode::Raw {
             let plan = RunPlan::new(&library);
             let dir = tempfile::tempdir().unwrap();

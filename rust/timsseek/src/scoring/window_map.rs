@@ -1,6 +1,6 @@
 //! Stable index group IDs with an m/z lookup and exact mobility projections.
 
-use super::shadow::bounds;
+use super::scan_fit::bounds;
 use crate::errors::TimsSeekError;
 use crate::traits::Ms2WindowAccess;
 use smallvec::SmallVec;
@@ -12,16 +12,20 @@ use timscentroid::indexing::{
     IndexedPeakGroup,
     Ms2WindowGroup,
 };
-use timscentroid::rt_mapping::WindowCycleIndex;
+use timscentroid::rt_mapping::{
+    MS1CycleIndex,
+    RTIndex,
+    WindowCycleIndex,
+};
 
 const MAX_SHAPES_PER_GROUP: usize = 8;
 const MAX_SHAPE_VERTICES: usize = 16;
-pub(super) const MAX_GROUPS_PER_ROW: usize = 4;
 const MAX_INTERVALS_PER_GROUP: usize = MAX_SHAPES_PER_GROUP * MAX_SHAPE_VERTICES / 2;
 
 pub(super) type Span = (f64, f64);
-pub(super) type Intervals = SmallVec<[Span; MAX_INTERVALS_PER_GROUP]>;
-pub(super) type Groups = SmallVec<[u16; MAX_GROUPS_PER_ROW]>;
+type Intervals = SmallVec<[Span; MAX_INTERVALS_PER_GROUP]>;
+/// Few windows hold one precursor; more spill to the heap.
+pub(super) type Groups = SmallVec<[u16; 4]>;
 
 struct MzEntry {
     id: u16,
@@ -117,67 +121,66 @@ impl<'a> WindowMap<'a> {
             .filter(move |entry| entry.upper >= lo)
     }
 
-    pub(super) fn static_group(&self, mono_mz: f64) -> Option<u16> {
-        assert!(!self.mobility);
-        self.overlapping((mono_mz, mono_mz))
-            .min_by(|left, right| {
-                let distance =
-                    |entry: &MzEntry| (mono_mz - entry.lower.midpoint(entry.upper)).abs();
-                distance(left)
-                    .total_cmp(&distance(right))
-                    .then(left.lower.total_cmp(&right.lower))
-                    .then(left.upper.total_cmp(&right.upper))
-                    .then(left.id.cmp(&right.id))
-            })
-            .map(|entry| entry.id)
-    }
-
-    pub(super) fn mobility_groups(
+    /// Every window that lets a precursor through, and the one to read its
+    /// fragments from: acquired in cycle `apex` if any was, then the greatest
+    /// mobility overlap, then the center nearest to `mono_mz`, the lightest
+    /// isotope. `mz` is the band around it. Precursors listed in the same
+    /// window are rivals.
+    pub(super) fn holding(
         &self,
+        mono_mz: f64,
         mz: Span,
         mobility: Span,
-    ) -> Result<Option<(u16, Groups)>, TimsSeekError> {
-        assert!(self.mobility);
+        apex: u32,
+    ) -> Option<(u16, Groups)> {
+        let cycle = WindowCycleIndex::from(MS1CycleIndex::new(apex));
         let mut groups = Groups::new();
-        let mut best = None;
-        let mut best_width = -1.0;
         let mut spans = Intervals::new();
+        let mut best: Option<(bool, f64, f64, u16)> = None;
         for entry in self.overlapping(mz) {
-            // A broad precursor band can cross several disjoint intervals of
-            // one group. project() already evaluates every shape in that group.
-            if groups.contains(&entry.id) {
-                continue;
-            }
             self.project(entry.id, mz, mobility, &mut spans);
             if spans.is_empty() {
                 continue;
             }
-            if groups.len() == MAX_GROUPS_PER_ROW {
-                return Err(bounds("too many MS2 groups for one shadow row"));
+            // One group can hold the band in several disjoint intervals.
+            if !groups.contains(&entry.id) {
+                groups.push(entry.id);
             }
-            groups.push(entry.id);
-            let width: f64 = spans.iter().map(|&(lo, hi)| hi - lo).sum();
-            if width > best_width || (width == best_width && best.is_some_and(|id| entry.id < id)) {
-                best = Some(entry.id);
-                best_width = width;
+            let rank = (
+                !self.peaks(entry.id).has_frame(cycle),
+                -spans.iter().map(|&(lo, hi)| hi - lo).sum::<f64>(),
+                (mono_mz - entry.lower.midpoint(entry.upper)).abs(),
+                entry.id,
+            );
+            let better = best.is_none_or(|held| {
+                rank.0
+                    .cmp(&held.0)
+                    .then(rank.1.total_cmp(&held.1))
+                    .then(rank.2.total_cmp(&held.2))
+                    .then(rank.3.cmp(&held.3))
+                    .is_lt()
+            });
+            if better {
+                best = Some(rank);
             }
         }
         assert_eq!(best.is_none(), groups.is_empty());
-        Ok(best.map(|id| (id, groups)))
+        best.map(|(.., id)| (id, groups))
     }
 
-    pub(super) fn project(&self, group: u16, mz: Span, mobility: Span, spans: &mut Intervals) {
-        assert!(self.mobility);
-        project(&self.groups[usize::from(group)].0, mz, mobility, spans);
+    /// The mobilities at which `group` lets `mz` through within `mobility`: all
+    /// of them on a run without a usable mobility axis.
+    fn project(&self, group: u16, mz: Span, mobility: Span, spans: &mut Intervals) {
+        if self.mobility {
+            project(&self.groups[usize::from(group)].0, mz, mobility, spans);
+        } else {
+            spans.clear();
+            spans.push((f64::NEG_INFINITY, f64::INFINITY));
+        }
     }
 }
 
-pub(super) fn project(
-    geometry: &QuadrupoleIsolationScheme,
-    mz: Span,
-    mobility: Span,
-    spans: &mut Intervals,
-) {
+fn project(geometry: &QuadrupoleIsolationScheme, mz: Span, mobility: Span, spans: &mut Intervals) {
     assert!(mz.0 <= mz.1);
     assert!(mobility.0 <= mobility.1);
     spans.clear();
@@ -302,29 +305,6 @@ fn merge_spans(spans: &mut [Span]) -> usize {
     written
 }
 
-pub(super) fn intersects(left: &[Span], right: &[Span]) -> bool {
-    let (mut left, mut right) = (left, right);
-    for _ in 0..left.len() + right.len() {
-        let (Some(&a), Some(&b)) = (left.first(), right.first()) else {
-            return false;
-        };
-        if intersection(a, b).is_some() {
-            return true;
-        }
-        if a.1 < b.0 {
-            left = &left[1..];
-        } else {
-            right = &right[1..];
-        }
-    }
-    false
-}
-
-pub(super) fn contains(spans: &[Span], mobility: f64) -> bool {
-    let index = spans.partition_point(|span| span.1 < mobility);
-    spans.get(index).is_some_and(|span| span.0 <= mobility)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +320,20 @@ mod tests {
         let mut spans = Intervals::new();
         project_polygon(edges, (1.5, 2.5), (0.5, 3.5), &mut spans);
         assert_eq!(spans.as_slice(), &[(0.5, 1.0), (2.0, 3.5)]);
-        assert!(!contains(&spans, 1.5));
+    }
+
+    #[test]
+    fn a_sloped_projection_is_narrower_than_its_bounding_box() {
+        let geometry: QuadrupoleIsolationScheme = serde_json::from_value(serde_json::json!([
+            {"Trapezoid": {"im": [0.80, 1.20], "mz_lo": [480.0, 520.0], "mz_hi": [505.0, 545.0]}},
+            {"Aabb": {"mz": [480.0, 545.0], "im": [1.30, 1.40]}}
+        ]))
+        .unwrap();
+        let mut intervals = Intervals::new();
+        project(&geometry, (510.0, 511.0), (0.80, 1.40), &mut intervals);
+        assert_eq!(intervals.len(), 2);
+        assert!((intervals[0].0 - 0.85).abs() < 1e-12);
+        assert!((intervals[0].1 - 1.11).abs() < 1e-12);
+        assert_eq!(intervals[1], (1.30, 1.40));
     }
 }

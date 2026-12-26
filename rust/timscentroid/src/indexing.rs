@@ -445,6 +445,11 @@ impl IndexedTimstofPeaks {
         })
     }
 
+    /// The MS1 peaks of the run.
+    pub fn ms1_peaks(&self) -> &IndexedPeakGroup<MS1CycleIndex> {
+        &self.ms1_peaks
+    }
+
     pub fn ms1_cycle_mapping(&self) -> &CycleToRTMapping<MS1CycleIndex> {
         &self.ms1_peaks.cycle_to_rt_ms
     }

@@ -111,7 +111,7 @@ impl DataProcessingError {
 
 #[derive(Debug)]
 pub enum TimsSeekError {
-    ShadowBounds {
+    ScanFitBounds {
         message: &'static str,
     },
     TimsTofPath(TimsTofPathError),
@@ -133,7 +133,7 @@ impl std::fmt::Display for TimsSeekError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rescore(error) => error.fmt(f),
-            Self::ShadowBounds { message } => write!(f, "shadow scoring: {message}"),
+            Self::ScanFitBounds { message } => write!(f, "scan fit: {message}"),
             other => write!(f, "{other:?}"),
         }
     }

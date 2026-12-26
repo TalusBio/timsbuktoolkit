@@ -1,4 +1,4 @@
-//! Single-cycle fragment evidence after subtracting a co-isolated candidate.
+//! Apex-scan fragment evidence after subtracting the scan's other candidates.
 
 use timsseek_macros::ScoreBlock;
 
