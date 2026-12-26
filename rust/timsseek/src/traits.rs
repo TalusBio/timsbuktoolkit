@@ -72,7 +72,7 @@ impl<I> ScorerQueriable for I where
 {
 }
 
-/// Phase 3 needs the isolation schedule for shadow scoring and can collect
+/// Phase 3 needs the isolation schedule for the scan fit and can collect
 /// an apex-cycle profile during the ordinary spectrum query. Calibration
 /// and standalone spectrum measurements don't require these capabilities.
 pub trait BatchIndex:
@@ -98,15 +98,25 @@ pub trait MappableRTCycles {
 /// Direct access to each MS2 group's isolation geometry and peaks.
 ///
 /// The slice position is the stable group ID for this run. Calibration and
-/// ordinary queries need only `ScorerQueriable`. Preparing shadows additionally
+/// ordinary queries need only `ScorerQueriable`. The scan fit additionally
 /// requires this capability so a query-only index cannot silently skip the pass.
 pub trait Ms2WindowAccess: MappableRTCycles {
     fn ms2_window_groups(&self) -> &[timscentroid::indexing::Ms2WindowGroup];
+
+    fn ms1_peaks(
+        &self,
+    ) -> &timscentroid::indexing::IndexedPeakGroup<timscentroid::rt_mapping::MS1CycleIndex>;
 }
 
 impl Ms2WindowAccess for timscentroid::IndexedTimstofPeaks {
     fn ms2_window_groups(&self) -> &[timscentroid::indexing::Ms2WindowGroup] {
         self.ms2_window_groups()
+    }
+
+    fn ms1_peaks(
+        &self,
+    ) -> &timscentroid::indexing::IndexedPeakGroup<timscentroid::rt_mapping::MS1CycleIndex> {
+        self.ms1_peaks()
     }
 }
 
