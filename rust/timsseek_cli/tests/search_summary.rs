@@ -111,10 +111,13 @@ fn a_search_writes_a_summary_per_run() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(rows.len(), 2);
-    for (row, (sequence, mz)) in rows.iter().zip([("PEPTIDEK", 401.0), ("PEPTIDER", 403.0)]) {
+    // The first is in the window of both cycles, and the earlier of two equal
+    // signals is its apex. The second is in the window of the second cycle only.
+    let expected = [("PEPTIDEK", 401.0, 6.0), ("PEPTIDER", 403.0, 7.8)];
+    for (row, (sequence, mz, rt)) in rows.iter().zip(expected) {
         assert_eq!(column(row, "sequence"), &Field::Str(sequence.into()));
         assert_eq!(column(row, "precursor_mz"), &Field::Double(mz));
-        assert_eq!(column(row, "obs_rt_seconds"), &Field::Float(7.8));
+        assert_eq!(column(row, "obs_rt_seconds"), &Field::Float(rt));
         assert_eq!(column(row, "is_target"), &Field::Bool(true));
     }
     assert_trace(
@@ -187,7 +190,7 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
         calibration["rt"],
         json!({"fit": {"kind": "whole_run", "reason": "no_fit"}})
     );
-    assert_eq!(calibration["ms2_mz"]["errors"]["n"], 96);
+    assert_eq!(calibration["ms2_mz"]["errors"]["n"], 64);
     assert_eq!(calibration["mobility"]["fit"]["kind"], "configured");
     assert_eq!(
         calibration.get("ms2_intensity_per_count"),

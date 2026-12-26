@@ -643,15 +643,13 @@ mod tests {
         assert_eq!(measured.by_doubly_charged, 0.0);
     }
 
-    /// The normal extraction reads any window that isolates one of the scored
-    /// precursor isotopes.
     #[test]
-    fn a_window_that_isolates_only_an_isotope_is_read() {
+    fn a_window_without_the_lightest_isotope_is_not_read() {
         let library = library(PEPTIDEK);
-        let above_monoisotopic = measure_in((465.0, 600.0), &library, &[Y5]);
-        assert!(above_monoisotopic.by_y_series > 0.0);
-        let above_the_envelope = measure_in((470.0, 600.0), &library, &[Y5]);
-        assert_eq!(above_the_envelope.by_signal, 0.0);
+        let (_, mono) = PEPTIDEK;
+        let holds = |low| measure_in((low, 600.0), &library, &[Y5]).by_signal > 0.0;
+        assert!(holds(mono + 0.05), "within the quadrupole tolerance");
+        assert!(!holds(mono + 0.2), "the heavier isotopes only");
     }
 
     #[test]

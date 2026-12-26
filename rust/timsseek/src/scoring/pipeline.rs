@@ -948,7 +948,8 @@ mod tests {
         }
     }
 
-    /// Library rows below, inside, straddling and above the 440-560 window.
+    /// Library rows below, inside and above the 440-560 window. The one at 439.5
+    /// has its heavier isotopes inside.
     fn precursor_spread_lib() -> ReferenceLibrary {
         let mut geom = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
         for precursor_mz in [300.0, 439.5, 450.0, 500.0, 559.9, 600.0, 900.0] {
@@ -984,7 +985,7 @@ mod tests {
         let scorer = one_window_scorer();
         let lib = precursor_spread_lib();
         let in_range = scorer.count_in_fragmented_range(&lib);
-        assert_eq!(in_range, 4);
+        assert_eq!(in_range, 3);
 
         let flats: Vec<_> = lib.geometry().flats().collect();
         let calibration = ScoringCalibration::broad(
@@ -1007,10 +1008,10 @@ mod tests {
                 })
                 .map(|row| row.scoring.identity.precursor_mz)
                 .collect::<Vec<_>>();
-            assert_eq!(skips.precursor_out_of_fragmented_range, 3);
+            assert_eq!(skips.precursor_out_of_fragmented_range, 4);
             assert_eq!(skips.no_observed_signal, 1);
-            assert_eq!(skips.total(), 4);
-            assert_eq!(results, [439.5, 500.0, 559.9]);
+            assert_eq!(skips.total(), 5);
+            assert_eq!(results, [500.0, 559.9]);
             assert_eq!(
                 in_range,
                 lib.len() - usize::try_from(skips.precursor_out_of_fragmented_range).unwrap()

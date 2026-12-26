@@ -964,6 +964,54 @@ mod mz_tolerance_tests {
     }
 
     #[test]
+    fn fragments_come_from_the_windows_that_hold_the_lightest_isotope() {
+        // Isotopes at 500, 500.5 and 501. Window `i` has a fragment peak of
+        // height `1 << i`.
+        for (windows, read) in [
+            // The second holds the two heavier isotopes only.
+            ([(490.0, 500.3), (500.3, 510.0)], 0b01),
+            // Both hold it: they overlap, or their edge is within the tolerance.
+            ([(490.0, 502.0), (498.0, 510.0)], 0b11),
+            ([(490.0, 500.05), (500.05, 510.0)], 0b11),
+            ([(500.3, 510.0), (510.0, 520.0)], 0b00),
+        ] {
+            let rts = || vec![0, 1000, 2000];
+            let ms1 = vec![peak::<MS1CycleIndex>(500.0, 1.0)];
+            let (ms1, _) = IndexedPeakGroup::testing_new(ms1, CycleToRTMapping::new(rts()), 4);
+            let groups = windows.iter().enumerate().map(|(i, &(low, high))| {
+                let window =
+                    QuadrupoleIsolationScheme::from_xxyy([(low, high, 0.5, 1.5)].into_iter());
+                let peaks = vec![peak::<WindowCycleIndex>(300.0, (1 << i) as f32)];
+                let (peaks, _) =
+                    IndexedPeakGroup::testing_new(peaks, CycleToRTMapping::new(rts()), 4);
+                (window, peaks)
+            });
+            let index = IndexedTimstofPeaks::from_parts(ms1, groups.collect());
+            let source = OwnedTarget::<usize>::builder()
+                .id(1)
+                .mobility_ook0(1.0)
+                .rt_value(1.0)
+                .precursor(500.0, 2)
+                .precursor_labels(tinyvec::tiny_vec!(0, 1, 2))
+                .fragment_labels(tinyvec::tiny_vec!(0usize))
+                .fragment_mzs(vec![300.0])
+                .try_build()
+                .unwrap();
+            let rt = ResolvedRt::from_mapping(
+                RtSelection::FullRun,
+                &RtTolerance::Unrestricted,
+                index.ms1_cycle_mapping(),
+            )
+            .unwrap();
+            let query = ExtractionQuery::new(&source, rt);
+            let mut spectrum = SpectralCollector::<usize, f32>::new(&query);
+            index.add_query(&mut spectrum, &PeakTolerance::default());
+            let (_, height) = spectrum.iter_fragments().next().unwrap();
+            assert_eq!(*height as u32, read, "{windows:?}");
+        }
+    }
+
+    #[test]
     fn precursor_and_fragment_queries_use_their_own_mz_windows() {
         let (ms1, _) = IndexedPeakGroup::testing_new(
             vec![peak::<MS1CycleIndex>(500.0, 1.0), peak(500.03, 2.0)],

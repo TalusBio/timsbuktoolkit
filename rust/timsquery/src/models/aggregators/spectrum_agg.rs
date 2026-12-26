@@ -41,8 +41,7 @@ pub struct SpectralCollector<T: KeyLike, V: Default + ValueLike> {
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
-    /// Cached from `Target::precursor_mz_limits()` -- skips
-    /// negative-isotope labels, do NOT recompute from mono_mz + charge.
+    /// Cached from `Target::precursor_mz_limits()` at reset.
     pub precursor_mz_limits: (f64, f64),
     // Labels + mzs: arrays carry only intensities, so we need separate storage.
     pub precursor_labels: TinyVec<[i8; SPEC_INLINE_CAP]>,

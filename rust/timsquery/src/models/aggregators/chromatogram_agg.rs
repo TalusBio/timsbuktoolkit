@@ -35,8 +35,7 @@ pub struct ChromatogramCollector<T: KeyLike, V: ArrayElement + ValueLike> {
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
-    /// Cached from `Target::precursor_mz_limits()` at reset
-    /// (skips negative-isotope labels -- do not derive from mono_mz + charge alone).
+    /// Cached from `Target::precursor_mz_limits()` at reset.
     pub precursor_mz_limits: (f64, f64),
 
     // mz_order inside each array IS the (key, mz) list we need for iteration --

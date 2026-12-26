@@ -286,8 +286,8 @@ impl ScanFitRun<'_> {
     }
 
     fn precursor_band(&self, query: &RefQuery<'_>) -> Span {
-        let mono = query.mono_precursor_mz() as f32;
-        let mz = self.tolerance.quad_range_f32((mono, mono));
+        let (low, high) = query.precursor_mz_limits();
+        let mz = self.tolerance.quad_range_f32((low as f32, high as f32));
         (f64::from(mz.start()), f64::from(mz.end()))
     }
 
