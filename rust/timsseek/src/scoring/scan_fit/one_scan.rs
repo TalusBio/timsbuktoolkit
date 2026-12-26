@@ -194,8 +194,8 @@ impl ScanFitRun<'_> {
             let own = (mobility(row) / BIN_STEP).floor() as i32;
             mobility(row).is_finite() && (own == bin || own - 1 == bin)
         };
-        for bin in lowest..=highest {
-            let start = (bin as f32 * BIN_STEP).max(0.0);
+        for bin in lowest.max(0)..=highest {
+            let start = bin as f32 * BIN_STEP;
             let end = start + BIN_WIDTH;
             scratch.pool.clear();
             scratch.pool.extend(
@@ -402,11 +402,16 @@ fn observe(
         let after = channels.get(at + 1).copied();
         let mut observed = 0.0;
         peaks.for_each_peak_near(&mut hint, own.range, cycles, mobility, |peak| {
-            let distance = (peak.mz - own.center).abs();
+            // The tolerance is off center by the calibrated m/z error.
+            let off = |channel: Channel| {
+                let range = channel.range;
+                (peak.mz - range.start().midpoint(range.end())).abs()
+            };
+            let distance = off(own);
             let to = |other: Option<Channel>| {
                 other
                     .filter(|other| other.range.contains(peak.mz))
-                    .map_or(f32::INFINITY, |other| (peak.mz - other.center).abs())
+                    .map_or(f32::INFINITY, off)
             };
             if distance < to(before) && distance <= to(after) {
                 observed += f64::from(peak.intensity);
@@ -527,5 +532,38 @@ fn share_out(
     Fitted {
         intensity: beta.map(|value| value * observed),
         owner,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use timscentroid::indexing::IndexedPeak;
+    use timscentroid::rt_mapping::{
+        CycleToRTMapping,
+        RTIndex,
+    };
+
+    #[test]
+    fn a_shifted_peak_goes_to_the_channel_it_was_shifted_from() {
+        // Everything is measured 6 mDa too high; so is the ion at 500.000.
+        let peak = IndexedPeak {
+            mz: 500.006,
+            intensity: 3.0,
+            mobility_ook0: f16::ONE,
+            cycle_index: WindowCycleIndex::new(0),
+        };
+        let (peaks, _) =
+            IndexedPeakGroup::testing_new(vec![peak], CycleToRTMapping::new(vec![0]), 4);
+        let mut channels = [500.0f32, 500.011].map(|center| Channel {
+            first: 0,
+            end: 1,
+            center,
+            range: TupleRange::try_new(center - 0.006, center + 0.018).unwrap(),
+            observed: 0.0,
+            fitted: 0.0,
+        });
+        observe(&peaks, 0, Unrestricted, &mut channels);
+        assert_eq!(channels.map(|channel| channel.observed), [3.0, 0.0]);
     }
 }
