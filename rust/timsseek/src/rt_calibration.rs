@@ -772,7 +772,7 @@ impl CalibrationResult {
         if let Some(model) = crate::mobility_fit::Fit::learn(&samples, sigma) {
             tracing::info!(
                 ?model,
-                "Applying MS2 mobility model to primary extraction, spectra and shadows"
+                "Applying MS2 mobility model to primary extraction, spectra and the scan fit"
             );
             self.scoring.bounds.install_mobility(model);
         } else if !samples.is_empty() {

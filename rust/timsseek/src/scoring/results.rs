@@ -23,9 +23,10 @@ use super::blocks::primary::PrimaryScores;
 use super::blocks::relative_intensities::RelativeIntensities;
 use super::blocks::result_meta::ResultMeta;
 use super::blocks::rt::Rt;
+use super::blocks::scan_fit::ScanFitScores;
 use super::blocks::shadow::ShadowScores;
 use super::blocks::transmission::Transmission;
-use super::shadow::ShadowContext;
+use super::scan_fit::ScanContext;
 
 /// Shared scoring fields produced by Phase 3, as a composition of typed
 /// blocks. Each block owns its parquet/ML projections (`columns`, the lane
@@ -81,6 +82,8 @@ pub struct ScoringFields {
     #[block]
     pub shadow: ShadowScores,
     #[block]
+    pub scan_fit: ScanFitScores,
+    #[block]
     pub transmission: Transmission,
     #[block]
     pub poisson: PoissonEvidence,
@@ -114,8 +117,8 @@ pub(super) struct ApexLocation {
 #[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub scoring: ScoringFields,
-    /// Run-local apex context, read by shadow scoring and kept to the write.
-    pub(super) shadow_context: Option<ShadowContext>,
+    /// Run-local apex context, read by the scan fit and kept to the write.
+    pub(super) scan_context: Option<ScanContext>,
     /// Where main scoring picked the apex; `None` only for assembled fixtures.
     pub(super) apex: Option<ApexLocation>,
     /// `None` until rescoring assigns the discriminant score and q-value, so a
@@ -128,7 +131,7 @@ impl ScoredCandidate {
     pub fn new(scoring: ScoringFields) -> Self {
         Self {
             scoring,
-            shadow_context: None,
+            scan_context: None,
             apex: None,
             meta: None,
         }
@@ -166,6 +169,7 @@ impl alloc_track::HeapSize for ScoringFields {
             ion_errors: _,
             rel_intensities: _,
             shadow: _,
+            scan_fit: _,
             poisson: _,
             transmission: _,
             apex_profile: _,
@@ -177,10 +181,10 @@ impl alloc_track::HeapSize for ScoringFields {
 
 impl alloc_track::HeapSize for ScoredCandidate {
     fn heap_bytes(&self) -> usize {
-        // `ShadowContext` and `ResultMeta` are plain values.
+        // `ScanContext` and `ResultMeta` are plain values.
         let Self {
             scoring,
-            shadow_context: _,
+            scan_context: _,
             apex: _,
             meta: _,
         } = self;

@@ -118,26 +118,6 @@ impl<State: Send> BlockWorkers<State> {
         }
         result
     }
-
-    pub(crate) fn map_into<Item: Sync, Output: Send>(
-        &mut self,
-        items: &[Item],
-        output: &mut [Output],
-        init: impl Fn() -> State + Sync,
-        map: impl Fn(&mut State, &Item) -> Output + Sync,
-    ) {
-        assert_eq!(items.len(), output.len());
-        let chunk_len = self.chunk_len(items.len());
-        self.run(
-            items.chunks(chunk_len).zip(output.chunks_mut(chunk_len)),
-            init,
-            |state, (items, output)| {
-                for (item, destination) in items.iter().zip(output) {
-                    *destination = map(state, item);
-                }
-            },
-        );
-    }
 }
 
 /// Per-chunk accumulate over fixed `chunk_len` blocks, then a sequential merge

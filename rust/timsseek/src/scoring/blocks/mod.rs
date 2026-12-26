@@ -56,6 +56,7 @@ pub mod primary;
 pub mod relative_intensities;
 pub mod result_meta;
 pub mod rt;
+pub mod scan_fit;
 pub mod sequence_counts;
 pub mod shadow;
 pub mod transmission;

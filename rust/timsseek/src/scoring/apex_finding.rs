@@ -169,7 +169,7 @@ impl<'a, K: KeyLike> Located<'a, K> {
     }
 }
 
-/// The apex-stage score blocks at one [`Located`], plus the FWHM the shadows
+/// The apex-stage score blocks at one [`Located`], plus the FWHM the scan fit
 /// and the calibrant dump read. Main scoring, the calibrant dump and the
 /// viewers share this one result; the apex RT is the pick's
 /// ([`Pick::retention_time_ms`]).
