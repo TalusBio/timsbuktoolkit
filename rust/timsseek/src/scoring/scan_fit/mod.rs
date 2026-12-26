@@ -6,10 +6,14 @@
 //! scan (window, cycle)  -> pool: best main scores with an apex within `radius`
 //! pool                  -> channels: predicted m/z, shared when they coincide
 //! channels x peptides   -> one non-negative sparse fit
-//! peptide x scan        -> `Share`, sorted by peptide, reduced to `ScanFitScores`
+//! peptide x scan        -> `Share`, added to the peptide's `Total` of the window
+//! totals of a peptide   -> `ScanFitScores`
 //! apex scan of any peptide, pooled or not
 //!                       -> what the rest of the pool leaves of it: `ShadowScores`
 //! ```
+//!
+//! Windows run in parallel and the scans of a window in time order, so sums
+//! have a fixed order and memory grows with the peptides, not with their scans.
 
 mod one_scan;
 mod order;
@@ -34,10 +38,7 @@ use crate::traits::{
     Ms2WindowAccess,
     ScorerQueriable,
 };
-use crate::utils::maybe_par::{
-    self,
-    BlockWorkers,
-};
+use crate::utils::maybe_par;
 use half::f16;
 use one_scan::{
     Collected,
@@ -52,6 +53,7 @@ use order::{
     RowOrder,
 };
 use smallvec::SmallVec;
+use std::collections::HashMap;
 use std::num::NonZeroU16;
 use timscentroid::indexing::IndexedPeakGroup;
 use timscentroid::rt_mapping::{
@@ -72,6 +74,8 @@ use timsquery::{
 };
 
 const MAX_HALF_WIDTH: u16 = 16;
+/// Cycles in which a peptide can be pooled, its apex in the middle.
+const MAX_TRACE: usize = 2 * MAX_HALF_WIDTH as usize + 1;
 const MS1_MOBILITY_FRACTION: f32 = 0.03;
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +98,81 @@ pub(super) struct ScanFitRun<'a> {
     overlap_tolerance: MzTolerance,
     n_cycles: u32,
     n_offsets: u32,
+}
+
+/// Running total of one peptide over the scans of one window.
+struct Total {
+    peptide: FlatIdx,
+    apex: u32,
+    mobility: f32,
+    scans: u32,
+    kept: u32,
+    /// In the order of [`Total::add`].
+    sums: [f64; 9],
+    /// Own and all coefficients at the apex.
+    at_apex: [f64; 2],
+    left: [f64; MAX_IONS],
+    /// Coefficient by cycle, NaN where the peptide was not fitted.
+    trace: [f32; MAX_TRACE],
+}
+
+impl Total {
+    fn new(share: &Share) -> Self {
+        Self {
+            peptide: share.peptide,
+            apex: share.apex,
+            mobility: share.mobility,
+            scans: 0,
+            kept: 0,
+            sums: [0.0; 9],
+            at_apex: [0.0; 2],
+            left: [0.0; MAX_IONS],
+            trace: [f32::NAN; MAX_TRACE],
+        }
+    }
+
+    /// Adds one scan. Mobility bins overlap: the scan counts once however many
+    /// of them hold the peptide.
+    fn add(&mut self, cycle: u32, bins: &[Share]) {
+        let weight = 1.0 / bins.len() as f64;
+        self.scans += 1;
+        self.kept += u32::from(bins.iter().any(|share| share.coefficient > 0.0));
+        let mut coefficient = 0.0;
+        for share in bins {
+            assert_eq!(share.peptide, self.peptide);
+            coefficient += f64::from(share.coefficient);
+            let values = [
+                share.coefficient,
+                share.all_coefficients,
+                share.needed,
+                share.squared,
+                share.matched,
+                share.matched_shared,
+                share.active,
+                share.observed,
+                share.unexplained,
+            ];
+            for (total, value) in self.sums.iter_mut().zip(values) {
+                *total += weight * f64::from(value);
+            }
+            for (total, value) in self.left.iter_mut().zip(share.left) {
+                *total += weight * f64::from(value);
+            }
+            if cycle == self.apex {
+                self.at_apex[0] += weight * f64::from(share.coefficient);
+                self.at_apex[1] += weight * f64::from(share.all_coefficients);
+            }
+        }
+        let at = cycle + u32::from(MAX_HALF_WIDTH) - self.apex;
+        self.trace[at as usize] = (coefficient / bins.len() as f64) as f32;
+    }
+}
+
+/// What one window gives: one entry per peptide in each table.
+struct WindowFits {
+    scans: usize,
+    totals: Vec<Total>,
+    leftovers: Vec<(FlatIdx, ShadowScores)>,
 }
 
 /// Both tables are sorted by peptide.
@@ -292,64 +371,95 @@ impl ScanFitRun<'_> {
         Ok(Csr { offsets, rows })
     }
 
-    /// Scores of every peptide fitted in at least one scan and, in one pass,
-    /// what the others leave of every peptide at its apex.
+    /// Scores of every peptide fitted in at least one scan, and what the others
+    /// leave of every peptide at its apex.
     fn fit_scans(&self, index: &Csr, order: &RowOrder<'_>) -> ScanFits {
         let radius = pool_radius(order);
-        let mut scans = Vec::new();
-        for group in 0..self.windows.group_count() as u16 {
-            let peaks = self.windows.peaks(group);
-            scans.extend(
-                (0..self.n_cycles)
-                    .filter(|&cycle| peaks.has_frame(window_cycle(cycle)))
-                    .map(|cycle| Scan { group, cycle }),
-            );
-        }
         let visits = self.visits(order, radius);
-        let Collected {
-            mut shares,
-            mut leftovers,
-        } = BlockWorkers::new().fold_reduce(
-            &scans,
-            Scratch::default,
-            |scratch, scans| {
-                let mut found = Collected::default();
-                for &scan in scans {
-                    let bucket = self.bucket(scan.group, scan.cycle);
-                    let first = visits.partition_point(|visit| visit.0 < bucket);
-                    let count = visits[first..].partition_point(|visit| visit.0 == bucket);
-                    let visitors = &visits[first..first + count];
-                    self.fit_scan(index, order, scan, visitors, radius, scratch, &mut found);
-                }
-                found
-            },
-            |all, mut part| {
-                all.shares.append(&mut part.shares);
-                all.leftovers.append(&mut part.leftovers);
-            },
-        );
-        let fits = shares.len();
-        maybe_par::sort_by(&mut shares, |a, b| {
-            (a.peptide, a.cycle, a.group).cmp(&(b.peptide, b.cycle, b.group))
+        let groups: Vec<u16> = (0..self.windows.group_count() as u16).collect();
+        let windows = maybe_par::map(&groups, |&group| {
+            self.fit_window(index, order, group, &visits, radius)
         });
-        let peptides: Vec<&[Share]> = shares.chunk_by(|a, b| a.peptide == b.peptide).collect();
-        let scores: Vec<_> = maybe_par::map(&peptides, |shares| {
-            (shares[0].peptide, self.reduce(shares, order))
+        let scans: usize = windows.iter().map(|window| window.scans).sum();
+        let mut totals = Vec::with_capacity(windows.iter().map(|w| w.totals.len()).sum());
+        let mut leftovers = Vec::with_capacity(visits.len());
+        for mut window in windows {
+            totals.append(&mut window.totals);
+            leftovers.append(&mut window.leftovers);
+        }
+        // Stable: the totals of a peptide stay in window order.
+        maybe_par::sort_by(&mut totals, |a, b| a.peptide.cmp(&b.peptide));
+        maybe_par::sort_by(&mut leftovers, |a, b| a.0.cmp(&b.0));
+        let peptides: Vec<&[Total]> = totals.chunk_by(|a, b| a.peptide == b.peptide).collect();
+        let scores: Vec<_> = maybe_par::map(&peptides, |totals| {
+            (totals[0].peptide, self.reduce(totals, order))
         });
         tracing::info!(
-            scans = scans.len(),
+            windows = groups.len(),
+            scans,
             radius,
-            fits,
+            totals = totals.len(),
             peptides = scores.len(),
-            visits = visits.len(),
+            leftovers = leftovers.len(),
             "Joint scan fit"
         );
-        maybe_par::sort_by(&mut leftovers, |a, b| a.0.cmp(&b.0));
-        let leftovers = leftovers
-            .chunk_by(|a, b| a.0 == b.0)
-            .map(|bins| (bins[0].0, mean(bins)))
-            .collect();
         ScanFits { scores, leftovers }
+    }
+
+    /// Fits the scans of one window in time order.
+    fn fit_window(
+        &self,
+        index: &Csr,
+        order: &RowOrder<'_>,
+        group: u16,
+        visits: &[(usize, u32)],
+        radius: u32,
+    ) -> WindowFits {
+        let peaks = self.windows.peaks(group);
+        let mut scratch = Scratch::default();
+        let mut found = Collected::default();
+        let mut slots = HashMap::<FlatIdx, usize>::new();
+        let mut window = WindowFits {
+            scans: 0,
+            totals: Vec::new(),
+            leftovers: Vec::new(),
+        };
+        for cycle in (0..self.n_cycles).filter(|&cycle| peaks.has_frame(window_cycle(cycle))) {
+            let bucket = self.bucket(group, cycle);
+            let first = visits.partition_point(|visit| visit.0 < bucket);
+            let count = visits[first..].partition_point(|visit| visit.0 == bucket);
+            let visitors = &visits[first..first + count];
+            let scan = Scan { group, cycle };
+            found.shares.clear();
+            found.leftovers.clear();
+            self.fit_scan(
+                index,
+                order,
+                scan,
+                visitors,
+                radius,
+                &mut scratch,
+                &mut found,
+            );
+            window.scans += 1;
+
+            found.shares.sort_by_key(|share| share.peptide);
+            for bins in found.shares.chunk_by(|a, b| a.peptide == b.peptide) {
+                let slot = *slots.entry(bins[0].peptide).or_insert_with(|| {
+                    window.totals.push(Total::new(&bins[0]));
+                    window.totals.len() - 1
+                });
+                window.totals[slot].add(cycle, bins);
+            }
+            found.leftovers.sort_by_key(|leftover| leftover.0);
+            window.leftovers.extend(
+                found
+                    .leftovers
+                    .chunk_by(|a, b| a.0 == b.0)
+                    .map(|bins| (bins[0].0, mean(bins))),
+            );
+        }
+        window
     }
 
     /// Every row with the bucket of the one scan its leftover is taken from,
@@ -380,46 +490,25 @@ impl ScanFitRun<'_> {
         visits
     }
 
-    fn reduce(&self, shares: &[Share], order: &RowOrder<'_>) -> ScanFitScores {
-        let Share {
+    /// Scores of one peptide from its totals, one per window that holds it.
+    fn reduce(&self, totals: &[Total], order: &RowOrder<'_>) -> ScanFitScores {
+        let Total {
             peptide,
             apex,
             mobility,
             ..
-        } = shares[0];
+        } = totals[0];
         let query = order.library.item_at(peptide);
-        let mut sum = [0.0f64; 9];
-        let mut at_apex = [0.0f64; 2];
-        let mut left = [0.0f64; MAX_IONS];
-        let (mut scans, mut kept) = (0u32, 0u32);
-        for frame in shares.chunk_by(|a, b| (a.cycle, a.group) == (b.cycle, b.group)) {
-            // Mobility bins overlap: a frame counts once however many hold it.
-            let weight = 1.0 / frame.len() as f64;
-            scans += 1;
-            kept += u32::from(frame.iter().any(|share| share.coefficient > 0.0));
-            for share in frame {
-                let values = [
-                    share.coefficient,
-                    share.all_coefficients,
-                    share.needed,
-                    share.squared,
-                    share.matched,
-                    share.matched_shared,
-                    share.active,
-                    share.observed,
-                    share.unexplained,
-                ];
-                for (total, value) in sum.iter_mut().zip(values) {
-                    *total += weight * f64::from(value);
-                }
-                for (total, value) in left.iter_mut().zip(share.left) {
-                    *total += weight * f64::from(value);
-                }
-                if share.cycle == apex {
-                    at_apex[0] += weight * f64::from(share.coefficient);
-                    at_apex[1] += weight * f64::from(share.all_coefficients);
-                }
-            }
+        let mut sums = [0.0; 9];
+        let mut at_apex = [0.0; 2];
+        let mut left = [0.0; MAX_IONS];
+        let (mut scans, mut kept) = (0, 0);
+        for total in totals {
+            scans += total.scans;
+            kept += total.kept;
+            add_each(&mut sums, &total.sums);
+            add_each(&mut at_apex, &total.at_apex);
+            add_each(&mut left, &total.left);
         }
         let [
             own,
@@ -431,12 +520,17 @@ impl ScanFitRun<'_> {
             active,
             observed,
             unexplained,
-        ] = sum;
-        let trace: SmallVec<[(u32, f64); 2 * MAX_HALF_WIDTH as usize + 1]> = shares
-            .chunk_by(|a, b| a.cycle == b.cycle)
-            .map(|cycle| {
-                let sum: f64 = cycle.iter().map(|s| f64::from(s.coefficient)).sum();
-                (cycle[0].cycle, sum / cycle.len() as f64)
+        ] = sums;
+        let trace: SmallVec<[(u32, f64); MAX_TRACE]> = (0..MAX_TRACE)
+            .filter_map(|at| {
+                let found = totals.iter().map(|total| total.trace[at]);
+                let (sum, count) = found
+                    .filter(|value| !value.is_nan())
+                    .fold((0.0, 0u32), |(sum, count), v| {
+                        (sum + f64::from(v), count + 1)
+                    });
+                let cycle = apex + at as u32;
+                (count > 0).then(|| (cycle - u32::from(MAX_HALF_WIDTH), sum / f64::from(count)))
             })
             .collect();
         let shift = trace
@@ -465,7 +559,7 @@ impl ScanFitRun<'_> {
         query: &RefQuery<'_>,
         mobility: f32,
         trace: &[(u32, f64)],
-    ) -> SmallVec<[f64; 2 * MAX_HALF_WIDTH as usize + 1]> {
+    ) -> SmallVec<[f64; MAX_TRACE]> {
         let mut signal = SmallVec::from_elem(0.0, trace.len());
         if trace.len() < 3 {
             return signal;
@@ -553,6 +647,12 @@ fn mean(bins: &[(FlatIdx, ShadowScores)]) -> ShadowScores {
         shadow_cosine: over(|scores| scores.shadow_cosine),
         shadow_retained: over(|scores| scores.shadow_retained),
         shadow_lost: over(|scores| scores.shadow_lost),
+    }
+}
+
+fn add_each<const N: usize>(total: &mut [f64; N], values: &[f64; N]) {
+    for (total, value) in total.iter_mut().zip(values) {
+        *total += value;
     }
 }
 

@@ -61,7 +61,6 @@ struct Ion {
     weight: f64,
     column: u8,
     slot: u8,
-    channel: u16,
 }
 
 /// Fragments too close to tell apart: one row of the fit.
@@ -76,11 +75,10 @@ struct Channel {
 }
 
 /// What one peptide got in one fit. Intensities are in the scan's units.
+/// Lives until its scan is added to the peptide's `Total`.
 #[derive(Clone, Copy)]
 pub(super) struct Share {
     pub(super) peptide: FlatIdx,
-    pub(super) group: u16,
-    pub(super) cycle: u32,
     pub(super) apex: u32,
     pub(super) mobility: f32,
     pub(super) coefficient: f32,
@@ -112,8 +110,8 @@ struct Fitted {
     owner: [usize; MAX_COLUMNS],
 }
 
-/// What the workers collect. A mobility run has up to two leftovers per
-/// peptide, one per bin that holds it.
+/// What one scan gives. In a mobility run a peptide is in up to two bins and
+/// has one entry per bin.
 #[derive(Default)]
 pub(super) struct Collected {
     pub(super) shares: Vec<Share>,
@@ -238,7 +236,7 @@ impl ScanFitRun<'_> {
         } = scratch;
         self.lay_out(order, pool, ions, channels);
         observe(peaks, scan.cycle, mobility, channels);
-        let fitted = share_out(order, scan, pool, ions, channels, &mut found.shares);
+        let fitted = share_out(order, pool, ions, channels, &mut found.shares);
         for row in visitors {
             let (column, own_ions, own_channels) = match pool.iter().position(|&p| p == row) {
                 Some(column) => (column, &*ions, &*channels),
@@ -275,7 +273,6 @@ impl ScanFitRun<'_> {
                         weight,
                         column: column as u8,
                         slot: slot as u8,
-                        channel: 0,
                     }),
             );
         }
@@ -288,9 +285,6 @@ impl ScanFitRun<'_> {
             let count = ions[first..].partition_point(|ion| ion.mz <= reach);
             let end = first + count.max(1);
             let (low, high) = (ions[first].mz, ions[end - 1].mz);
-            for ion in &mut ions[first..end] {
-                ion.channel = channels.len() as u16;
-            }
             channels.push(Channel {
                 first,
                 end,
@@ -406,7 +400,6 @@ fn observe(
 /// Fits the pool to the channels and records what each member gets.
 fn share_out(
     order: &RowOrder<'_>,
-    scan: Scan,
     pool: &[u32],
     ions: &[Ion],
     channels: &mut [Channel],
@@ -465,8 +458,6 @@ fn share_out(
         let coefficient = beta[owner[column]];
         shares.push(Share {
             peptide: context.flat,
-            group: scan.group,
-            cycle: scan.cycle,
             apex: context.apex_cycle,
             mobility: order.candidates[row as usize].scoring.mobility.obs_mobility,
             coefficient: (coefficient * observed) as f32,
