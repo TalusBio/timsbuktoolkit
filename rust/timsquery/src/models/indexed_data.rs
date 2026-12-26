@@ -71,7 +71,10 @@ use crate::models::aggregators::{
     PointIntensityAggregator,
     SpectralCollector,
 };
-use crate::models::tolerance::MzTolerance;
+use crate::models::tolerance::{
+    MzTolerance,
+    isolation_mzs,
+};
 use crate::traits::queriable_data::HasQueryData;
 use crate::traits::{
     PeakAddable,
@@ -107,13 +110,29 @@ use timscentroid::{
 ///
 /// This struct centralizes the tolerance-to-range conversion logic that's used
 /// across all aggregator implementations, reducing code duplication.
-#[derive(Clone, Copy)]
-struct QueryRanges {
+#[derive(Clone)]
+struct QueryRanges<M> {
     ms2_mz: MzTolerance,
-    quad_range: TupleRange<f32>,
+    /// Ranges of precursor m/z. A window that meets any of them is read.
+    quad_ranges: M,
     im_range: OptionallyRestricted<TupleRange<f16>>,
     ms1_cycle_range: OptionallyRestricted<TupleRange<MS1CycleIndex>>,
     ms2_cycle_range: OptionallyRestricted<TupleRange<WindowCycleIndex>>,
+}
+
+/// The mobilities within `mobility` at which a window lets any of `mz_ranges`
+/// through, as one span. `None` when it lets none of them through.
+pub fn isolated_mobility(
+    window: &QuadrupoleIsolationScheme,
+    mz_ranges: impl Iterator<Item = TupleRange<f32>>,
+    mobility: TupleRange<f16>,
+) -> Option<(f64, f64)> {
+    let mobility = (mobility.start().to_f64(), mobility.end().to_f64());
+    mz_ranges
+        .filter_map(|mz| {
+            window.intersects_ranges((f64::from(mz.start()), f64::from(mz.end())), mobility)
+        })
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// Whether the mobility axis may be used to filter peaks for this query.
@@ -144,55 +163,50 @@ fn im_axis_filterable(run: &MobilityKind, lib: &MobilityKind) -> bool {
     }
 }
 
-impl QueryRanges {
-    /// Compute query ranges from query data + tolerance.
-    fn from_query_data<FH: KeyLike>(
-        query: &impl crate::traits::queriable_data::HasQueryData<FH>,
-        tolerance: &PeakTolerance,
-        run_mobility: &MobilityKind,
-        rt_ms_to_cycle: impl Fn(u32) -> MS1CycleIndex,
-    ) -> Self {
-        let prec_mz_limits = query.precursor_mz_limits();
-        let quad_range =
-            tolerance.quad_range_f32((prec_mz_limits.0 as f32, prec_mz_limits.1 as f32));
-        let im_range = if im_axis_filterable(run_mobility, &query.mobility_kind()) {
-            tolerance.mobility_range_f16(query.mobility_ook0())
-        } else {
-            Unrestricted
-        };
-        let ms1_cycle_range = Restricted(query.rt().cycle_range(rt_ms_to_cycle));
-        let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
+/// Compute query ranges from query data + tolerance.
+fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
+    query: &Q,
+    tolerance: &PeakTolerance,
+    run_mobility: &MobilityKind,
+    rt_ms_to_cycle: F,
+) -> QueryRanges<impl Iterator<Item = TupleRange<f32>> + Clone + use<FH, Q, F>> {
+    let im_range = if im_axis_filterable(run_mobility, &query.mobility_kind()) {
+        tolerance.mobility_range_f16(query.mobility_ook0())
+    } else {
+        Unrestricted
+    };
+    let ms1_cycle_range = Restricted(query.rt().cycle_range(rt_ms_to_cycle));
+    let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
 
-        Self {
-            ms2_mz: tolerance.ms2,
-            quad_range,
-            im_range,
-            ms1_cycle_range,
-            ms2_cycle_range,
-        }
+    QueryRanges {
+        ms2_mz: tolerance.ms2,
+        quad_ranges: tolerance.isolation_ranges(isolation_mzs(query.precursor_mono_mz())),
+        im_range,
+        ms1_cycle_range,
+        ms2_cycle_range,
     }
+}
 
-    fn covering_quad_range(self, other: TupleRange<f32>) -> Self {
-        Self {
-            quad_range: TupleRange::try_new(
-                self.quad_range.start().min(other.start()),
-                self.quad_range.end().max(other.end()),
-            )
-            .expect("union of ordered quadrupole ranges"),
-            ..self
+impl<M: Iterator<Item = TupleRange<f32>> + Clone> QueryRanges<M> {
+    /// These ranges for other precursor m/z.
+    fn with_quad_ranges<N>(&self, quad_ranges: N) -> QueryRanges<N> {
+        QueryRanges {
+            ms2_mz: self.ms2_mz,
+            quad_ranges,
+            im_range: self.im_range,
+            ms1_cycle_range: self.ms1_cycle_range,
+            ms2_cycle_range: self.ms2_cycle_range,
         }
     }
 
     fn intersects(&self, geometry: &QuadrupoleIsolationScheme) -> bool {
-        geometry.intersects(
-            (
-                f64::from(self.quad_range.start()),
-                f64::from(self.quad_range.end()),
-            ),
-            self.im_range
-                .map(|r| (r.start().to_f64(), r.end().to_f64()))
-                .unwrap_or((f64::MIN, f64::MAX)),
-        )
+        let im_range = self
+            .im_range
+            .map(|r| (r.start().to_f64(), r.end().to_f64()))
+            .unwrap_or((f64::MIN, f64::MAX));
+        self.quad_ranges
+            .clone()
+            .any(|mz| geometry.intersects((f64::from(mz.start()), f64::from(mz.end())), im_range))
     }
 
     /// Visit every matching isolation group once, in index order, even if no
@@ -203,7 +217,9 @@ impl QueryRanges {
         index: &IndexedTimstofPeaks,
         mut visit: impl FnMut(&QuadrupoleIsolationScheme, FragmentScan<'_>),
     ) {
-        for (geometry, peaks) in index.filter_precursor_ranges(self.quad_range, self.im_range) {
+        for (geometry, peaks) in
+            index.filter_precursor_ranges(self.quad_ranges.clone(), self.im_range)
+        {
             let scan = FragmentScan {
                 peaks,
                 mz: self.ms2_mz,
@@ -223,10 +239,7 @@ impl QueryRanges {
         quad_info: &QuadrupoleIsolationScheme,
     ) -> OptionallyRestricted<TupleRange<f16>> {
         self.im_range.map(|x| {
-            let tmp = quad_info.intersects_ranges(
-                (self.quad_range.start() as f64, self.quad_range.end() as f64),
-                (x.start().to_f64(), x.end().to_f64()),
-            );
+            let tmp = isolated_mobility(quad_info, self.quad_ranges.clone(), x);
             let tmp =
                 tmp.expect("Since we filtered based on the mz+ims there should always be a match");
             (f16::from_f32(tmp.0 as f32), f16::from_f32(tmp.1 as f32))
@@ -315,10 +328,9 @@ impl FragmentScan<'_> {
 
 impl<FH: KeyLike> QueriableData<PointIntensityAggregator<FH>> for IndexedTimstofPeaks {
     fn add_query(&self, aggregator: &mut PointIntensityAggregator<FH>, tolerance: &PeakTolerance) {
-        let ranges =
-            QueryRanges::from_query_data(aggregator, tolerance, self.mobility_kind(), |rt| {
-                self.rt_ms_to_cycle_index(rt)
-            });
+        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_kind(), |rt| {
+            self.rt_ms_to_cycle_index(rt)
+        });
 
         // Copy iterators to stack before the closures -- can't borrow aggregator
         // immutably (for the iterator) and mutably (for `.intensity +=`) at once.
@@ -349,10 +361,9 @@ impl<FH: KeyLike> QueriableData<ChromatogramCollector<FH, f32>> for IndexedTimst
         aggregator: &mut ChromatogramCollector<FH, f32>,
         tolerance: &PeakTolerance,
     ) {
-        let ranges =
-            QueryRanges::from_query_data(aggregator, tolerance, self.mobility_kind(), |rt| {
-                self.rt_ms_to_cycle_index(rt)
-            });
+        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_kind(), |rt| {
+            self.rt_ms_to_cycle_index(rt)
+        });
 
         // Locally-accumulated counters: incrementing aggregator fields inside
         // `iter_mut_*` would conflict with the mutable borrow; write back once
@@ -395,10 +406,9 @@ impl<FH: KeyLike> QueriableData<ChromatogramCollector<FH, f32>> for IndexedTimst
 
 impl<FH: KeyLike> QueriableData<SpectralCollector<FH, f32>> for IndexedTimstofPeaks {
     fn add_query(&self, aggregator: &mut SpectralCollector<FH, f32>, tolerance: &PeakTolerance) {
-        let ranges =
-            QueryRanges::from_query_data(aggregator, tolerance, self.mobility_kind(), |rt| {
-                self.rt_ms_to_cycle_index(rt)
-            });
+        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_kind(), |rt| {
+            self.rt_ms_to_cycle_index(rt)
+        });
 
         aggregator
             .iter_mut_precursors()
@@ -461,18 +471,16 @@ pub trait WindowProfile: Send + Sync {
 impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeaks {
     fn add_query(&self, query: &mut ProfiledSpectrum<'_, FH>, tolerance: &PeakTolerance) {
         let spectrum = &mut *query.spectrum;
-        let core = QueryRanges::from_query_data(spectrum, tolerance, self.mobility_kind(), |rt| {
+        let core = query_ranges(&*spectrum, tolerance, self.mobility_kind(), |rt| {
             self.rt_ms_to_cycle_index(rt)
         });
         let apex_cycle = query.apex_cycle;
         assert!(matches!(core.ms2_cycle_range, Restricted(rt) if rt.contains(apex_cycle)));
         add_spectral_precursors(self, spectrum, &core, tolerance, |_, _, _| {});
 
-        let profile = QueryRanges {
-            quad_range: query.profile.quadrupole_mz_range(),
-            ..core
-        };
-        core.covering_quad_range(profile.quad_range)
+        let profile = core.with_quad_ranges(std::iter::once(query.profile.quadrupole_mz_range()));
+        let both = core.quad_ranges.clone().chain(profile.quad_ranges.clone());
+        core.with_quad_ranges(both)
             .for_each_ms2_window(self, |geometry, mut scan| {
                 let sums = if scan.peaks.has_frame(apex_cycle) && profile.intersects(geometry) {
                     query.profile.fragment_sums(geometry).map(|intensities| {
@@ -515,7 +523,7 @@ fn add_spectral_query<
     tolerance: &PeakTolerance,
     mut observe_peak: impl FnMut(MsLevel, f64, f32),
 ) {
-    let ranges = QueryRanges::from_query_data(aggregator, tolerance, index.mobility_kind(), |rt| {
+    let ranges = query_ranges(&*aggregator, tolerance, index.mobility_kind(), |rt| {
         index.rt_ms_to_cycle_index(rt)
     });
 
@@ -528,7 +536,7 @@ fn add_spectral_query<
 fn add_spectral_precursors<FH: KeyLike, V: PeakAddable<MS1CycleIndex>>(
     index: &IndexedTimstofPeaks,
     aggregator: &mut SpectralCollector<FH, V>,
-    ranges: &QueryRanges,
+    ranges: &QueryRanges<impl Clone>,
     tolerance: &PeakTolerance,
     mut observe_peak: impl FnMut(MsLevel, f64, f32),
 ) {
@@ -610,7 +618,7 @@ mod mobility_gate_tests {
     fn ctor_unrestricts_im_range_for_non_ook0_run() {
         use crate::PeakTolerance;
         use crate::models::aggregators::PointIntensityAggregator;
-        use crate::models::indexed_data::QueryRanges;
+        use crate::models::indexed_data::query_ranges;
         use crate::models::target::OwnedTarget;
         use timscentroid::rt_mapping::{
             MS1CycleIndex,
@@ -645,20 +653,16 @@ mod mobility_gate_tests {
         let tol = PeakTolerance::default(); // mobility = Pct((3,3)) => Restricted for a finite value
 
         // Ook0 run against the default Ook0 library => mobility filter is applied.
-        let r = QueryRanges::from_query_data(&agg, &tol, &MobilityKind::Ook0, |_| {
-            MS1CycleIndex::new(0)
-        });
+        let r = query_ranges(&agg, &tol, &MobilityKind::Ook0, |_| MS1CycleIndex::new(0));
         assert!(matches!(r.im_range, OptionallyRestricted::Restricted(_)));
 
         // Absent run => the combined gate unrestricts the mobility filter.
-        let r = QueryRanges::from_query_data(&agg, &tol, &MobilityKind::Absent, |_| {
-            MS1CycleIndex::new(0)
-        });
+        let r = query_ranges(&agg, &tol, &MobilityKind::Absent, |_| MS1CycleIndex::new(0));
         assert!(matches!(r.im_range, OptionallyRestricted::Unrestricted));
     }
     #[test]
     fn index_uses_resolved_bounds_even_when_source_seconds_differ() {
-        use super::QueryRanges;
+        use super::query_ranges;
         use crate::models::aggregators::SpectralCollector;
         use crate::models::tolerance::RtTolerance;
         use crate::{
@@ -692,7 +696,7 @@ mod mobility_gate_tests {
             .unwrap();
         let collector: SpectralCollector<usize, f32> =
             SpectralCollector::new(&ExtractionQuery::new(&source, rt));
-        let ranges = QueryRanges::from_query_data(
+        let ranges = query_ranges(
             &collector,
             &PeakTolerance::default(),
             &MobilityKind::Absent,
@@ -941,10 +945,9 @@ mod mz_tolerance_tests {
         assert_eq!(rows.next().unwrap().1, &[0.0, 0.0, 0.0]);
 
         // The same trace reduced by geometry must retain the empty middle group.
-        let ranges =
-            QueryRanges::from_query_data(&chrom, &tolerance, index.mobility_kind(), |rt| {
-                index.rt_ms_to_cycle_index(rt)
-            });
+        let ranges = query_ranges(&chrom, &tolerance, index.mobility_kind(), |rt| {
+            index.rt_ms_to_cycle_index(rt)
+        });
         let mut windows = Vec::new();
         ranges.for_each_ms2_window(&index, |geometry, scan| {
             let mut intensity = 0.0;
@@ -1009,6 +1012,28 @@ mod mz_tolerance_tests {
             let (_, height) = spectrum.iter_fragments().next().unwrap();
             assert_eq!(*height as u32, read, "{windows:?}");
         }
+    }
+
+    /// Two m/z, 1 apart, over windows of 0.2 and a wide one that holds both.
+    #[test]
+    fn a_window_between_two_mz_is_not_read_and_one_with_both_is_read_once() {
+        let rts = || vec![0, 1000];
+        let narrow = (0..8).map(|i| (499.9 + 0.2 * f64::from(i), 500.1 + 0.2 * f64::from(i)));
+        let groups = narrow.chain([(490.0, 510.0)]).map(|(low, high)| {
+            let window = QuadrupoleIsolationScheme::from_xxyy([(low, high, 0.5, 1.5)].into_iter());
+            let peaks = vec![peak::<WindowCycleIndex>(300.0, 1.0)];
+            let (peaks, _) = IndexedPeakGroup::testing_new(peaks, CycleToRTMapping::new(rts()), 4);
+            (window, peaks)
+        });
+        let ms1 = vec![peak::<MS1CycleIndex>(500.0, 1.0)];
+        let (ms1, _) = IndexedPeakGroup::testing_new(ms1, CycleToRTMapping::new(rts()), 4);
+        let index = IndexedTimstofPeaks::from_parts(ms1, groups.collect());
+        let mzs = [500.0, 501.0].map(|mz| TupleRange::try_new(mz - 0.05, mz + 0.05).unwrap());
+        let read: Vec<_> = index
+            .filter_precursor_ranges(mzs.into_iter(), Unrestricted)
+            .map(|(window, _)| window.fragmented_range().unwrap().0.round_ties_even())
+            .collect();
+        assert_eq!(read, [500.0, 501.0, 490.0]);
     }
 
     #[test]

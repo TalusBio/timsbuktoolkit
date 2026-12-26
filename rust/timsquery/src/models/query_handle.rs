@@ -257,12 +257,11 @@ mod tests {
     }
 
     #[test]
-    fn windows_are_matched_at_the_mono_and_precursors_read_at_each_isotope() {
+    fn precursors_are_the_isotopes_from_the_mono_up() {
         // n_isotopes=3, charge 2, mono 654.855.
         let lib = one_target_lib();
         let q = Query::new(&lib, lib.flat_for(first_row(&lib), 0));
         let step = C13_C12_MASS_DIFF / 2.0;
-        assert_eq!(q.precursor_mz_limits(), (654.855, 654.855));
 
         assert_eq!(q.precursor_count(), 3);
 
@@ -296,16 +295,5 @@ mod tests {
         let q = Query::new(&c, c.flat_for(first_row(&c), 0));
         let frags: Vec<_> = q.iter_fragments_refs().collect();
         assert!((frags[0].1 - 300.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn precursor_mz_limits_shift_with_decoy_mono() {
-        // +decoy (variant 1) shifts the mono by offset/charge.
-        let lib = one_target_lib();
-        let q = Query::new(&lib, lib.flat_for(first_row(&lib), 1));
-        let mono = 654.855 + DECOY_CH2_OFFSET_DA / 2.0;
-        let (lo, hi) = q.precursor_mz_limits();
-        assert!((lo - mono).abs() < 1e-9);
-        assert_eq!(lo, hi);
     }
 }

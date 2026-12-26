@@ -34,6 +34,8 @@ use timsquery::chemistry::analyte::{
 };
 use timsquery::chemistry::ontologies;
 use timsquery::models::capabilities::DecoyStrategy;
+use timsquery::models::indexed_data::isolated_mobility;
+use timsquery::models::tolerance::isolation_mzs;
 use timsquery::utils::constants::PROTON_MASS;
 use timsquery::{
     PeakTolerance,
@@ -296,9 +298,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         let last_cycle = self.index.ms1_cycle_mapping().len() - 1;
         assert!(apex <= last_cycle, "apex={apex} last_cycle={last_cycle}");
         // The windows and mobilities the normal extraction reads for this query.
-        let (low, high) = query.precursor_mz_limits();
-        let quad = self.peak.quad_range_f32((low as f32, high as f32));
-        let quad = (f64::from(quad.start()), f64::from(quad.end()));
+        let quad = self.peak.isolation_ranges(isolation_mzs(parent));
         let mobility = if self.has_mobility && mobility.is_finite() {
             self.peak.mobility_range_f16(mobility)
         } else {
@@ -310,14 +310,15 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             .iter()
             .zip(&self.background)
             .filter_map(|((geometry, group), background)| match mobility {
-                Unrestricted => geometry.intersects(quad, (f64::MIN, f64::MAX)).then_some((
-                    group,
-                    background,
-                    Unrestricted,
-                )),
+                Unrestricted => quad
+                    .clone()
+                    .any(|mz| {
+                        let mz = (f64::from(mz.start()), f64::from(mz.end()));
+                        geometry.intersects(mz, (f64::MIN, f64::MAX))
+                    })
+                    .then_some((group, background, Unrestricted)),
                 Restricted(range) => {
-                    let range = (range.start().to_f64(), range.end().to_f64());
-                    let (low, high) = geometry.intersects_ranges(quad, range)?;
+                    let (low, high) = isolated_mobility(geometry, quad.clone(), range)?;
                     let at = |ook0: f64| half::f16::from_f64(ook0);
                     let clipped = TupleRange::try_new(at(low), at(high)).expect("ordered bounds");
                     Some((group, background, Restricted(clipped)))

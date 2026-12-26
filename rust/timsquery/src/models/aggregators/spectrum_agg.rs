@@ -41,8 +41,6 @@ pub struct SpectralCollector<T: KeyLike, V: Default + ValueLike> {
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
-    /// Cached from `Target::precursor_mz_limits()` at reset.
-    pub precursor_mz_limits: (f64, f64),
     // Labels + mzs: arrays carry only intensities, so we need separate storage.
     pub precursor_labels: TinyVec<[i8; SPEC_INLINE_CAP]>,
     pub precursor_mzs: TinyVec<[f64; SPEC_INLINE_CAP]>,
@@ -59,7 +57,6 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
             rt: query.rt(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
-            precursor_mz_limits: (0.0, 0.0),
             precursor_labels: TinyVec::new(),
             precursor_mzs: TinyVec::new(),
             fragment_labels: TinyVec::new(),
@@ -77,7 +74,6 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
         self.rt = query.rt();
         self.precursor_mono_mz = eg.mono_precursor_mz();
         self.precursor_charge = eg.precursor_charge();
-        self.precursor_mz_limits = eg.precursor_mz_limits();
 
         self.precursor_labels.clear();
         self.precursor_mzs.clear();
@@ -134,8 +130,8 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
 }
 
 impl<T: KeyLike, V: Default + ValueLike> HasQueryData<T> for SpectralCollector<T, V> {
-    fn precursor_mz_limits(&self) -> (f64, f64) {
-        self.precursor_mz_limits
+    fn precursor_mono_mz(&self) -> f64 {
+        self.precursor_mono_mz
     }
 
     fn mobility_ook0(&self) -> f32 {

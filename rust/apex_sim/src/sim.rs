@@ -349,7 +349,6 @@ pub fn build(params: &SimParams) -> SimData {
         .unwrap(),
         precursor_mono_mz: dummy_mz,
         precursor_charge: 2,
-        precursor_mz_limits: (dummy_mz - 1.0, dummy_mz + 1.0),
         precursors,
         fragments,
         n_precursor_peaks_added: n_prec_peaks,

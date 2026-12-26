@@ -416,6 +416,13 @@ impl Tolerance {
     }
 }
 
+/// The precursor m/z whose isolation windows are read: the lightest isotope. A
+/// window that holds only heavier isotopes adds little of the precursor, whose
+/// fragments are listed at their lightest mass, and all of its other precursors.
+pub fn isolation_mzs(mono_mz: f64) -> impl Iterator<Item = f64> + Clone {
+    std::iter::once(mono_mz)
+}
+
 /// Peak-domain tolerances. RT is already resolved on the extraction query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeakTolerance {
@@ -490,6 +497,15 @@ impl PeakTolerance {
             ),
             Unrestricted => Unrestricted,
         }
+    }
+
+    /// Each of `mzs` widened by the quadrupole tolerance.
+    pub fn isolation_ranges<M: Iterator<Item = f64> + Clone>(
+        &self,
+        mzs: M,
+    ) -> impl Iterator<Item = TupleRange<f32>> + Clone + use<M> {
+        let tolerance = self.clone();
+        mzs.map(move |mz| tolerance.quad_range_f32((mz as f32, mz as f32)))
     }
 
     pub fn quad_range_f32(&self, precursor_mz_range: (f32, f32)) -> TupleRange<f32> {

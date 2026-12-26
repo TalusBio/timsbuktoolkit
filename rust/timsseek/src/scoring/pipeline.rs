@@ -415,7 +415,7 @@ pub struct Scorer<I: ScorerQueriable> {
 
 impl<I: ScorerQueriable> Scorer<I> {
     /// The precursor-range gate shared by Phase 1 and Phase 3: a query is
-    /// scored only when its precursor m/z limits overlap the acquisition's
+    /// scored only when an m/z it is isolated at lies in the acquisition's
     /// fragmented range. Phase 3 rejects the rest as
     /// [`SkipReason::PrecursorOutOfFragmentedRange`], its first check.
     ///
@@ -426,7 +426,7 @@ impl<I: ScorerQueriable> Scorer<I> {
     pub fn admits(&self, query: &RefQuery<'_>) -> bool {
         timsquery::models::precursor_in_fragmented_range(
             self.fragmented_range,
-            query.precursor_mz_limits(),
+            query.mono_precursor_mz(),
         )
     }
 

@@ -124,12 +124,12 @@ impl<'a> WindowMap<'a> {
     /// Every window that lets a precursor through, and the one to read its
     /// fragments from: acquired in cycle `apex` if any was, then the greatest
     /// mobility overlap, then the center nearest to `mono_mz`, the lightest
-    /// isotope. `mz` is the band around it. Precursors listed in the same
-    /// window are rivals.
+    /// isotope. A window is let through that meets any of `bands`. Precursors
+    /// listed in the same window are rivals.
     pub(super) fn holding(
         &self,
         mono_mz: f64,
-        mz: Span,
+        bands: impl IntoIterator<Item = Span>,
         mobility: Span,
         apex: u32,
     ) -> Option<(u16, Groups)> {
@@ -137,12 +137,15 @@ impl<'a> WindowMap<'a> {
         let mut groups = Groups::new();
         let mut spans = Intervals::new();
         let mut best: Option<(bool, f64, f64, u16)> = None;
-        for entry in self.overlapping(mz) {
+        let entries = bands
+            .into_iter()
+            .flat_map(|mz| self.overlapping(mz).map(move |entry| (mz, entry)));
+        for (mz, entry) in entries {
             self.project(entry.id, mz, mobility, &mut spans);
             if spans.is_empty() {
                 continue;
             }
-            // One group can hold the band in several disjoint intervals.
+            // One group can hold several bands, or one in disjoint intervals.
             if !groups.contains(&entry.id) {
                 groups.push(entry.id);
             }

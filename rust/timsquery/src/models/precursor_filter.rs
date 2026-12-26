@@ -1,6 +1,6 @@
 //! Which library rows a load keeps, by precursor m/z.
 //!
-//! The search scores a library entry only when its precursor m/z limits overlap
+//! The search scores a library entry only when an m/z it is isolated at lies in
 //! the acquisition's fragmented range ([`precursor_in_fragmented_range`]). A
 //! load that knows that range up front can skip the rows the search would skip,
 //! so they are never parsed into the arena. [`PrecursorFilter`] is that skip: a
@@ -27,17 +27,13 @@ use crate::utils::TupleRange;
 use crate::utils::constants::C13_C12_MASS_DIFF;
 
 use super::capabilities::DECOY_CH2_OFFSET_DA;
+use super::tolerance::isolation_mzs;
 
-/// The precursor-range gate: an entry is scored only when its precursor m/z
-/// limits overlap the fragmented range (closed intervals, so touching counts).
-/// The search's Phase 1 and Phase 3 gate call it with an entry's limits.
-///
-/// # Panics
-/// When `limits` is not ordered.
-pub fn precursor_in_fragmented_range(fragmented: TupleRange<f64>, limits: (f64, f64)) -> bool {
-    let (lower, upper) = limits;
-    let limits = TupleRange::try_new(lower, upper).expect("precursor limits are ordered");
-    fragmented.intersects(limits)
+/// The precursor-range gate: an entry is scored only when one of its
+/// [`isolation_mzs`] lies in the fragmented range, ends included. The search's
+/// Phase 1 and Phase 3 gate call it with an entry's mono.
+pub fn precursor_in_fragmented_range(fragmented: TupleRange<f64>, mono_mz: f64) -> bool {
+    isolation_mzs(mono_mz).any(|mz| fragmented.contains(mz))
 }
 
 /// What a library load keeps by precursor m/z.
@@ -177,15 +173,12 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_counts_touching_limits_as_overlap() {
+    fn the_gate_includes_the_ends_of_the_range() {
         let fragmented = range(400.0, 1200.0);
-        assert!(precursor_in_fragmented_range(fragmented, (1200.0, 1201.0)));
-        assert!(precursor_in_fragmented_range(fragmented, (399.0, 400.0)));
-        assert!(!precursor_in_fragmented_range(
-            fragmented,
-            (1200.001, 1201.0)
-        ));
-        assert!(!precursor_in_fragmented_range(fragmented, (398.0, 399.999)));
+        assert!(precursor_in_fragmented_range(fragmented, 400.0));
+        assert!(precursor_in_fragmented_range(fragmented, 1200.0));
+        assert!(!precursor_in_fragmented_range(fragmented, 399.999));
+        assert!(!precursor_in_fragmented_range(fragmented, 1200.001));
     }
 
     #[test]

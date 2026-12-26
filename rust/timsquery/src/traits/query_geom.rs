@@ -23,21 +23,6 @@ pub trait Target {
         self.rt().map(|r| r.value)
     }
     fn mobility_ook0(&self) -> f32;
-    /// The precursor m/z whose isolation windows are read for this query: the
-    /// lightest isotope. A window that holds only heavier isotopes adds little of
-    /// the precursor, whose fragments are listed at their lightest mass, and all
-    /// of its other precursors.
-    fn isolation_mzs(&self) -> impl Iterator<Item = f64> {
-        std::iter::once(self.mono_precursor_mz())
-    }
-    /// The lowest and highest of [`Self::isolation_mzs`]. Windows are matched
-    /// against this one range, so each is read once.
-    fn precursor_mz_limits(&self) -> (f64, f64) {
-        self.isolation_mzs()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), mz| {
-                (low.min(mz), high.max(mz))
-            })
-    }
     fn precursor_count(&self) -> usize;
     fn fragment_count(&self) -> usize;
     fn iter_precursors(&self) -> impl Iterator<Item = (i8, f64)>;
