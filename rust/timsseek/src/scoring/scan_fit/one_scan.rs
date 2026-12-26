@@ -195,7 +195,7 @@ impl ScanFitRun<'_> {
             mobility(row).is_finite() && (own == bin || own - 1 == bin)
         };
         for bin in lowest..=highest {
-            let start = bin as f32 * BIN_STEP;
+            let start = (bin as f32 * BIN_STEP).max(0.0);
             let end = start + BIN_WIDTH;
             scratch.pool.clear();
             scratch.pool.extend(
@@ -317,7 +317,20 @@ impl ScanFitRun<'_> {
         let (mut dot, mut norm_predicted, mut norm_left) = (0.0, 0.0, 0.0);
         let (mut before, mut after) = (0.0, 0.0);
         let (mut present, mut lost) = (0u8, 0u8);
-        for channel in own_channels {
+        let reach = |channel: &Channel| {
+            let around = |at: usize| self.overlap_tolerance.mz_range_f32(own_ions[at].mz);
+            (around(channel.first).start(), around(channel.end - 1).end())
+        };
+        // Where the channel at `at` would take an ion, and how far off it is.
+        let distance = |at: Option<usize>, mz: f32| {
+            at.and_then(|at| own_channels.get(at))
+                .filter(|channel| {
+                    let (low, high) = reach(channel);
+                    low <= mz && mz <= high
+                })
+                .map_or(f32::INFINITY, |channel| (mz - channel.center).abs())
+        };
+        for (at, channel) in own_channels.iter().enumerate() {
             let members = &own_ions[channel.first..channel.end];
             let predicted: f64 = members
                 .iter()
@@ -330,16 +343,22 @@ impl ScanFitRun<'_> {
             let rivals = if pooled {
                 members
             } else {
-                let reach = |ion: &Ion| self.overlap_tolerance.mz_range_f32(ion.mz);
-                let low = reach(&members[0]).start();
-                let high = reach(&members[members.len() - 1]).end();
+                let (low, high) = reach(channel);
                 let first = pool_ions.partition_point(|ion| ion.mz < low);
                 &pool_ions[first..first + pool_ions[first..].partition_point(|ion| ion.mz <= high)]
             };
             let explained: f64 = rivals
                 .iter()
                 .map(|ion| (ion, usize::from(ion.column)))
-                .filter(|&(_, other)| !pooled || fitted.owner[other] != fitted.owner[column])
+                .filter(|&(ion, other)| {
+                    if pooled {
+                        return fitted.owner[other] != fitted.owner[column];
+                    }
+                    // Like a peak, an ion counts in the nearest channel only.
+                    let own = distance(Some(at), ion.mz);
+                    own < distance(at.checked_sub(1), ion.mz)
+                        && own <= distance(Some(at + 1), ion.mz)
+                })
                 .map(|(ion, other)| ion.weight * fitted.intensity[other])
                 .sum();
             let left = channel.observed - explained;

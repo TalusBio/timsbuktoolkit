@@ -139,7 +139,6 @@ impl Total {
         self.kept += u32::from(bins.iter().any(|share| share.coefficient > 0.0));
         let mut coefficient = 0.0;
         for share in bins {
-            assert_eq!(share.peptide, self.peptide);
             coefficient += f64::from(share.coefficient);
             let values = [
                 share.coefficient,
@@ -1051,7 +1050,8 @@ mod tests {
 
     /// Scores `peptides` (name, main score), all with their apex in cycle
     /// `apex`, in a run of two alternating windows. A and B are real, B passes
-    /// only the first window. C has two ions of each and nothing of its own.
+    /// only the first window. C has two ions of each and nothing of its own. D
+    /// has two ions around A's first and a stray peak on the lower one.
     fn score_alternating(peptides: &[(char, f32)], apex: usize) -> Vec<ScoredCandidate> {
         let ions = |names: [(&str, f64); 4]| {
             names.map(|(name, mz)| (timsquery::IonAnnot::try_from(name).unwrap(), mz))
@@ -1059,6 +1059,12 @@ mod tests {
         let a = ions([("y3", 300.0), ("y4", 310.0), ("y5", 320.0), ("y6", 330.0)]);
         let b = ions([("y3", 400.0), ("y4", 410.0), ("y5", 420.0), ("y6", 430.0)]);
         let c = ions([("y3", 300.0), ("y4", 310.0), ("y5", 400.0), ("y6", 410.0)]);
+        let d = ions([
+            ("y3", 299.991),
+            ("y4", 300.003),
+            ("y5", 400.0),
+            ("y6", 410.0),
+        ]);
         let mut builder =
             TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
         for (name, _) in peptides {
@@ -1066,7 +1072,8 @@ mod tests {
                 'A' => (500.0, &a),
                 'B' => (492.0, &b),
                 'C' => (500.0, &c),
-                _ => unreachable!("three peptides"),
+                'D' => (500.0, &d),
+                _ => unreachable!("four peptides"),
             };
             builder.push_row(Row {
                 precursor_mz,
@@ -1086,7 +1093,7 @@ mod tests {
         let signal_a = [5.0, 15.0, 25.0, 15.0, 5.0];
         let signal_b = [11.0, 0.0, 17.0, 0.0, 11.0];
         let window = |parity: usize| {
-            let mut found = Vec::new();
+            let mut found = vec![(299.985, 7.0, 1.0, parity as u32 + 2)];
             for cycle in (parity..5).step_by(2) {
                 found.extend(a.map(|(_, mz)| (mz as f32, signal_a[cycle], 1.0, cycle as u32)));
                 if parity == 0 {
@@ -1156,6 +1163,19 @@ mod tests {
         // Two ions of 25 go to A, two of 17 stay.
         let kept = 34.0 / 84.0;
         assert_scores(outside.scoring.shadow, [0.5f32.sqrt(), kept, 0.5]);
+    }
+
+    #[test]
+    fn a_rival_ion_between_two_of_a_peptide_is_subtracted_once() {
+        let mut peptides = vec![('A', 10.0); sparse::MAX_COLUMNS];
+        peptides.push(('D', 1.0));
+        let rows = score_alternating(&peptides, 2);
+        // Left: the stray 7 and the two 17 of B. Only the 25 of A is gone.
+        let cosine = 41.0 / (2.0 * 627.0f32.sqrt());
+        assert_scores(
+            rows[peptides.len() - 1].scoring.shadow,
+            [cosine, 41.0 / 66.0, 0.25],
+        );
     }
 
     #[test]
