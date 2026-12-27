@@ -180,14 +180,17 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
     let calibration_path = sample.join("calibration.json");
     let calibration_bytes = fs::read(&calibration_path).unwrap();
     let calibration = read_json(&calibration_path);
-    assert_eq!(calibration["version"], "v8");
-    assert_eq!(calibration.get("mobility"), Some(&Value::Null));
-    assert_eq!(calibration["n_scored"], 16);
-    assert_eq!(calibration["rt_range_seconds"], json!([6.0, 7.8]));
-    assert_eq!(calibration["fit"], json!({"status": "no_curve"}));
-    assert_eq!(calibration["residuals"]["errors"]["ms2_mz_ppm"]["n"], 96);
+    assert_eq!(calibration["version"], "v9");
+    assert_eq!(calibration["library"]["n_entries"], 16);
+    assert_eq!(calibration["run"], json!({"rt_range_seconds": [6.0, 7.8]}));
     assert_eq!(
-        calibration["residuals"].get("poisson_gain"),
+        calibration["rt"],
+        json!({"fit": {"kind": "whole_run", "reason": "no_fit"}})
+    );
+    assert_eq!(calibration["ms2_mz"]["errors"]["n"], 96);
+    assert_eq!(calibration["mobility"]["fit"]["kind"], "configured");
+    assert_eq!(
+        calibration.get("ms2_intensity_per_count"),
         Some(&Value::Null)
     );
 

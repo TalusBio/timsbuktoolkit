@@ -127,12 +127,15 @@ pub enum TimsSeekError {
     DataProcessingError(DataProcessingError),
     TargetReadingError(TargetReadingError),
     Rescore(crate::ml::RescoreError),
+    /// A `[calibration]` setting no RT fit can use.
+    RtCalibration(rt_calibration::RtCalibrationError),
 }
 
 impl std::fmt::Display for TimsSeekError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Rescore(error) => error.fmt(f),
+            Self::RtCalibration(error) => error.fmt(f),
             Self::ScanFitBounds { message } => write!(f, "scan fit: {message}"),
             other => write!(f, "{other:?}"),
         }
@@ -143,12 +146,19 @@ impl std::error::Error for TimsSeekError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Rescore(error) => Some(error),
+            Self::RtCalibration(error) => Some(error),
             _ => None,
         }
     }
 }
 
 pub type Result<T> = std::result::Result<T, TimsSeekError>;
+
+impl From<rt_calibration::RtCalibrationError> for TimsSeekError {
+    fn from(x: rt_calibration::RtCalibrationError) -> Self {
+        Self::RtCalibration(x)
+    }
+}
 
 impl From<TimsTofPathError> for TimsSeekError {
     fn from(x: TimsTofPathError) -> Self {

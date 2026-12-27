@@ -1,104 +1,52 @@
-use crate::{
-    CalibRtError,
-    Point,
-};
-use array2d::Array2D;
-use tracing::debug;
+//! Votes for each region of library and observed RT.
 
-/// The x/y extents of a grid geometry, rejecting the empty and inverted ones.
-fn spans(x_range: (f64, f64), y_range: (f64, f64)) -> Result<(f64, f64), CalibRtError> {
-    let x_span = x_range.1 - x_range.0;
-    let y_span = y_range.1 - y_range.0;
-    if x_span <= 0.0 || y_span <= 0.0 {
-        return Err(CalibRtError::ZeroRange);
-    }
-    Ok((x_span, y_span))
-}
+use crate::Point;
 
 pub(crate) struct Grid {
-    pub(crate) nodes: Vec<Node>,
-    pub(crate) x_range: (f64, f64),
-    pub(crate) y_range: (f64, f64),
+    nodes: Vec<Node>,
+    x_range: (f64, f64),
+    y_range: (f64, f64),
     x_span: f64,
     y_span: f64,
-    pub(crate) bins: usize,
-    /// Ping-pong weight buffers. A = raw weights, B = blurred output.
-    weights_a: Array2D<f64>,
-    weights_b: Array2D<f64>,
+    bins: usize,
 }
 
 impl Grid {
-    /// Creates a new, empty grid with a fixed geometry.
-    /// The center of each node is constant based on the grid resolution.
-    pub(crate) fn new(
-        bins: usize,
-        x_range: (f64, f64),
-        y_range: (f64, f64),
-    ) -> Result<Self, CalibRtError> {
-        if bins == 0 {
-            return Err(CalibRtError::ZeroRange);
-        };
-        let (x_span, y_span) = spans(x_range, y_range)?;
-
-        let nodes = vec![Node::default(); bins * bins];
-        let weights_a = Array2D::from_flat_vector(vec![0.0; bins * bins], bins, bins)
-            .expect("Grid dimensions are valid");
-        let weights_b = Array2D::from_flat_vector(vec![0.0; bins * bins], bins, bins)
-            .expect("Grid dimensions are valid");
-
+    /// An empty grid of `bins` by `bins` nodes over the two ranges.
+    pub(crate) fn new(bins: usize, x_range: (f64, f64), y_range: (f64, f64)) -> Self {
+        assert!(bins > 0);
         let mut grid = Self {
-            nodes,
+            nodes: vec![Node::default(); bins * bins],
             x_range,
             y_range,
-            x_span,
-            y_span,
+            x_span: 0.0,
+            y_span: 0.0,
             bins,
-            weights_a,
-            weights_b,
         };
-        grid.reset();
-        Ok(grid)
+        grid.reconfigure(x_range, y_range);
+        grid
     }
 
-    /// Row-major index of the cell holding `(library, observed)`, clamped to the
-    /// grid. The one place the value-to-cell arithmetic lives: point insertion and
-    /// path-index reporting must agree on it, or an overlay marks a different cell
-    /// than the weight it came from.
-    pub(crate) fn cell_of(&self, library: f64, observed: f64) -> usize {
+    /// Row-major index of the node holding `(library, observed)`, clamped to the grid.
+    fn cell_of(&self, library: f64, observed: f64) -> usize {
         let gx = (((library - self.x_range.0) / self.x_span) * self.bins as f64) as usize;
         let gy = (((observed - self.y_range.0) / self.y_span) * self.bins as f64) as usize;
         gy.min(self.bins - 1) * self.bins + gx.min(self.bins - 1)
     }
 
-    /// Adds a single point to the grid, incrementing the frequency of the corresponding cell.
-    pub(crate) fn add_point(&mut self, point: &Point) -> Result<(), CalibRtError> {
+    /// Adds the point's weight to its node.
+    pub(crate) fn add(&mut self, point: &Point) {
         let Point {
             library,
             observed,
             weight,
-        } = point;
-
-        if !weight.is_finite() || !library.is_finite() || !observed.is_finite() {
-            return Err(CalibRtError::UnsupportedWeight(*weight));
-        }
-        self.accumulate(point);
-        Ok(())
-    }
-
-    /// Replaying a snapshot or a capped cycle uses already validated points.
-    pub(crate) fn accumulate(&mut self, point: &Point) {
-        let Point {
-            library,
-            observed,
-            weight,
-        } = point;
-        let index = self.cell_of(*library, *observed);
-        if let Some(node) = self.nodes.get_mut(index) {
-            node.center.weight += weight;
-            node.sum_wx += library * weight;
-            node.sum_wy += observed * weight;
-            node.sum_w += weight;
-        }
+        } = *point;
+        let index = self.cell_of(library, observed);
+        let node = &mut self.nodes[index];
+        node.center.weight += weight;
+        node.sum_wx += library * weight;
+        node.sum_wy += observed * weight;
+        node.sum_w += weight;
     }
 
     /// Applies nonmaximal suppression to the grid nodes.
@@ -107,10 +55,8 @@ impl Grid {
     /// in BOTH its row AND its column. This ensures we keep only the most
     /// significant alignment points in each dimension.
     ///
-    /// # Returns
-    /// - `Ok(())` if at least one node remains non-suppressed
-    /// - `Err(CalibRtError::NoPoints)` if all nodes have zero weight
-    pub(crate) fn suppress_nonmax(&mut self) -> Result<(), CalibRtError> {
+    /// `false` when the grid is empty.
+    pub(crate) fn suppress_nonmax(&mut self) -> bool {
         // Initialize with 1.0 to handle empty grids gracefully
         let mut max_in_row = vec![1.; self.bins];
         let mut max_in_col = vec![1.; self.bins];
@@ -137,27 +83,12 @@ impl Grid {
             }
         }
 
-        let mut suppressed_sum = 0.0;
-        let mut non_suppressed_sum = 0.0;
-        let mut num_unsuppressed = 0;
-        self.nodes.iter().for_each(|x| {
-            if x.suppressed {
-                suppressed_sum += x.center.weight;
-            } else {
-                non_suppressed_sum += x.center.weight;
-                num_unsuppressed += 1;
-            }
-        });
-        debug!(
-            "Suppression complete. Suppressed weight sum: {}, Non-suppressed weight sum: {}, Num Unsuppressed: {}",
-            suppressed_sum, non_suppressed_sum, num_unsuppressed
-        );
-        if non_suppressed_sum == 0.0 {
-            return Err(CalibRtError::NoPoints);
+        let votes = |node: &Node| !node.suppressed && node.center.weight != 0.0;
+        if !self.nodes.iter().any(votes) {
+            return false;
         }
-
         self.center_survivors();
-        Ok(())
+        true
     }
 
     /// Rank within observed rows first. A cell eliminated here cannot veto
@@ -222,75 +153,28 @@ impl Grid {
             node.sum_wy = 0.0;
             node.sum_w = 0.0;
         }
-        self.weights_a.reset_with_value(self.bins, self.bins, 0.0);
-        self.weights_b.reset_with_value(self.bins, self.bins, 0.0);
     }
 
-    /// Reset the grid with new dimensions and ranges. Reallocates only if the
-    /// bin count changes; otherwise reuses the node buffer and recomputes cell
-    /// centers from the new ranges.
-    pub(crate) fn reconfigure(
-        &mut self,
-        bins: usize,
-        x_range: (f64, f64),
-        y_range: (f64, f64),
-    ) -> Result<(), CalibRtError> {
-        if bins != self.bins {
-            *self = Self::new(bins, x_range, y_range)?;
-            return Ok(());
-        }
-        let (x_span, y_span) = spans(x_range, y_range)?;
+    /// Clears the grid and moves it to new ranges.
+    pub(crate) fn reconfigure(&mut self, x_range: (f64, f64), y_range: (f64, f64)) {
+        assert!(x_range.0 < x_range.1 && y_range.0 < y_range.1);
         self.x_range = x_range;
         self.y_range = y_range;
-        self.x_span = x_span;
-        self.y_span = y_span;
+        self.x_span = x_range.1 - x_range.0;
+        self.y_span = y_range.1 - y_range.0;
         self.reset();
-        Ok(())
     }
 
-    /// Read access to all grid cells.
-    pub(crate) fn grid_cells(&self) -> &[Node] {
+    pub(crate) fn nodes(&self) -> &[Node] {
         &self.nodes
-    }
-
-    /// Copy node weights into buffer A for blur processing.
-    pub(crate) fn sync_weights(&mut self) {
-        for (i, node) in self.nodes.iter().enumerate() {
-            let r = i / self.bins;
-            let c = i % self.bins;
-            self.weights_a.insert(r, c, node.center.weight);
-        }
-    }
-
-    /// Apply 3x3 approximate gaussian blur: A -> B.
-    pub(crate) fn blur_weights(&mut self) {
-        const KERNEL: [f64; 9] = [
-            1.0 / 10.0,
-            1.0 / 10.0,
-            1.0 / 10.0,
-            1.0 / 10.0,
-            2.0 / 10.0,
-            1.0 / 10.0,
-            1.0 / 10.0,
-            1.0 / 10.0,
-            1.0 / 10.0,
-        ];
-        self.weights_a
-            .convolve_2d_into(&KERNEL, &mut self.weights_b);
-    }
-
-    /// Read access to blurred weight at grid position (row, col).
-    pub(crate) fn blurred_weight(&self, row: usize, col: usize) -> f64 {
-        self.weights_b.as_flat_slice()[row * self.bins + col]
     }
 }
 
 /// Represents a node (cell) in the grid.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Node {
-    pub center: Point,
-    pub suppressed: bool,
-    // Internal accumulators -- not exposed beyond crate
+pub(crate) struct Node {
+    pub(crate) center: Point,
+    pub(crate) suppressed: bool,
     pub(crate) sum_wx: f64,
     pub(crate) sum_wy: f64,
     pub(crate) sum_w: f64,
@@ -299,25 +183,19 @@ pub struct Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Point;
 
     #[test]
-    fn reconfigure_preserves_allocation_when_bins_are_unchanged() {
-        let mut grid = Grid::new(10, (0.0, 100.0), (0.0, 100.0)).unwrap();
-        let ptr_before = grid.nodes.as_ptr();
-        let cap_before = grid.nodes.capacity();
+    fn a_moved_grid_is_empty_and_recentered() {
+        let mut grid = Grid::new(10, (0.0, 100.0), (0.0, 100.0));
+        grid.add(&Point {
+            library: 50.0,
+            observed: 50.0,
+            weight: 1.0,
+        });
+        grid.reconfigure((5.0, 200.0), (7.0, 300.0));
+        assert!(grid.nodes.iter().all(|n| n.sum_w == 0.0 && !n.suppressed));
 
-        grid.reconfigure(10, (5.0, 200.0), (7.0, 300.0)).unwrap();
-
-        assert_eq!(grid.nodes.as_ptr(), ptr_before, "must not reallocate");
-        assert_eq!(grid.nodes.capacity(), cap_before);
-        assert_eq!(grid.x_range, (5.0, 200.0), "ranges must still update");
-        assert_eq!(grid.y_range, (7.0, 300.0));
-
-        // Centers are recomputed from the new ranges. Ten bins over `5..200`
-        // makes the first one `5.0 .. 24.5`, whose midpoint is 14.75, and the
-        // last `180.5 .. 200.0`, midpoint 190.25; ten over `7..300` makes the
-        // first row `7.0 .. 36.3`, midpoint 21.65.
+        // Ten columns of 19.5 over 5..200 and ten rows of 29.3 over 7..300.
         let first = grid.nodes[0].center;
         assert!((first.library - 14.75).abs() < 1e-9, "{first:?}");
         assert!((first.observed - 21.65).abs() < 1e-9, "{first:?}");
@@ -327,26 +205,6 @@ mod tests {
             (last_col.observed - 21.65).abs() < 1e-9,
             "row 0 throughout: {last_col:?}"
         );
-    }
-
-    #[test]
-    fn test_grid_reset_preserves_allocation() {
-        let mut grid = Grid::new(10, (0.0, 100.0), (0.0, 100.0)).unwrap();
-        grid.add_point(&Point {
-            library: 50.0,
-            observed: 50.0,
-            weight: 1.0,
-        })
-        .unwrap();
-
-        let capacity_before = grid.nodes.capacity();
-        assert!(grid.grid_cells().iter().any(|n| n.sum_w > 0.0));
-
-        grid.reset();
-
-        assert_eq!(grid.nodes.capacity(), capacity_before);
-        assert!(grid.grid_cells().iter().all(|n| n.sum_w == 0.0));
-        assert!(grid.grid_cells().iter().all(|n| !n.suppressed));
     }
 
     /// Helper function to print grid state and return non-suppressed nodes
@@ -382,7 +240,7 @@ mod tests {
 
     #[test]
     fn rejected_row_cells_cannot_veto_a_column_and_second_place_ties_survive() {
-        let mut grid = Grid::new(4, (0., 4.), (0., 4.)).unwrap();
+        let mut grid = Grid::new(4, (0., 4.), (0., 4.));
         for (node, weight) in grid.nodes.iter_mut().zip([
             9., 8., 7., 0., 9., 8., 6., 0., 1., 1., 2., 1., 0., 0., 3., 0.,
         ]) {
@@ -410,7 +268,7 @@ mod tests {
         //   |   max in col 1 is 8
         //   max in col 0 is 7
 
-        let mut grid = Grid::new(3, (0.0, 3.0), (0.0, 3.0)).unwrap();
+        let mut grid = Grid::new(3, (0.0, 3.0), (0.0, 3.0));
 
         let test_data = [
             (0.5, 0.5, 1.0), // bin (0,0) = 1
@@ -425,15 +283,14 @@ mod tests {
         ];
 
         for (x, y, weight) in test_data.iter() {
-            grid.add_point(&Point {
+            grid.add(&Point {
                 library: *x,
                 observed: *y,
                 weight: *weight,
-            })
-            .unwrap();
+            });
         }
 
-        grid.suppress_nonmax().unwrap();
+        assert!(grid.suppress_nonmax());
 
         let non_suppressed = print_grid_state(&grid);
 

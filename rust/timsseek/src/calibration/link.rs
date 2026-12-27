@@ -120,21 +120,14 @@ fn count_shared_fragments(a: &[i64], b: &[i64]) -> usize {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::IonAnnot;
-    use crate::rt_calibration::{
+    use crate::scoring::RankScore;
+    use rt_calibration::{
         LibraryRT,
         ObservedRTSeconds,
     };
-    use crate::scoring::RankScore;
-
-    /// A link with no main-library entries.
-    pub(crate) fn empty_main_link() -> RtLink {
-        RtLink(Link::Main {
-            buckets: HashMap::new(),
-        })
-    }
 
     #[test]
     fn calibration_matches_fragments_without_subtracting_unrelated_rt_axes() {

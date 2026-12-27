@@ -19,7 +19,7 @@ pub trait Target {
     fn mono_precursor_mz(&self) -> f64;
     fn precursor_charge(&self) -> u8;
     fn rt(&self) -> Option<crate::models::RtCoordinate<'_>>;
-    fn library_rt(&self) -> Option<calibrt::LibraryRT<f32>> {
+    fn library_rt(&self) -> Option<rt_calibration::LibraryRT<f32>> {
         self.rt().map(|r| r.value)
     }
     fn mobility_ook0(&self) -> f32;

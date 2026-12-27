@@ -9,7 +9,7 @@ alloc_track = { path = "../alloc_track" }
 
 # Workspace member deps
 array2d = { path = "../array2d" }
-calibrt = { path = "../calibrt" }
+rt_calibration = { path = "../rt_calibration" }
 timscentroid = { path = "../timscentroid" }
 micromzpaf = { path = "../micromzpaf" }
 tims_stage = { path = "../tims_stage" }

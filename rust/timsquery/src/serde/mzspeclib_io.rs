@@ -834,7 +834,7 @@ fn record_rt<'axis>(
         }
         if selected.is_some() {
             return Ok(selected.map(|(value, axis)| RtCoordinate {
-                value: calibrt::LibraryRT(value),
+                value: rt_calibration::LibraryRT(value),
                 axis,
             }));
         }

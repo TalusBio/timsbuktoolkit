@@ -25,6 +25,7 @@ use super::window_map::{
     Span,
     WindowMap,
 };
+use crate::calibration::MobilityFit;
 use crate::data_sources::reference_library::{
     RefQuery,
     ReferenceLibrary,
@@ -98,7 +99,7 @@ pub(super) struct ScanFitRun<'a> {
     windows: WindowMap<'a>,
     ms1: &'a IndexedPeakGroup<MS1CycleIndex>,
     tolerance: PeakTolerance,
-    mobility_fit: Option<crate::mobility_fit::Fit>,
+    mobility: MobilityFit,
     overlap_tolerance: MzTolerance,
     n_cycles: u32,
     n_offsets: u32,
@@ -243,7 +244,7 @@ impl<I: ScorerQueriable + Ms2WindowAccess> Scorer<I> {
             ms1: self.index.ms1_peaks(),
             overlap_tolerance: recentered(tolerance.ms2),
             tolerance,
-            mobility_fit: query_bounds.mobility_fit().cloned(),
+            mobility: query_bounds.mobility().clone(),
             n_cycles,
             n_offsets,
         })
@@ -262,8 +263,7 @@ impl ScanFitRun<'_> {
         let apex_cycle = global_apex(offset, local);
         assert!(apex_cycle < self.n_cycles);
         let mobility = if self.windows.mobility {
-            let (center, peak) =
-                crate::mobility_fit::primary(self.mobility_fit.as_ref(), &self.tolerance, query);
+            let (center, peak) = self.mobility.primary(&self.tolerance, query);
             peak.mobility_range_f16(center)
                 .map(|range| [range.start().to_f32(), range.end().to_f32()])
                 .unwrap_or([f32::NEG_INFINITY, f32::INFINITY])
@@ -1059,11 +1059,9 @@ mod tests {
             fragmented_range: (490.0, 510.0).try_into().unwrap(),
             scoring: crate::scoring::params::ScoringParams::default(),
         };
-        let mut bounds = QueryBounds::broad(
-            &timsquery::Tolerance::default(),
-            scorer.index.ms1_cycle_mapping(),
-        );
-        bounds.install_mobility(crate::mobility_fit::constant_fit(1.2));
+        let tolerance = timsquery::Tolerance::default();
+        let cycles = scorer.index.ms1_cycle_mapping();
+        let bounds = QueryBounds::whole_run(MobilityFit::at(1.2), &tolerance, cycles);
         let run = scorer.prepare_scan_fit(&bounds).unwrap();
         let context = run.context(&query, flat, 0, 0, 1.).unwrap();
         assert_eq!(context.group, 1);

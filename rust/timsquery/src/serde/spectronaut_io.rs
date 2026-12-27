@@ -151,7 +151,7 @@ impl SpectronautLibraryRow {
     fn library_rt(&self) -> RtCoordinate<'static> {
         static INDEX: RtAxis = RtAxis::NormalizedIndex { scale: None };
         RtCoordinate {
-            value: calibrt::LibraryRT(self.irt as f32),
+            value: rt_calibration::LibraryRT(self.irt as f32),
             axis: &INDEX,
         }
     }

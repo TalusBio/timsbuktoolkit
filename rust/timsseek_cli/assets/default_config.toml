@@ -100,37 +100,34 @@ blur_passes = 2
 [calibration]
 ## Top-scoring calibrant budget per independent Phase-1 fold. Each fold divides
 ## this approximately evenly among three library-RT bands; the final fit uses
-## both folds (about 2 * n_calibrants candidates). Randomized Phase 1 may stop
-## early after the independent and multi-scale curves converge. With a separate
-## --calib-lib, convergence is evaluated after mapping onto the main-library RT.
+## both folds (about 2 * n_calibrants candidates). Phase 1 stops early once the
+## folds agree on the RT curve and it holds still. With a separate --calib-lib,
+## the curve is on the main library's RT.
 n_calibrants = 2000
 
-## Grid resolution for the RT calibration pathfinding.
+## Side of the grid that proposes starting curves for the RT fit.
 grid_size = 100
 
-## DP lookback width during pathfinding (larger = smoother curve, slower fit).
+## How many grid nodes back a starting curve may jump.
 dp_lookback = 30
 
 ## Each MS level's m/z window covers the errors where real matches outnumber
 ## chance ones. If the errors show no clear peak, the window is
 ## ± fallback_mz_ppm and a warning shows their histogram. Libraries without
 ## decoys are not calibrated and always use the fallback. It never widens the
-## first-pass tolerance, and Absolute tolerances are used as set. mz_sigma is
-## unused; older configs may still set it.
+## first-pass tolerance, and Absolute tolerances are used as set.
 ## The MS2 mobility fit predicts 1/K0 from m/z and numeric charge.
 ## Fit log(half-width) = a + b / charge to log(mobility_sigma * 1.4826 * MAD)
 ## of residuals for charges with >=32 observations, weighted by count.
 ## All positive charges use this curve with a 0.001 1/K0 half-width floor.
 ## Without a supported fit, use pooled MS1 percentage errors when available.
-## RT uses
-## rt_sigma_factor * 1.4826 * MAD, floored by min_rt_tolerance_minutes.
+## mz_sigma and rt_sigma_factor are unused; older configs may still set them.
 mz_sigma                 = 3.0
 fallback_mz_ppm          = 15.0
 mobility_sigma           = 3.0
 rt_sigma_factor          = 3.0
 
-## Floor for the derived RT tolerance. Prevents pathologically tight windows
-## on well-calibrated runs.
+## The RT window is at least this wide on either side.
 min_rt_tolerance_minutes = 0.5
 
 ## Per-calibrant RT aggregation window used when measuring mass/mobility

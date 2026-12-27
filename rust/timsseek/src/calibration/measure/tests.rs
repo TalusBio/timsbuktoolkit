@@ -1,23 +1,26 @@
-use std::ops::ControlFlow;
-
 use super::*;
-use crate::calibration::link::tests::empty_main_link;
 use crate::calibration::selection::tests::score_slots;
 use crate::calibration::top_n::{
     CalibrantPick,
     CalibrantTopN,
 };
 use crate::calibration::{
-    Aborted,
     CalibrantInputs,
     CalibrantSearch,
     CalibrationConfig,
     RtLink,
 };
-use crate::rt_calibration::LibraryRT;
 use crate::scoring::QueryBounds;
-use crate::scoring::pipeline::CalibrantWorker;
+use crate::scoring::pipeline::{
+    CalibrantWorker,
+    Scorer,
+};
 use crate::scoring::timings::PrescoreTimings;
+use rt_calibration::{
+    LibraryRT,
+    NoCurve,
+    ObservedRTSeconds,
+};
 
 pub(in crate::calibration) struct TestIndex {
     pub(in crate::calibration) rt:
@@ -263,7 +266,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             timscentroid::MobilityKind::Unsupported("FAIMS".into()),
         ),
     ] {
-        let expected_mobility_count = usize::from(mobility_kind.is_scoreable());
+        let has_mobility = mobility_kind.is_scoreable();
         let mut builder =
             TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
         let fragments = [(IonAnnot::try_from("y1").unwrap(), 300.0)];
@@ -301,7 +304,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         let pick = |linked_rt: Option<f64>| CalibrantPick {
             flat: lib.geometry().flats().next().unwrap(),
             library_rt: LibraryRT(library_rt.unwrap_or(f32::NAN)),
-            apex_rt: crate::rt_calibration::ObservedRTSeconds(30.0),
+            apex_rt: ObservedRTSeconds(30.0),
             rank: crate::scoring::RankScore::for_tests(20.0),
             linked_rt,
         };
@@ -318,71 +321,76 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             bounds: &broad,
             batch_size: 10,
         };
-        let calibration = calibrate(
-            &scorer,
-            &inputs,
-            &[pick(library_rt.map(f64::from))],
-            None,
-            &configured,
+        let calibrants = Calibrants {
+            picks: vec![pick(library_rt.map(f64::from))],
+            fit: Err(NoCurve::NoFit),
+            timings: PrescoreTimings::default(),
+        };
+        let measured = measure_calibrants(&scorer.index, &lib, &calibrants, &configured, &config);
+        assert_eq!(
+            measured.rt.fit,
+            RtFit::WholeRun {
+                reason: NoCurve::NoFit
+            }
         );
-        assert!(!calibration.has_rt_calibration());
-        assert_eq!(calibration.errors().ms1_mz_ppm.n, 6); // Two peaks per isotope (M+0..M+2).
-        assert_eq!(calibration.errors().ms2_mz_ppm.n, 3);
-        assert_eq!(calibration.errors().mobility_pct.n, expected_mobility_count);
+        assert_eq!(measured.ms1_mz.errors.n, 6); // Two peaks per isotope (M+0..M+2).
+        assert_eq!(measured.ms2_mz.errors.n, 3);
+        assert!((measured.ms1_mz.errors.mean - 4.0).abs() < 0.1);
+        assert!((measured.ms2_mz.errors.mad - 6.0).abs() < 0.1);
+        let table = &measured.calibrants;
+        assert_eq!(table.library_rt, [library_rt.map(f64::from)]);
+        assert_eq!(
+            (&table.in_rt_window[..], &table.likely_real[..]),
+            (&[true][..], &[false][..])
+        );
+        assert!((table.ms1_mz_error_ppm[0].unwrap() - 4.0).abs() < 0.1);
+        assert!((table.ms2_mz_error_ppm[0].unwrap() + 2.0).abs() < 0.1);
         // One calibrant cannot support an MS2 fit, even on a searchable axis.
-        assert!(calibration.mobility_summary().is_none());
-        assert_eq!(calibration.errors().rt_seconds.n, 0);
-        assert!((calibration.errors().ms1_mz_ppm.mean - 4.0).abs() < 0.1);
-        assert!((calibration.errors().ms2_mz_ppm.mad - 6.0).abs() < 0.1);
-        if expected_mobility_count > 0 {
-            assert!((calibration.errors().mobility_pct.mean - 1.0).abs() < 0.01);
-        } else {
-            assert_eq!(&calibration.peak_tolerance().mobility, &configured.mobility);
+        assert_eq!(table.ms2_mobility, [None]);
+        match measured.mobility.fit {
+            MobilityFit::RunWide { window } => {
+                assert!(has_mobility);
+                assert!((table.ms1_mobility[0].unwrap() - 1.01).abs() < 1e-4);
+                let MobilityTolerance::Pct((left, right)) = window else {
+                    panic!("{window:?}");
+                };
+                assert_eq!(left, 0.1);
+                assert!((right - 1.0).abs() < 0.01);
+            }
+            MobilityFit::Configured { window } => {
+                assert!(!has_mobility);
+                assert_eq!(table.ms1_mobility, [None]);
+                assert_eq!(window, configured.mobility);
+            }
+            MobilityFit::MzAndCharge { .. } => panic!("one calibrant gives no model"),
         }
         let queries = scorer.index.queries.lock().unwrap();
         // The first query measures m/z errors at the configured tolerance. They
-        // are too few for a fit, so the second uses the m/z fallback.
-        let narrowed = crate::rt_calibration::unobserved_mz(&configured, config.fallback_mz_ppm);
-        assert_eq!(
-            *queries,
-            [
-                (30.0, configured.peak_tolerance()),
-                (30.0, narrowed.peak_tolerance())
-            ]
-        );
+        // are too few for a fit, so the one for mobility uses the m/z fallback.
+        let narrowed = crate::calibration::unobserved_mz(&configured, config.fallback_mz_ppm);
+        let expected = [
+            (30.0, configured.peak_tolerance()),
+            (30.0, narrowed.peak_tolerance()),
+        ];
+        assert_eq!(queries[..], expected[..1 + usize::from(has_mobility)]);
         drop(queries);
-        // An empty main-library link must not suppress auxiliary-library mass
-        // calibration; its calibrants link to nothing.
-        let empty = empty_main_link();
-        let calibration = calibrate(
-            &scorer,
-            &CalibrantInputs {
-                link: &empty,
-                ..inputs
-            },
-            &[pick(None)],
-            None,
-            &configured,
-        );
-        assert_eq!(calibration.errors().ms1_mz_ppm.n, 6);
-        assert_eq!(calibration.errors().ms2_mz_ppm.n, 3);
-        assert!(!calibration.has_rt_calibration());
         // Calibrant search actually visits RT-free rows rather than returning early.
         if library_rt.is_none() {
             let calibrants = CalibrantSearch::new(&scorer, &inputs, None)
-                .run(&mut |_, _| ControlFlow::Continue(()))
-                .unwrap();
+                .unwrap()
+                .run(&mut || ());
+            assert_eq!(calibrants.fit.unwrap_err(), NoCurve::NoFit);
             assert_eq!(calibrants.timings.n_passed_filter, 1);
-            assert_eq!(scorer.index.queries.lock().unwrap().len(), 4);
+            assert_eq!(
+                scorer.index.queries.lock().unwrap().len(),
+                1 + usize::from(has_mobility)
+            );
         }
     }
 }
 
-/// The observer sees the merged calibrants after every batch, and the
-/// selection returns the last view it saw; breaking stops the search right
-/// after that batch's frame.
 #[test]
-fn the_observer_sees_every_batch_and_can_abort() {
+fn every_batch_is_scored_and_reported() {
     let (library, scorer) = flat_and_spike_candidates();
     let bounds = broad_bounds(&scorer);
     let config = CalibrationConfig::default();
@@ -394,28 +402,10 @@ fn the_observer_sees_every_batch_and_can_abort() {
         bounds: &bounds,
         batch_size: 1,
     };
-    let search = CalibrantSearch::new(&scorer, &inputs, None);
+    let search = CalibrantSearch::new(&scorer, &inputs, None).unwrap();
     assert_eq!(search.n_batches(), 2);
-    let mut frames = Vec::with_capacity(2);
-    let calibrants = search
-        .run(&mut |batch, view| {
-            frames.push((batch, view.iter().map(|pick| pick.flat).collect::<Vec<_>>()));
-            ControlFlow::Continue(())
-        })
-        .unwrap();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].0, 0);
-    assert_eq!(frames[1].0, 1);
-    assert_eq!(frames[0].1.len(), 1);
-    let kept: Vec<_> = calibrants.picks.iter().map(|pick| pick.flat).collect();
-    assert_eq!(frames[1].1, kept);
+    let mut batches = 0;
+    let calibrants = search.run(&mut || batches += 1);
+    assert_eq!(batches, 2);
     assert_eq!(calibrants.timings.n_scored, 2);
-
-    let mut seen = 0;
-    let aborted = CalibrantSearch::new(&scorer, &inputs, None).run(&mut |_, _| {
-        seen += 1;
-        ControlFlow::Break(())
-    });
-    assert_eq!(aborted.err(), Some(Aborted { batch: 0 }));
-    assert_eq!(seen, 1);
 }

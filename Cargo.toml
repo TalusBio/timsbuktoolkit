@@ -3,8 +3,7 @@ resolver = "2"
 members = [
     "rust/alloc_track",
     "rust/array2d",
-    "rust/calibrt",
-    "rust/calib_dash",
+    "rust/rt_calibration",
     "rust/micromzpaf",
     "rust/timscentroid",
     "rust/timsseek",
@@ -21,9 +20,7 @@ members = [
 default-members = [
     "rust/alloc_track",
     "rust/array2d",
-    "rust/calibrt",
-    # calib_dash is deliberately NOT here: it pulls ratatui/crossterm, and a bare
-    # `cargo build` should not compile a dev-only TUI. CI names it with `-p`.
+    "rust/rt_calibration",
     "rust/micromzpaf",
     "rust/timscentroid",
     "rust/timsseek",
@@ -71,7 +68,6 @@ arrow = { version = "59.2", default-features = false }
 # may run slow on those targets.
 mimalloc = { version = "0.1.46", features = ["secure"] }
 thiserror = "2"
-insta = { version = "1.34.0" }
 bon = "3.8.1"
 tinyvec = { features = ["alloc", "serde"], version = "1.10.0" }
 smallvec = { version = "1.13", features = ["const_generics", "union"] }

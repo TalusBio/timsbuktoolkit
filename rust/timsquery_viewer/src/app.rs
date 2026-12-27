@@ -127,34 +127,8 @@ struct PersistentState {
     tolerance: Tolerance,
     smoothing: SmoothingMethod,
     dock_state: DockState<Pane>,
-    /// A snapshot this build cannot read -- an older session's, or one with
-    /// keys it does not know -- drops the calibration, not the whole session.
-    #[serde(default, deserialize_with = "restore_calibration_snapshot")]
-    calibration_snapshot: Option<calibrt::CalibrationSnapshot>,
     #[serde(default)]
-    calibration_rt_axis: Option<timsquery::RtAxis>,
-}
-
-/// The session's calibration snapshot, or `None` with a warning when it does
-/// not parse. The session store is unversioned, so a snapshot from another
-/// build is expected here, while a calibration file's version rejects it.
-fn restore_calibration_snapshot<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<calibrt::CalibrationSnapshot>, D::Error> {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Stored {
-        Readable(calibrt::CalibrationSnapshot),
-        Unreadable(serde::de::IgnoredAny),
-    }
-    match <Option<Stored> as serde::Deserialize>::deserialize(deserializer)? {
-        Some(Stored::Readable(snapshot)) => Ok(Some(snapshot)),
-        Some(Stored::Unreadable(_)) => {
-            tracing::warn!("Dropping the saved calibration: this build cannot read its snapshot");
-            Ok(None)
-        }
-        None => Ok(None),
-    }
+    rt_calibration: ViewerCalibration,
 }
 
 fn default_true() -> bool {
@@ -376,10 +350,7 @@ impl ViewerApp {
                         cancellation_token: None,
                         screenshot_state: ScreenshotState::default(),
                         screenshot_delay_secs: 3.0,
-                        calibration: ViewerCalibration::from_snapshot(
-                            state.calibration_snapshot,
-                            state.calibration_rt_axis,
-                        ),
+                        calibration: state.rt_calibration,
                     };
                 }
             } else {
@@ -1420,8 +1391,7 @@ impl eframe::App for ViewerApp {
             tolerance: self.data.tolerance.clone(),
             smoothing: self.data.smoothing,
             dock_state: self.dock_state.clone(),
-            calibration_snapshot: self.calibration.snapshot_for_persistence(),
-            calibration_rt_axis: Some(self.calibration.library_rt_axis.clone()),
+            rt_calibration: self.calibration.clone(),
         };
 
         if let Ok(value) = ron::to_string(&state) {
@@ -1740,51 +1710,5 @@ impl<'a> TabViewer for AppTabViewer<'a> {
 
     fn is_closeable(&self, _tab: &Self::Tab) -> bool {
         false // Tabs cannot be closed
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(serde::Serialize, serde::Deserialize)]
-    struct Session {
-        #[serde(default, deserialize_with = "restore_calibration_snapshot")]
-        calibration_snapshot: Option<calibrt::CalibrationSnapshot>,
-    }
-
-    /// A readable snapshot restores; an older one without the grid bounds, or
-    /// one with a key this build does not know, drops to `None` instead of
-    /// failing the session, in both formats the session store has used.
-    #[test]
-    fn an_unreadable_session_snapshot_drops_only_the_calibration() {
-        let snapshot = calibrt::CalibrationSnapshot {
-            points: vec![[0.0, 30.0, 1.0], [100.0, 180.0, 1.0]],
-            grid_size: 10,
-            x_range: (-5.0, 105.0),
-            y_range: (25.0, 185.0),
-            lookback: 3,
-            smooth: None,
-        };
-        let session = Session {
-            calibration_snapshot: Some(snapshot.clone()),
-        };
-        let restored: Session = ron::from_str(&ron::to_string(&session).unwrap()).unwrap();
-        assert_eq!(restored.calibration_snapshot, Some(snapshot.clone()));
-        let restored: Session =
-            serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
-        assert_eq!(restored.calibration_snapshot, Some(snapshot));
-
-        let old = r#"(calibration_snapshot: Some((points: [(0.0, 30.0, 1.0)], grid_size: 10, lookback: 3)))"#;
-        let extra = r#"(calibration_snapshot: Some((points: [], grid_size: 10, x_range: (0.0, 1.0), y_range: (0.0, 1.0), lookback: 3, extra: 1)))"#;
-        for stored in [old, extra] {
-            let restored: Session = ron::from_str(stored).unwrap();
-            assert_eq!(restored.calibration_snapshot, None, "{stored}");
-        }
-        let old = r#"{"calibration_snapshot": {"points": [[0.0, 30.0, 1.0]], "grid_size": 10, "lookback": 3}}"#;
-        let restored: Session = serde_json::from_str(old).unwrap();
-        assert_eq!(restored.calibration_snapshot, None);
-        let none: Session = ron::from_str("()").unwrap();
-        assert_eq!(none.calibration_snapshot, None);
     }
 }

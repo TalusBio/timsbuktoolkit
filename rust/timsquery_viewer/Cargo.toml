@@ -14,7 +14,7 @@ mimalloc = { workspace = true }
 timsquery = { path = "../timsquery" }
 timscentroid = { path = "../timscentroid" }
 timsseek = { path = "../timsseek" }
-calibrt = { path = "../calibrt" }
+rt_calibration = { path = "../rt_calibration" }
 
 # GUI dependencies
 egui = {version = "0.33", features = ["persistence", "rayon"]}

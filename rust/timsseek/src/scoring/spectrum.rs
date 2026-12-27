@@ -226,6 +226,7 @@ fn recentering_mobility(item: &SpectralCollector<IonAnnot, MzMobilityStatsCollec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibration::MobilityFit;
     use crate::data_sources::reference_library::ReferenceLibrary;
     use crate::scoring::hyperscore::single_lazyscore;
     use timscentroid::IndexedTimstofPeaks;
@@ -329,7 +330,10 @@ mod tests {
             quad: QuadTolerance::Absolute((0.1, 0.1)),
         };
         let cycles = index.ms1_cycle_mapping();
-        let bounds = QueryBounds::measured(None, tolerance.peak_tolerance(), true, cycles);
+        let measured = MobilityFit::RunWide {
+            window: MobilityTolerance::Unrestricted,
+        };
+        let bounds = QueryBounds::whole_run(measured, &tolerance, cycles);
         let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
         measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default())
     }
@@ -339,8 +343,9 @@ mod tests {
         let library = library(true);
         let query = library.item_at(library.geometry().flats().next().unwrap());
         let index = index(&query);
-        let mut bounds = QueryBounds::broad(&Tolerance::default(), index.ms1_cycle_mapping());
-        bounds.install_mobility(crate::mobility_fit::constant_fit(DROPPED.0));
+        let predicted = MobilityFit::at(DROPPED.0);
+        let bounds =
+            QueryBounds::whole_run(predicted, &Tolerance::default(), index.ms1_cycle_mapping());
         let (center, peak) = bounds.primary_peak(&query);
         assert!((f64::from(center) - DROPPED.0).abs() < 1e-5);
         assert_eq!(peak.mobility, MobilityTolerance::Absolute((0.001, 0.001)));

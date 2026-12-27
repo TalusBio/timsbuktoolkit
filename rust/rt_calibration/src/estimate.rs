@@ -8,19 +8,15 @@
 //! bending, so the well-supported middle of a run carries its sparse ends,
 //! where noise would otherwise pull it flat.
 
-use crate::{
-    CalibRtError,
-    CalibrationCurve,
-    LibraryRT,
-    Point,
-    RidgeMeasurement,
-};
+use crate::RtCurve;
+use crate::curve::is_rising;
+use crate::start::StartPath;
 
 /// Nodes of the curve, evenly spaced in library RT.
-pub const NODES: usize = 40;
+pub(crate) const NODES: usize = 40;
 /// Weight of the squared second difference of the curve, in units of the spread.
 const STIFFNESS: f64 = 3e4;
-/// Library-RT kernel of [`SmoothFit::support`], as a fraction of the curve's range.
+/// Library-RT kernel that counts the calibrants near a node, as a fraction of the curve's range.
 const SUPPORT_BANDWIDTH: f64 = 0.06;
 /// Half-width of the search window, in spreads.
 pub(crate) const WINDOW_SPREADS: f64 = 3.0;
@@ -35,36 +31,35 @@ const FINAL_ITERATIONS: usize = 1000;
 const SPREAD_TOLERANCE: f64 = 1e-4;
 const LIKELIHOOD_TOLERANCE: f64 = 1e-7;
 
-/// A calibrant and the score that ranked it. `calibrant` is the caller's handle
-/// to it: the fit only hands it back.
+/// One calibrant and the score that ranked it, as the fit sorts them.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScoredPoint<Id> {
-    pub calibrant: Id,
-    pub library: f64,
-    pub observed: f64,
-    pub score: f64,
+pub(crate) struct ScoredPoint<Id> {
+    pub(crate) calibrant: Id,
+    pub(crate) library: f64,
+    pub(crate) observed: f64,
+    pub(crate) score: f64,
 }
 
 /// The library-RT range a curve covers.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NodeAxis {
+pub(crate) struct NodeAxis {
     low: f64,
     step: f64,
 }
 
 impl NodeAxis {
     /// `None` for an empty or non-finite range.
-    pub fn new(low: f64, high: f64) -> Option<Self> {
+    fn new(low: f64, high: f64) -> Option<Self> {
         let step = (high - low) / (NODES - 1) as f64;
         (step.is_finite() && step > 0.0).then_some(Self { low, step })
     }
 
-    pub fn at(self, node: usize) -> f64 {
+    pub(crate) fn at(self, node: usize) -> f64 {
         self.low + self.step * node as f64
     }
 
     /// The median ends of `starts`, so one stray path does not set the range.
-    pub fn spanning(starts: &[CalibrationCurve]) -> Option<Self> {
+    pub(crate) fn spanning(starts: &[StartPath]) -> Option<Self> {
         let median = |mut ends: Vec<f64>| {
             ends.sort_unstable_by(f64::total_cmp);
             let mid = ends.len() / 2;
@@ -72,13 +67,8 @@ impl NodeAxis {
                 .then(|| ends[mid])
                 .or_else(|| Some((ends.get(mid.checked_sub(1)?)? + ends[mid]) / 2.0))
         };
-        let low = median(starts.iter().map(|c| c.points()[0].library).collect())?;
-        let high = median(
-            starts
-                .iter()
-                .map(|c| c.points()[c.points().len() - 1].library)
-                .collect(),
-        )?;
+        let low = median(starts.iter().map(|path| path.library_ends().0).collect())?;
+        let high = median(starts.iter().map(|path| path.library_ends().1).collect())?;
         Self::new(low, high)
     }
 
@@ -112,77 +102,56 @@ struct BetweenNodes {
     fraction_to_right: f64,
 }
 
-/// Kernel-weighted calibrants near a node.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Support {
-    pub real: f64,
-    pub all: f64,
-}
-
-/// The part of a [`SmoothFit`] a search uses and a calibration file keeps.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SmoothCurve {
-    /// Standard deviation of the real calibrants around the curve.
-    pub spread_seconds: f64,
-    /// `[library RT, observed RT, real calibrants near, all calibrants near]`,
-    /// evenly spaced and rising in library RT.
-    pub nodes: Vec<[f64; 4]>,
-}
-
-impl SmoothCurve {
-    /// The interpolating curve, and a window of [`WINDOW_SPREADS`] spreads on
-    /// either side of it at every node.
-    ///
-    /// # Errors
-    ///
-    /// Fewer than two nodes, or a value no fit produces.
-    pub(crate) fn window(&self) -> Result<(CalibrationCurve, Vec<RidgeMeasurement>), CalibRtError> {
-        let [first, .., last] = self.nodes.as_slice() else {
-            return Err(CalibRtError::InsufficientPoints);
-        };
-        let finite = self.nodes.iter().flatten().all(|value| value.is_finite());
-        if !(finite && self.spread_seconds.is_finite() && self.spread_seconds > 0.0) {
-            return Err(CalibRtError::InvalidCurve);
-        }
-        let half_step = (last[0] - first[0]) / (self.nodes.len() - 1) as f64 / 2.0;
-        let point = |&[library, observed, weight, _]: &[f64; 4]| Point {
-            library,
-            observed,
-            weight,
-        };
-        let ridge = |&[library, _, real, all]: &[f64; 4]| RidgeMeasurement {
-            library: LibraryRT(library),
-            library_bounds: (library - half_step, library + half_step),
-            half_width: WINDOW_SPREADS * self.spread_seconds,
-            ridge_weight: real,
-            column_weight: all,
-        };
-        let curve = CalibrationCurve::new(self.nodes.iter().map(point).collect())?;
-        Ok((curve, self.nodes.iter().map(ridge).collect()))
-    }
-}
-
+/// A fit before it is accepted: it may still fall somewhere, or be unsettled.
+/// Its columns hold one value per node.
 #[derive(Debug, Clone)]
-pub struct SmoothFit<Id> {
-    pub axis: NodeAxis,
-    /// Observed RT at each node.
-    pub curve: [f64; NODES],
-    /// Standard deviation of the real calibrants around the curve, in seconds.
-    pub spread: f64,
-    pub support: [Support; NODES],
-    /// Expected number of real calibrants.
-    pub real: f64,
-    /// The calibrants more likely real than noise.
-    pub likely_real: Vec<Id>,
+pub struct CurveEstimate<Id> {
+    pub(crate) axis: NodeAxis,
+    pub(crate) center_seconds: [f64; NODES],
+    pub(crate) real_nearby: [f64; NODES],
+    pub(crate) all_nearby: [f64; NODES],
+    pub(crate) spread_seconds: f64,
+    pub(crate) real_total: f64,
+    likely_real: Vec<Id>,
     log_likelihood: f64,
     n_points: usize,
 }
 
-impl<Id: Copy> SmoothFit<Id> {
-    /// The observed RT at `library`; the end values outside the range.
-    pub fn at(&self, library: f64) -> f64 {
-        interpolate(&self.curve, self.axis.locate(library))
+impl<Id> CurveEstimate<Id> {
+    /// The library RT of each node, evenly spaced and rising.
+    pub fn library_rt(&self) -> [f64; NODES] {
+        std::array::from_fn(|node| self.axis.at(node))
+    }
+
+    /// The observed RT at each node.
+    pub fn center_seconds(&self) -> &[f64] {
+        &self.center_seconds
+    }
+
+    /// The expected number of real calibrants near each node. A calibrant counts
+    /// less the further its library RT is.
+    pub fn real_nearby(&self) -> &[f64] {
+        &self.real_nearby
+    }
+
+    /// The number of calibrants near each node, counted the same way.
+    pub fn all_nearby(&self) -> &[f64] {
+        &self.all_nearby
+    }
+
+    /// Standard deviation of the real calibrants around the curve.
+    pub fn spread_seconds(&self) -> f64 {
+        self.spread_seconds
+    }
+
+    /// Expected number of real calibrants.
+    pub fn real_total(&self) -> f64 {
+        self.real_total
+    }
+
+    /// The calibrants more likely real than noise.
+    pub fn likely_real(&self) -> &[Id] {
+        &self.likely_real
     }
 
     /// Negative log likelihood per calibrant. Each batch changes the calibrants,
@@ -191,27 +160,39 @@ impl<Id: Copy> SmoothFit<Id> {
         -self.log_likelihood / self.n_points as f64
     }
 
-    pub fn covers(&self, library: f64) -> bool {
+    /// The observed RT at `library`; the end values outside the range.
+    pub(crate) fn at(&self, library: f64) -> f64 {
+        interpolate(&self.center_seconds, self.axis.locate(library))
+    }
+
+    pub(crate) fn covers(&self, library: f64) -> bool {
         library >= self.axis.low && library <= self.axis.at(NODES - 1)
     }
 
-    /// What a search uses of the fit.
-    pub fn curve(&self) -> SmoothCurve {
-        SmoothCurve {
-            spread_seconds: self.spread,
-            nodes: (0..NODES)
-                .map(|node| {
-                    let near = self.support[node];
-                    [self.axis.at(node), self.curve[node], near.real, near.all]
-                })
-                .collect(),
-        }
+    /// Later in the library is later in the run. A curve that is not rising
+    /// follows noise there.
+    pub(crate) fn is_rising(&self) -> bool {
+        is_rising(&self.center_seconds)
     }
 
+    /// The curve with a window of [`WINDOW_SPREADS`] spreads on either side, or
+    /// `min_half_width_seconds` if that is wider. The estimate must rise.
+    pub(crate) fn curve(&self, min_half_width_seconds: f64) -> RtCurve {
+        let half_width = (WINDOW_SPREADS * self.spread_seconds).max(min_half_width_seconds);
+        RtCurve::new(
+            self.library_rt().to_vec(),
+            self.center_seconds.to_vec(),
+            vec![half_width; NODES],
+        )
+        .expect("a finite, rising fit with a positive spread")
+    }
+}
+
+impl<Id: Copy> CurveEstimate<Id> {
     /// Fits `points` from whichever start explains them best. `run_seconds` is
     /// the observed-RT span the spread is floored against. `None` with too few
     /// points on `axis`, or no start.
-    pub fn new(
+    pub(crate) fn new(
         points: &[ScoredPoint<Id>],
         axis: NodeAxis,
         run_seconds: f64,
@@ -224,20 +205,17 @@ impl<Id: Copy> SmoothFit<Id> {
                 calibrants.maximize(start, spread, TRIAL_ITERATIONS)
             })
             .max_by(|a, b| a.log_likelihood.total_cmp(&b.log_likelihood))?;
-        let fit = calibrants.maximize(best.curve, best.spread, FINAL_ITERATIONS);
-        fit.curve.iter().all(|rt| rt.is_finite()).then_some(fit)
+        let fit = calibrants.maximize(best.center_seconds, best.spread_seconds, FINAL_ITERATIONS);
+        fit.center_seconds
+            .iter()
+            .all(|rt| rt.is_finite())
+            .then_some(fit)
     }
 }
 
-/// The curve's values at the nodes of `axis`, held at its ends.
-pub fn sample(curve: &CalibrationCurve, axis: NodeAxis) -> [f64; NODES] {
-    let points = curve.points();
-    let (first, last) = (points[0].library, points[points.len() - 1].library);
-    std::array::from_fn(|node| {
-        curve
-            .predict(LibraryRT(axis.at(node).clamp(first, last)))
-            .map_or(f64::NAN, |rt| rt.0)
-    })
+/// The path at the nodes of `axis`.
+pub(crate) fn sample(path: &StartPath, axis: NodeAxis) -> [f64; NODES] {
+    std::array::from_fn(|node| path.at(axis.at(node)))
 }
 
 fn interpolate(curve: &[f64; NODES], at: BetweenNodes) -> f64 {
@@ -326,7 +304,7 @@ impl<Id: Copy> Calibrants<Id> {
         mut curve: [f64; NODES],
         mut spread: f64,
         iterations: usize,
-    ) -> SmoothFit<Id> {
+    ) -> CurveEstimate<Id> {
         let n = self.points.len();
         let mut prior: Vec<f64> = (0..n)
             .map(|i| 0.95 - 0.9 * i as f64 / (n - 1) as f64)
@@ -362,12 +340,14 @@ impl<Id: Copy> Calibrants<Id> {
                 break;
             }
         }
-        SmoothFit {
+        let (real_nearby, all_nearby) = self.nearby(&real);
+        CurveEstimate {
             axis: self.axis,
-            curve,
-            spread,
-            support: self.support(&real),
-            real: real.iter().sum(),
+            center_seconds: curve,
+            spread_seconds: spread,
+            real_nearby,
+            all_nearby,
+            real_total: real.iter().sum(),
             likely_real: (self.points.iter().zip(&real))
                 .filter_map(|(p, &real)| (real > 0.5).then_some(p.id))
                 .collect(),
@@ -424,18 +404,19 @@ impl<Id: Copy> Calibrants<Id> {
         rhs
     }
 
-    fn support(&self, real: &[f64]) -> [Support; NODES] {
+    /// The real calibrants and all calibrants near each node.
+    fn nearby(&self, real: &[f64]) -> ([f64; NODES], [f64; NODES]) {
         let bandwidth = SUPPORT_BANDWIDTH * self.axis.step * (NODES - 1) as f64;
-        std::array::from_fn(|node| {
+        let (mut real_nearby, mut all_nearby) = ([0.0; NODES], [0.0; NODES]);
+        for node in 0..NODES {
             let center = self.axis.at(node);
-            let mut support = Support::default();
             for (p, real) in self.points.iter().zip(real) {
                 let weight = (-0.5 * ((p.library - center) / bandwidth).powi(2)).exp();
-                support.real += weight * real;
-                support.all += weight;
+                real_nearby[node] += weight * real;
+                all_nearby[node] += weight;
             }
-            support
-        })
+        }
+        (real_nearby, all_nearby)
     }
 }
 
@@ -524,10 +505,10 @@ mod tests {
         real.chain(noise).collect()
     }
 
-    fn fit(points: &[ScoredPoint<Kind>]) -> SmoothFit<Kind> {
+    fn fit(points: &[ScoredPoint<Kind>]) -> CurveEstimate<Kind> {
         let axis = NodeAxis::new(0.0, 100.0).unwrap();
         // A flat start: what a path through the noise looks like.
-        SmoothFit::new(points, axis, 500.0, std::iter::once([350.0; NODES])).unwrap()
+        CurveEstimate::new(points, axis, 500.0, std::iter::once([350.0; NODES])).unwrap()
     }
 
     #[test]
@@ -543,8 +524,12 @@ mod tests {
             let error = fit.at(library) - (100.0 + 5.0 * library);
             assert!(error.abs() < 10.0, "library={library} error={error}");
         }
-        assert!(fit.spread < 10.0, "spread={}", fit.spread);
-        assert!((fit.real - 600.0).abs() < 120.0, "real={}", fit.real);
+        assert!(fit.spread_seconds < 10.0, "spread={}", fit.spread_seconds);
+        assert!(
+            (fit.real_total - 600.0).abs() < 120.0,
+            "real={}",
+            fit.real_total
+        );
         let kept = |kind| fit.likely_real.iter().filter(|&&k| k == kind).count();
         let (real, noise) = (kept(Kind::Real), kept(Kind::Noise));
         assert!(real > 500 && noise < 120, "real={real} noise={noise}");
@@ -554,7 +539,7 @@ mod tests {
     fn too_few_points_give_no_fit() {
         let axis = NodeAxis::new(0.0, 100.0).unwrap();
         let few = points(|i| i as f64, NODES - 1, 0);
-        assert!(SmoothFit::new(&few, axis, 500.0, std::iter::once([350.0; NODES])).is_none());
+        assert!(CurveEstimate::new(&few, axis, 500.0, std::iter::once([350.0; NODES])).is_none());
     }
 
     #[test]

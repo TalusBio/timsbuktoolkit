@@ -1,13 +1,22 @@
-//! Calibration from the selected calibrants: the RT fit, m/z and mobility
-//! errors measured at each calibrant's apex, and the MS2 intensity per count.
+//! What the calibrants' peaks say about the run: m/z errors, mobility, and MS2
+//! intensity per count.
 
+use serde::Serialize;
+use timscentroid::rt_mapping::{
+    CycleToRTMapping,
+    MS1CycleIndex,
+};
 use timsquery::models::FlatIdx;
-use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
+use timsquery::models::aggregators::spectrum_agg::{
+    MsLevel,
+    ObservedSpectrum,
+};
 use timsquery::models::tolerance::RtTolerance;
 use timsquery::traits::Target;
 use timsquery::{
     ExtractionQuery,
     MzMobilityStatsCollector,
+    PeakTolerance,
     ResolvedRt,
     RtSelection,
     SpectralCollector,
@@ -18,325 +27,276 @@ use tracing::{
     warn,
 };
 
-use super::convergence::CalibrantFit;
+use rt_calibration::RtFit;
+
+use super::CalibrationConfig;
 use super::intensity_scale::measure_ms2_intensity_per_count;
-use super::link::MIN_SHARED_FRAGMENTS;
-use super::selection::CalibrantInputs;
-use super::top_n::CalibrantPick;
-use crate::data_sources::reference_library::ReferenceLibrary;
-use crate::mobility_fit::FragmentConsensus;
-use crate::rt_calibration::{
-    CalibRtError,
-    CalibratedGrid,
-    CalibrationResult,
-    DerivationParams,
-    ErrorStats,
-    MzErrorSamples,
-    ObservedMz,
-    RidgePlacement,
-    RidgeSummary,
-    ridge_placement,
-    unobserved_mz,
+use super::mobility::{
+    FragmentConsensus,
+    MobilityCalibration,
+    MobilityFit,
 };
+use super::mz::{
+    MzCalibration,
+    MzErrorSamples,
+};
+use super::selection::Calibrants;
+use super::table::CalibrantTable;
+use crate::data_sources::reference_library::ReferenceLibrary;
 use crate::scoring::offsets::MzMobilityOffsets;
-use crate::scoring::pipeline::Scorer;
+use crate::scoring::query_bounds::QueryBounds;
 use crate::{
     IonAnnot,
     ScorerQueriable,
 };
 
-/// Calibrates from `picks`, calibrants of `inputs.library` with their linked
-/// RTs. Takes `fit`'s curve, else fits a grid path on the linked RTs, then
-/// measures twice at the apexes the ridge keeps (every apex without a fit):
-/// first the m/z errors of all of them within `configured`, which set the m/z
-/// windows, then mobility errors and MS2 intensity per count of the likely real
-/// ones within those windows. A failed RT fit keeps the m/z and mobility
-/// measurements. A grid that cannot be built (`grid_size = 0`) gives
-/// [`CalibrationResult::fallback`] over `configured` with the fallback m/z
-/// windows.
-pub fn calibrate<I>(
-    scorer: &Scorer<I>,
-    inputs: &CalibrantInputs<'_>,
-    picks: &[CalibrantPick],
-    fit: Option<CalibrantFit>,
-    configured: &Tolerance,
-) -> CalibrationResult
-where
-    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
-{
-    match try_calibrate(scorer, inputs, picks, fit, configured) {
-        Ok(calibration) => {
-            info!("Calibration succeeded");
-            calibration
-        }
-        Err(error) => {
-            tracing::error!("Calibration failed: {:?}. Using fallback.", error);
-            CalibrationResult::fallback(
-                &unobserved_mz(configured, inputs.config.fallback_mz_ppm),
-                scorer.index.ms1_cycle_mapping(),
-            )
-        }
-    }
+/// The calibration of one run, as `calibration.json` records it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Calibration {
+    pub calibrants: CalibrantTable,
+    pub rt: RtCalibration,
+    pub ms1_mz: MzCalibration,
+    pub ms2_mz: MzCalibration,
+    pub mobility: MobilityCalibration,
+    /// `None` when too few calibrants show it.
+    pub ms2_intensity_per_count: Option<f64>,
 }
 
-fn try_calibrate<I>(
-    scorer: &Scorer<I>,
-    inputs: &CalibrantInputs<'_>,
-    picks: &[CalibrantPick],
-    fit: Option<CalibrantFit>,
-    configured: &Tolerance,
-) -> Result<CalibrationResult, CalibRtError>
-where
-    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
-{
-    let config = inputs.config;
-    // The curve's x-axis is each calibrant's linked RT, the axis the ridge
-    // filter and the residuals below read too.
-    let points: Vec<(f64, f64)> = picks
-        .iter()
-        .filter_map(|pick| Some((pick.linked_rt?, f64::from(pick.apex_rt.0))))
-        .collect();
-    if inputs.link.matches_main() {
-        report_match_rate(points.len(), picks.len());
-    }
-
-    let mut grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
-    if let Err(error) = grid.refit(config.grid_size, points.iter().copied()) {
-        info!(
-            ?error,
-            "No RT fit; measuring m/z and mobility without a ridge filter"
-        );
-        grid = CalibratedGrid::deferred(config.grid_size, config.dp_lookback)?;
-    }
-    let likely_real = match fit {
-        Some(CalibrantFit { curve, likely_real }) => {
-            grid.adopt(curve)?;
-            Some(likely_real)
-        }
-        None => None,
-    };
-    // Without the smooth fit nothing says which are real, and all are measured.
-    let is_likely_real =
-        |flat: FlatIdx| likely_real.as_ref().is_none_or(|real| real.contains(&flat));
-    if let Some(s) = RidgeSummary::of(grid.ridge_widths()) {
-        info!(
-            "Ridge width: weighted avg {:.1}s across {} columns (min {:.1}s, max {:.1}s)",
-            s.weighted_half_width, s.n_columns, s.min_half_width, s.max_half_width,
-        );
-    }
-
-    let query_tolerance = configured.clone().with_rt_tolerance(RtTolerance::Minutes((
-        config.calibration_query_rt_window_minutes,
-        config.calibration_query_rt_window_minutes,
-    )));
-    // Set the m/z windows from every pick on the ridge, searched at the wide
-    // first-pass tolerance. Chance matches are needed here: they show where the
-    // real ones stop.
-    let searched = measure_at_apexes(
-        scorer,
-        inputs.library,
-        &grid,
-        picks,
-        &|_| true,
-        &query_tolerance,
-    );
-    let mz = ObservedMz::from_samples(
-        searched.mz_samples.samples(),
-        configured,
-        config.fallback_mz_ppm,
-    );
-    // Measure mobility and intensity within those windows, on the likely real picks.
-    let query_tolerance = mz.narrow(&query_tolerance);
-    let measured = measure_at_apexes(
-        scorer,
-        inputs.library,
-        &grid,
-        picks,
-        &is_likely_real,
-        &query_tolerance,
-    );
-
-    let mut derivation = DerivationParams::default();
-    derivation.sigma.mobility = config.mobility_sigma;
-    derivation.sigma.rt = config.rt_sigma_factor;
-    derivation.floors.rt_minutes = config.min_rt_tolerance_minutes;
-
-    let peak_tolerance = query_tolerance.peak_tolerance();
-    let [n_ms1_mz, n_ms2_mz] = searched.mz_samples.samples().map(<[f32]>::len);
-    let ms2_intensity_per_count = measure_ms2_intensity_per_count(
-        &scorer.index,
-        inputs.library,
-        &measured.accepted,
-        &peak_tolerance,
-    );
-    info!(
-        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}, RT={}; off-ridge={}, likely noise={}",
-        n_ms1_mz,
-        n_ms2_mz,
-        measured
-            .mobility_samples
-            .iter()
-            .filter(|sample| sample.ms2.is_some())
-            .count(),
-        measured.mobility_errors_pct.len(),
-        measured.rt_residuals_seconds.len(),
-        measured.n_off_ridge,
-        measured.n_likely_noise,
-    );
-    Ok(CalibrationResult::from_measurements(
-        grid,
-        configured,
-        scorer.index.ms1_cycle_mapping(),
-        mz,
-        ErrorStats::from_slice(&measured.mobility_errors_pct),
-        ErrorStats::from_slice(&measured.rt_residuals_seconds),
-        derivation,
-        ms2_intensity_per_count,
-    )
-    .with_ms2_mobility(measured.mobility_samples, config.mobility_sigma))
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct RtCalibration {
+    pub fit: RtFit,
 }
 
-fn report_match_rate(matched: usize, total: usize) {
-    let rate = if total > 0 {
-        matched as f64 / total as f64
-    } else {
-        0.0
-    };
-    // Cross-library matching determines whether an RT fit can be attempted.
-    if matched < 2 || rate < 0.10 {
-        warn!(
-            "Calibration: only {}/{} calibrants ({:.1}%) matched the main speclib (>= {} shared fragments). \
-             RT fitting may fail; m/z and mobility calibration still run. Common causes: main speclib \
-             entries carry < {} usable fragments (e.g. over-aggressive fragment filtering on load), or the \
-             calib lib and main speclib m/z scales don't align.",
-            matched,
-            total,
-            rate * 100.0,
-            MIN_SHARED_FRAGMENTS,
-            MIN_SHARED_FRAGMENTS,
-        );
-    } else {
-        info!(
-            "Calibration: {} of {} calibrants matched in main speclib (>={} shared fragments)",
-            matched, total, MIN_SHARED_FRAGMENTS,
-        );
-    }
-}
-
-/// What [`measure_at_apexes`] collects.
-struct ApexMeasurements {
-    mz_samples: MzErrorSamples,
-    mobility_errors_pct: Vec<f32>,
-    mobility_samples: Vec<crate::mobility_fit::Sample>,
-    rt_residuals_seconds: Vec<f32>,
-    /// The calibrants measured, with their query windows.
-    accepted: Vec<(FlatIdx, ResolvedRt)>,
-    n_off_ridge: usize,
-    /// On the ridge, but more likely noise than real.
-    n_likely_noise: usize,
-}
-
-/// Queries each likely real calibrant the ridge keeps at its apex and records the
-/// m/z and mobility errors there. RT residuals cover every calibrant the ridge
-/// keeps. Without a fitted ridge it keeps all; with one, a calibrant without a
-/// linked RT is not kept.
-fn measure_at_apexes<I>(
-    scorer: &Scorer<I>,
-    library: &ReferenceLibrary,
-    grid: &CalibratedGrid,
-    picks: &[CalibrantPick],
-    is_likely_real: &dyn Fn(FlatIdx) -> bool,
-    query_tolerance: &Tolerance,
-) -> ApexMeasurements
-where
-    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
-{
-    let curve = grid.curve();
-    let ridge_widths = grid.ridge_widths();
-    let cycle_mapping = scorer.index.ms1_cycle_mapping();
-    let peak_tolerance = query_tolerance.peak_tolerance();
-    let mobility_scoreable = scorer.index.mobility_kind().is_scoreable();
-    let mut fragments = FragmentConsensus::new();
-    let mut out = ApexMeasurements {
-        mz_samples: MzErrorSamples::default(),
-        mobility_errors_pct: Vec::with_capacity(picks.len()),
-        mobility_samples: Vec::with_capacity(picks.len()),
-        rt_residuals_seconds: Vec::with_capacity(picks.len()),
-        accepted: Vec::with_capacity(picks.len()),
-        n_off_ridge: 0,
-        n_likely_noise: 0,
-    };
-    for pick in picks {
-        let apex_rt = f64::from(pick.apex_rt.0);
-        let rt_residual = match (curve, pick.linked_rt) {
-            (Some(curve), Some(library_rt)) => {
-                match ridge_placement(curve, ridge_widths, library_rt, apex_rt) {
-                    RidgePlacement::Inside { residual_seconds } => Some(residual_seconds as f32),
-                    RidgePlacement::Outside => {
-                        out.n_off_ridge += 1;
-                        continue;
-                    }
-                    RidgePlacement::Unpredictable => continue,
-                }
-            }
-            // A fitted ridge is only applicable to matched RT coordinates.
-            (Some(_), None) if !ridge_widths.is_empty() => continue,
-            _ => None,
+impl Calibration {
+    /// What scoring reads. `searched` gives the quadrupole tolerance, which is
+    /// not calibrated.
+    pub fn scoring(
+        &self,
+        searched: &Tolerance,
+        cycles: &CycleToRTMapping<MS1CycleIndex>,
+    ) -> ScoringCalibration {
+        let peak = PeakTolerance {
+            ms1: self.ms1_mz.fit.window(),
+            ms2: self.ms2_mz.fit.window(),
+            ..searched.peak_tolerance()
         };
-        if let Some(residual) = rt_residual {
-            out.rt_residuals_seconds.push(residual);
+        ScoringCalibration {
+            bounds: QueryBounds::new(self.rt.fit.clone(), self.mobility.fit.clone(), peak, cycles),
+            ms2_intensity_per_count: self.ms2_intensity_per_count,
         }
-        if !is_likely_real(pick.flat) {
-            out.n_likely_noise += 1;
+    }
+}
+
+/// Where scoring looks for each query, and the intensity scale there.
+pub struct ScoringCalibration {
+    bounds: QueryBounds,
+    ms2_intensity_per_count: Option<f64>,
+}
+
+impl ScoringCalibration {
+    /// Without a calibration: the whole run within `tolerance`.
+    pub fn broad(tolerance: &Tolerance, cycles: &CycleToRTMapping<MS1CycleIndex>) -> Self {
+        Self {
+            bounds: QueryBounds::broad(tolerance, cycles),
+            ms2_intensity_per_count: None,
+        }
+    }
+
+    pub fn bounds(&self) -> &QueryBounds {
+        &self.bounds
+    }
+
+    pub(crate) fn ms2_intensity_per_count(&self) -> Option<f64> {
+        self.ms2_intensity_per_count
+    }
+}
+
+/// Reads the spectrum at each calibrant's apex, twice:
+///
+/// 1. Every calibrant in its RT window, within the `searched` tolerance. Their
+///    m/z errors set the m/z windows. Chance matches are needed here: they show
+///    where the real ones stop.
+/// 2. The likely real ones, within those m/z windows, for mobility and MS2
+///    intensity per count.
+///
+/// Without an RT curve nothing tells which are real, and both read them all.
+pub fn measure_calibrants<I>(
+    index: &I,
+    library: &ReferenceLibrary,
+    calibrants: &Calibrants,
+    searched: &Tolerance,
+    config: &CalibrationConfig,
+) -> Calibration
+where
+    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
+{
+    let Calibrants {
+        picks,
+        fit,
+        timings: _,
+    } = calibrants;
+    let mut table = CalibrantTable::new(library, picks, fit.as_ref().ok());
+    let half_width = config.calibration_query_rt_window_minutes;
+    let around_apex = RtTolerance::Minutes((half_width, half_width));
+    let apexes: Vec<(FlatIdx, ResolvedRt)> = picks
+        .iter()
+        .map(|pick| {
+            let apex = RtSelection::Centered(pick.apex_rt);
+            let window = ResolvedRt::from_mapping(apex, &around_apex, index.ms1_cycle_mapping())
+                .expect("calibrant apex inside acquisition");
+            (pick.flat, window)
+        })
+        .collect();
+
+    let mut peak = searched.peak_tolerance();
+    let samples = read_mz_errors(index, library, &apexes, &peak, &mut table);
+    let [ms1_ppm, ms2_ppm] = samples.samples();
+    let mz = |level, ppm, searched| {
+        MzCalibration::from_errors(level, ppm, searched, config.fallback_mz_ppm)
+    };
+    let ms1_mz = mz(MsLevel::Ms1, ms1_ppm, searched.ms1);
+    let ms2_mz = mz(MsLevel::Ms2, ms2_ppm, searched.ms2);
+
+    peak.ms1 = ms1_mz.fit.window();
+    peak.ms2 = ms2_mz.fit.window();
+    let real: Vec<usize> = (0..table.len())
+        .filter(|&row| table.in_rt_window[row] && (fit.is_err() || table.likely_real[row]))
+        .collect();
+    let ms1_mobility_pct = read_mobility(index, library, &apexes, &real, &peak, &mut table);
+    let mobility = MobilityCalibration::from_calibrants(
+        &table,
+        &ms1_mobility_pct,
+        &searched.mobility,
+        config.mobility_sigma,
+    );
+    let real_apexes: Vec<(FlatIdx, ResolvedRt)> = real.iter().map(|&row| apexes[row]).collect();
+    let ms2_intensity_per_count =
+        measure_ms2_intensity_per_count(index, library, &real_apexes, &peak);
+
+    let n_ms2_mobility = table.ms2_mobility.iter().flatten().count();
+    let in_window = table.in_rt_window.iter().filter(|&&inside| inside).count();
+    info!(
+        "Calibration measurements: MS1 m/z={}, MS2 m/z={}, MS2 mobility={}, MS1 mobility (fallback)={}; calibrants={}, in RT window={}, likely real={}",
+        ms1_ppm.len(),
+        ms2_ppm.len(),
+        n_ms2_mobility,
+        ms1_mobility_pct.len(),
+        table.len(),
+        in_window,
+        real.len(),
+    );
+    match &mobility.fit {
+        MobilityFit::MzAndCharge { model, window: _ } => {
+            info!(?model, "Mobility is predicted from m/z and charge");
+        }
+        MobilityFit::RunWide { window } | MobilityFit::Configured { window } => {
+            if n_ms2_mobility > 0 {
+                warn!(
+                    ?window,
+                    "Mobility could not be fitted; one window for the run"
+                );
+            }
+        }
+    }
+    Calibration {
+        calibrants: table,
+        rt: RtCalibration {
+            fit: match fit {
+                Ok(fit) => RtFit::Curve(fit.curve.clone()),
+                Err(reason) => RtFit::WholeRun { reason: *reason },
+            },
+        },
+        ms1_mz,
+        ms2_mz,
+        mobility,
+        ms2_intensity_per_count,
+    }
+}
+
+type ApexSpectrum = SpectralCollector<IonAnnot, MzMobilityStatsCollector>;
+
+/// The m/z errors of the peaks of every calibrant in its RT window; their means
+/// go to `table`.
+fn read_mz_errors<I>(
+    index: &I,
+    library: &ReferenceLibrary,
+    apexes: &[(FlatIdx, ResolvedRt)],
+    tolerance: &PeakTolerance,
+    table: &mut CalibrantTable,
+) -> MzErrorSamples
+where
+    I: for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
+{
+    let mut samples = MzErrorSamples::default();
+    for (row, &(flat, rt)) in apexes.iter().enumerate() {
+        if !table.in_rt_window[row] {
             continue;
         }
-
-        let item = library.item_at(pick.flat);
-        let rt = ResolvedRt::from_mapping(
-            RtSelection::Centered(pick.apex_rt),
-            &query_tolerance.rt,
-            cycle_mapping,
-        )
-        .expect("calibrant apex inside acquisition");
-        out.accepted.push((pick.flat, rt));
-        let mut spectrum: SpectralCollector<IonAnnot, MzMobilityStatsCollector> =
-            SpectralCollector::new(&ExtractionQuery::new(&item, rt));
-        let mz_samples = &mut out.mz_samples;
-        scorer.index.add_query(
+        let item = library.item_at(flat);
+        let mut spectrum: ApexSpectrum = SpectralCollector::new(&ExtractionQuery::new(&item, rt));
+        index.add_query(
             &mut ObservedSpectrum {
                 spectrum: &mut spectrum,
                 observe_peak: &mut |level, reference, observed| {
-                    mz_samples.observe_peak(level, reference, observed);
+                    samples.observe_peak(level, reference, observed);
                 },
             },
-            &peak_tolerance,
+            tolerance,
         );
-        mz_samples.finish_calibrant();
-
-        if mobility_scoreable && item.mobility_ook0().is_finite() && item.mobility_ook0() > 0. {
-            let offsets = MzMobilityOffsets::new(&spectrum, f64::from(item.mobility_ook0()));
-            let ms1 = offsets
-                .weighted_ms1()
-                .map(|(_, pct)| pct)
-                .filter(|pct| pct.is_finite());
-            if let Some(pct) = ms1 {
-                out.mobility_errors_pct.push(pct);
-            }
-            // MS2 is measured independently of precursor visibility.
-            let ms2 = fragments.consensus(
-                spectrum
-                    .iter_fragments()
-                    .filter_map(|(_, v)| Some((v.mean_mobility().ok()?, v.weight()))),
-            );
-            out.mobility_samples.push(crate::mobility_fit::Sample {
-                mz: item.mono_precursor_mz(),
-                charge: item.precursor_charge(),
-                ms1: ms1.map(|pct| f64::from(item.mobility_ook0()) * (1. + f64::from(pct) / 100.)),
-                ms2,
-            });
-        }
+        samples.finish_calibrant();
+        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(item.mobility_ook0()));
+        table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_ppm;
+        table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_ppm;
     }
-    out
+    samples
+}
+
+/// The mobility of the calibrants in `rows`, into `table`. Returns the MS1 errors
+/// relative to the library, in percent. Nothing without a mobility axis.
+fn read_mobility<I>(
+    index: &I,
+    library: &ReferenceLibrary,
+    apexes: &[(FlatIdx, ResolvedRt)],
+    rows: &[usize],
+    tolerance: &PeakTolerance,
+    table: &mut CalibrantTable,
+) -> Vec<f32>
+where
+    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
+{
+    let mut ms1_errors_pct = Vec::with_capacity(rows.len());
+    if !index.mobility_kind().is_scoreable() {
+        return ms1_errors_pct;
+    }
+    let mut fragments = FragmentConsensus::new();
+    for &row in rows {
+        let Some(library_mobility) = table.library_mobility[row].map(f64::from) else {
+            continue;
+        };
+        let (flat, rt) = apexes[row];
+        let item = library.item_at(flat);
+        let mut spectrum: ApexSpectrum = SpectralCollector::new(&ExtractionQuery::new(&item, rt));
+        index.add_query(
+            &mut ObservedSpectrum {
+                spectrum: &mut spectrum,
+                observe_peak: &mut |_, _, _| {},
+            },
+            tolerance,
+        );
+        let ms1_error_pct = MzMobilityOffsets::new(&spectrum, library_mobility)
+            .mean_ms1()
+            .mobility_pct;
+        ms1_errors_pct.extend(ms1_error_pct);
+        table.ms1_mobility[row] =
+            ms1_error_pct.map(|pct| library_mobility * (1. + f64::from(pct) / 100.));
+        // MS2 is measured independently of precursor visibility.
+        table.ms2_mobility[row] = fragments.consensus(
+            spectrum
+                .iter_fragments()
+                .filter_map(|(_, v)| Some((v.mean_mobility().ok()?, v.weight()))),
+        );
+    }
+    ms1_errors_pct
 }
 
 #[cfg(test)]

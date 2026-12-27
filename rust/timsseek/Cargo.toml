@@ -15,7 +15,7 @@ libm = "0.2.16"
 
 # Workspace member deps
 timsquery = { path = "../timsquery" }
-calibrt = { path = "../calibrt" }
+rt_calibration = { path = "../rt_calibration" }
 micromzpaf = { path = "../micromzpaf" }
 timscentroid = { path = "../timscentroid" }
 array2d = { path = "../array2d" }

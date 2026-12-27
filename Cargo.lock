@@ -1772,28 +1772,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "calib_dash"
-version = "0.36.0"
-dependencies = [
- "calibrt",
- "insta",
- "ratatui",
- "tracing",
-]
-
-[[package]]
-name = "calibrt"
-version = "0.36.0"
-dependencies = [
- "array2d",
- "rand 0.9.3",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4106,18 +4084,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "generic-array 0.14.7",
-]
-
-[[package]]
-name = "insta"
-version = "1.47.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b4a6248eb93a4401ed2f37dfe8ea592d3cf05b7cf4f8efa867b6895af7e094e"
-dependencies = [
- "console",
- "once_cell",
- "similar",
- "tempfile",
 ]
 
 [[package]]
@@ -6832,6 +6798,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rt_calibration"
+version = "0.36.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7304,12 +7278,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "similar"
-version = "2.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
 name = "simsimd"
@@ -7914,7 +7882,6 @@ dependencies = [
  "arrow 59.2.0",
  "bincode",
  "bon",
- "calibrt",
  "csv",
  "flate2",
  "half",
@@ -7924,6 +7891,7 @@ dependencies = [
  "mzcv",
  "parquet 59.3.3",
  "rayon",
+ "rt_calibration",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7972,7 +7940,6 @@ dependencies = [
 name = "timsquery_viewer"
 version = "0.36.0"
 dependencies = [
- "calibrt",
  "clap",
  "eframe",
  "egui",
@@ -7983,6 +7950,7 @@ dependencies = [
  "mimalloc",
  "rfd",
  "ron 0.12.1",
+ "rt_calibration",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -8109,7 +8077,6 @@ dependencies = [
  "alloc_track",
  "array2d",
  "arrow 59.2.0",
- "calibrt",
  "forust-ml",
  "half",
  "libm",
@@ -8120,6 +8087,7 @@ dependencies = [
  "parquet 59.3.3",
  "rand 0.9.3",
  "rayon",
+ "rt_calibration",
  "rusqlite",
  "serde",
  "serde_json",
@@ -8139,7 +8107,6 @@ dependencies = [
  "alloc_track",
  "anyhow",
  "base64 0.22.1",
- "calib_dash",
  "chrono",
  "clap",
  "csv",
@@ -8152,6 +8119,7 @@ dependencies = [
  "rayon",
  "regex",
  "rescore_dash",
+ "rt_calibration",
  "serde",
  "serde_json",
  "sha2 0.10.9",

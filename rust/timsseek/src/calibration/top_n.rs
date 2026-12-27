@@ -8,11 +8,11 @@ use std::hash::{
 
 use timsquery::models::FlatIdx;
 
-use crate::rt_calibration::{
+use crate::scoring::RankScore;
+use rt_calibration::{
     LibraryRT,
     ObservedRTSeconds,
 };
-use crate::scoring::RankScore;
 
 /// Independent calibration folds.
 pub(crate) const CALIBRANT_FOLDS: usize = 2;
@@ -25,8 +25,7 @@ pub(crate) const CALIBRANT_RT_BANDS: usize = 3;
 ///
 /// `Link` is `Option<f64>` (the main-library RT, see
 /// [`RtLink`](super::RtLink)) once the entry is in the run-level set, and `()`
-/// in the per-batch sets before it is linked. The calibrant's grid weight is
-/// [`calibrt::CALIBRANT_WEIGHT`], applied by the fit.
+/// in the per-batch sets before it is linked.
 #[derive(Debug, Clone)]
 pub struct CalibrantPick<Link = Option<f64>> {
     pub flat: FlatIdx,
@@ -35,7 +34,7 @@ pub struct CalibrantPick<Link = Option<f64>> {
     pub apex_rt: ObservedRTSeconds<f32>,
     /// The calibrant rank at the pick ([`crate::scoring::rank::calibrant_rank`]).
     pub rank: RankScore,
-    /// The main-library RT the fit and convergence read; `None` when the
+    /// The main-library RT the fit reads; `None` when the
     /// calibrant has no RT on that axis.
     pub linked_rt: Link,
 }
@@ -214,6 +213,7 @@ impl<Link> StratifiedTopN<Link> {
     }
 
     /// Fold by fold, band by band, each band best first.
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CalibrantPick<Link>> + Clone {
         self.heaps
             .iter()
