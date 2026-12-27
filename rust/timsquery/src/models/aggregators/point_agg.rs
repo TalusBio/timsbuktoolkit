@@ -27,7 +27,6 @@ pub struct PointIntensityAggregator<T: KeyLike> {
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
-    pub precursor_mz_limits: (f64, f64),
     pub precursor_labels: TinyVec<[i8; POINT_INLINE_CAP]>,
     pub precursor_mzs: TinyVec<[f64; POINT_INLINE_CAP]>,
     pub fragment_labels: TinyVec<[T; POINT_INLINE_CAP]>,
@@ -56,7 +55,6 @@ impl<T: KeyLike> PointIntensityAggregator<T> {
             rt: query.rt(),
             precursor_mono_mz: eg.mono_precursor_mz(),
             precursor_charge: eg.precursor_charge(),
-            precursor_mz_limits: eg.precursor_mz_limits(),
             precursor_labels,
             precursor_mzs,
             fragment_labels,
@@ -67,8 +65,8 @@ impl<T: KeyLike> PointIntensityAggregator<T> {
 }
 
 impl<T: KeyLike> HasQueryData<T> for PointIntensityAggregator<T> {
-    fn precursor_mz_limits(&self) -> (f64, f64) {
-        self.precursor_mz_limits
+    fn precursor_mono_mz(&self) -> f64 {
+        self.precursor_mono_mz
     }
 
     fn mobility_ook0(&self) -> f32 {

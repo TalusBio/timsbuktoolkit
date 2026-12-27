@@ -2314,13 +2314,13 @@ mod tests {
         let mut scored = 0;
         for flat in all.flats() {
             let query = all.item_at(flat);
-            let limits = crate::traits::Target::precursor_mz_limits(&query);
-            if crate::models::precursor_in_fragmented_range(range, limits) {
+            let mono = crate::traits::Target::mono_precursor_mz(&query);
+            if crate::models::precursor_in_fragmented_range(range, mono) {
                 scored += 1;
                 let id = all.output_id(query.row()).to_string();
                 assert!(
                     kept.contains(&id),
-                    "{id} scored at {limits:?} but dropped at load"
+                    "{id} scored at {mono} but dropped at load"
                 );
             }
         }

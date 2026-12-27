@@ -69,7 +69,10 @@ use timscentroid::utils::OptionallyRestricted::{
     Unrestricted,
 };
 use timsquery::models::FlatIdx;
-use timsquery::models::tolerance::MzTolerance;
+use timsquery::models::tolerance::{
+    MzTolerance,
+    isolation_mzs,
+};
 use timsquery::{
     PeakTolerance,
     Target,
@@ -272,7 +275,7 @@ impl ScanFitRun<'_> {
         };
         let (group, _) = self.windows.holding(
             query.mono_precursor_mz(),
-            self.precursor_band(query),
+            self.precursor_bands(query),
             span(mobility),
             apex_cycle,
         )?;
@@ -285,10 +288,10 @@ impl ScanFitRun<'_> {
         })
     }
 
-    fn precursor_band(&self, query: &RefQuery<'_>) -> Span {
-        let mono = query.mono_precursor_mz() as f32;
-        let mz = self.tolerance.quad_range_f32((mono, mono));
-        (f64::from(mz.start()), f64::from(mz.end()))
+    fn precursor_bands(&self, query: &RefQuery<'_>) -> impl Iterator<Item = Span> + use<> {
+        self.tolerance
+            .isolation_ranges(isolation_mzs(query.mono_precursor_mz()))
+            .map(|mz| (f64::from(mz.start()), f64::from(mz.end())))
     }
 
     fn memberships(&self, context: ScanContext, library: &ReferenceLibrary) -> Groups {
@@ -297,7 +300,7 @@ impl ScanFitRun<'_> {
             .windows
             .holding(
                 query.mono_precursor_mz(),
-                self.precursor_band(&query),
+                self.precursor_bands(&query),
                 span(context.mobility),
                 context.apex_cycle,
             )
@@ -825,7 +828,7 @@ mod tests {
 
     /// The window of a one-cycle run that `mono_mz` is read from.
     fn nearest(map: &WindowMap<'_>, mono_mz: f64) -> Option<u16> {
-        map.holding(mono_mz, (mono_mz, mono_mz), ANY_MOBILITY, 0)
+        map.holding(mono_mz, [(mono_mz, mono_mz)], ANY_MOBILITY, 0)
             .map(|(primary, _)| primary)
     }
 
@@ -906,10 +909,13 @@ mod tests {
             MobilityKind::Ook0,
         );
         let map = WindowMap::new(&index).unwrap();
-        let (primary, groups) = map.holding(520.0, (495.0, 545.0), (0.4, 1.2), 0).unwrap();
+        let (primary, groups) = map.holding(520.0, [(495.0, 545.0)], (0.4, 1.2), 0).unwrap();
         assert_eq!(primary, 0);
         assert_eq!(groups.as_slice(), &[0]);
-        assert!(map.holding(520.0, (515.0, 525.0), (0.4, 1.2), 0).is_none());
+        assert!(
+            map.holding(520.0, [(515.0, 525.0)], (0.4, 1.2), 0)
+                .is_none()
+        );
     }
 
     #[test]
@@ -942,7 +948,9 @@ mod tests {
         );
         let map = WindowMap::new(&index).unwrap();
         // 501 is nearer to 500 than to 506; the middle of its band, 504.5, is not.
-        let (primary, _) = map.holding(501.0, (501.0, 508.0), ANY_MOBILITY, 0).unwrap();
+        let (primary, _) = map
+            .holding(501.0, [(501.0, 508.0)], ANY_MOBILITY, 0)
+            .unwrap();
         assert_eq!(primary, 0);
     }
 
@@ -957,11 +965,13 @@ mod tests {
         let index = windows(&bounds, MobilityKind::Ook0);
         let map = WindowMap::new(&index).unwrap();
         // Query mobility 0.92-1.07: overlaps groups 0 (0.08), 1 (0.12), 2 (0.02).
-        let (primary, groups) = map.holding(500.0, (499.0, 501.0), (0.92, 1.07), 0).unwrap();
+        let (primary, groups) = map
+            .holding(500.0, [(499.0, 501.0)], (0.92, 1.07), 0)
+            .unwrap();
         assert_eq!(primary, 1);
         assert_eq!(groups.as_slice(), &[0, 1, 2]);
         assert!(
-            map.holding(500.0, (499.0, 501.0), (1.50, 1.60), 0)
+            map.holding(500.0, [(499.0, 501.0)], (1.50, 1.60), 0)
                 .is_none()
         );
 
@@ -969,7 +979,9 @@ mod tests {
         bounds.extend([(490.0, 510.0, 0.80, 1.20); 2]);
         let index = windows(&bounds, MobilityKind::Ook0);
         let map = WindowMap::new(&index).unwrap();
-        let (primary, groups) = map.holding(500.0, (499.0, 501.0), (0.92, 1.07), 0).unwrap();
+        let (primary, groups) = map
+            .holding(500.0, [(499.0, 501.0)], (0.92, 1.07), 0)
+            .unwrap();
         assert_eq!((primary, groups.len()), (3, 5));
     }
 
@@ -1035,7 +1047,7 @@ mod tests {
         let map = WindowMap::new(&index).unwrap();
         let groups = |apex| {
             let (primary, groups) = map
-                .holding(500.0, (500.0, 500.0), ANY_MOBILITY, apex)
+                .holding(500.0, [(500.0, 500.0)], ANY_MOBILITY, apex)
                 .unwrap();
             (primary, groups.to_vec())
         };

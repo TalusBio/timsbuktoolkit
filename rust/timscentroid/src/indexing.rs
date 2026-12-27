@@ -399,7 +399,7 @@ impl IndexedTimstofPeaks {
             impl Iterator<Item = IndexedPeak<WindowCycleIndex>>,
         ),
     > {
-        self.filter_precursor_ranges(precursor_range_mz, im_range)
+        self.filter_precursor_ranges(std::iter::once(precursor_range_mz), im_range)
             .map(move |(wg_info, peak_group)| {
                 let local_im_range = im_range.map(|r| {
                     wg_info
@@ -424,9 +424,10 @@ impl IndexedTimstofPeaks {
             })
     }
 
+    /// The window groups that meet any of `precursor_ranges_mz`, each once.
     pub fn filter_precursor_ranges(
         &self,
-        precursor_range_mz: TupleRange<f32>,
+        precursor_ranges_mz: impl Iterator<Item = TupleRange<f32>> + Clone,
         ion_mobility_range: OptionallyRestricted<TupleRange<f16>>,
     ) -> impl Iterator<
         Item = &(
@@ -434,14 +435,14 @@ impl IndexedTimstofPeaks {
             IndexedPeakGroup<WindowCycleIndex>,
         ),
     > {
-        let f64_mz_range = (
-            precursor_range_mz.start() as f64,
-            precursor_range_mz.end() as f64,
-        );
-        let f64_im_range = ion_mobility_range.map(|r| (r.start().to_f64(), r.end().to_f64()));
+        let im_range = ion_mobility_range
+            .map(|r| (r.start().to_f64(), r.end().to_f64()))
+            .unwrap_or((f64::MIN, f64::MAX));
 
         self.ms2_window_groups.iter().filter(move |(wg, _peaks)| {
-            wg.intersects(f64_mz_range, f64_im_range.unwrap_or((f64::MIN, f64::MAX)))
+            precursor_ranges_mz
+                .clone()
+                .any(|mz| wg.intersects((mz.start() as f64, mz.end() as f64), im_range))
         })
     }
 

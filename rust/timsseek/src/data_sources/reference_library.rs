@@ -369,10 +369,6 @@ impl<'a> Target for RefQuery<'a> {
         self.geom.mobility_ook0()
     }
 
-    fn precursor_mz_limits(&self) -> (f64, f64) {
-        self.geom.precursor_mz_limits()
-    }
-
     fn precursor_count(&self) -> usize {
         self.geom.precursor_count()
     }

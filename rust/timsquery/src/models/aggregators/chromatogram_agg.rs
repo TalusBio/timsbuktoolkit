@@ -35,9 +35,6 @@ pub struct ChromatogramCollector<T: KeyLike, V: ArrayElement + ValueLike> {
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
-    /// Cached from `Target::precursor_mz_limits()` at reset
-    /// (skips negative-isotope labels -- do not derive from mono_mz + charge alone).
-    pub precursor_mz_limits: (f64, f64),
 
     // mz_order inside each array IS the (key, mz) list we need for iteration --
     // labels/mzs are NOT duplicated on the collector.
@@ -77,7 +74,6 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
             rt: query.rt(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
-            precursor_mz_limits: (0.0, 0.0),
             precursors: MzMajorIntensityArray {
                 arr: Array2D::with_capacity(max_cycles, max_precursors),
                 mz_order: Vec::with_capacity(max_precursors),
@@ -127,7 +123,6 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
             rt: query.rt(),
             precursor_mono_mz: eg.mono_precursor_mz(),
             precursor_charge: eg.precursor_charge(),
-            precursor_mz_limits: eg.precursor_mz_limits(),
             precursors,
             fragments,
             n_precursor_peaks_added: 0,
@@ -155,7 +150,6 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
         self.rt = query.rt();
         self.precursor_mono_mz = eg.mono_precursor_mz();
         self.precursor_charge = eg.precursor_charge();
-        self.precursor_mz_limits = eg.precursor_mz_limits();
         self.n_precursor_peaks_added = 0;
         self.n_fragment_peaks_added = 0;
         self.n_quad_windows_matched = 0;
@@ -243,8 +237,8 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
 }
 
 impl<T: KeyLike, V: ArrayElement + ValueLike> HasQueryData<T> for ChromatogramCollector<T, V> {
-    fn precursor_mz_limits(&self) -> (f64, f64) {
-        self.precursor_mz_limits
+    fn precursor_mono_mz(&self) -> f64 {
+        self.precursor_mono_mz
     }
 
     fn mobility_ook0(&self) -> f32 {

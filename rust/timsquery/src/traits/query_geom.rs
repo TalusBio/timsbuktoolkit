@@ -23,7 +23,6 @@ pub trait Target {
         self.rt().map(|r| r.value)
     }
     fn mobility_ook0(&self) -> f32;
-    fn precursor_mz_limits(&self) -> (f64, f64);
     fn precursor_count(&self) -> usize;
     fn fragment_count(&self) -> usize;
     fn iter_precursors(&self) -> impl Iterator<Item = (i8, f64)>;
@@ -57,10 +56,6 @@ impl<T: KeyLike> Target for OwnedTarget<T> {
 
     fn mobility_ook0(&self) -> f32 {
         self.mobility_ook0()
-    }
-
-    fn precursor_mz_limits(&self) -> (f64, f64) {
-        self.precursor_mz_limits()
     }
 
     fn precursor_count(&self) -> usize {

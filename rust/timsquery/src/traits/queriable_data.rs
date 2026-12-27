@@ -17,12 +17,12 @@ use timscentroid::rt_mapping::RTIndex;
 
 /// Data needed to build a query against the index.
 ///
-/// Exposes exactly what `QueryRanges::from_query_data` and per-aggregator
+/// Exposes exactly what `query_ranges` and per-aggregator
 /// `add_query` impls read -- scalars for range building + iterators for
 /// precursor and fragment m/z windows. A fully immutable view, implemented
 /// by collectors with an explicitly resolved acquisition RT window.
 pub trait HasQueryData<FH: KeyLike> {
-    fn precursor_mz_limits(&self) -> (f64, f64);
+    fn precursor_mono_mz(&self) -> f64;
     fn mobility_ook0(&self) -> f32;
     /// The kind of mobility axis the LIBRARY entry carries. Defaults to `Ook0`
     /// (current behavior); the speclib layer overrides this once absent-vs-zero

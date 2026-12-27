@@ -190,25 +190,6 @@ impl<T: KeyLike> OwnedTarget<T> {
         })
     }
 
-    pub fn precursor_mz_limits(&self) -> (f64, f64) {
-        let mut min_precursor_mz = f64::MAX;
-        let mut max_precursor_mz = f64::MIN;
-        for (isotope_index, precursor_mz) in
-            self.precursor_labels.iter().zip(self.precursor_mz_iter())
-        {
-            if *isotope_index < 0 {
-                continue;
-            }
-            if precursor_mz < min_precursor_mz {
-                min_precursor_mz = precursor_mz;
-            }
-            if precursor_mz > max_precursor_mz {
-                max_precursor_mz = precursor_mz;
-            }
-        }
-        (min_precursor_mz, max_precursor_mz)
-    }
-
     pub fn mono_precursor_mz(&self) -> f64 {
         self.precursor_mono_mz
     }

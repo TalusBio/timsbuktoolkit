@@ -474,7 +474,6 @@ pub(crate) mod tests {
                 rt: window,
                 precursor_mono_mz: 500.0,
                 precursor_charge: 2,
-                precursor_mz_limits: (500.0, 500.0),
                 precursors: MzMajorIntensityArray {
                     arr: Array2D::from_flat_vector(precursor.to_vec(), 1, cycles).unwrap(),
                     mz_order: vec![(0, 500.0)],
