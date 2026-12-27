@@ -396,4 +396,56 @@ mod tests {
         assert!(!settling.observe(BATCHES + 1, [&[], &[]], &[]));
         assert_eq!(settling.usable().map(SmoothFit::curve), None);
     }
+
+    /// A weak run after selection: `real` calibrants 77 s around a line. The rest of
+    /// the 2,700 match by chance, mostly in the middle of the run, and score almost
+    /// as well.
+    fn weak_run(real: usize, seed: usize) -> Vec<ScoredPoint<usize>> {
+        let point = |i: usize| {
+            let draw = |k: usize| uniform((seed * 10_000 + i) * 5 + k);
+            let normal = |k: usize| {
+                let radius = (-2.0 * (1.0 - draw(k)).ln()).sqrt();
+                radius * (std::f64::consts::TAU * draw(k + 1)).cos()
+            };
+            let (library, observed, lift) = if i < real {
+                let library = 100.0 * draw(0);
+                (library, 500.0 + 20.0 * library + 77.0 * normal(1), 0.6)
+            } else {
+                let observed = 1600.0 + 400.0 * normal(1);
+                (100.0 * draw(0).sqrt(), observed.clamp(500.0, 2500.0), 0.0)
+            };
+            ScoredPoint {
+                calibrant: i,
+                library,
+                observed,
+                score: lift + normal(3),
+            }
+        };
+        (0..2700).map(point).collect()
+    }
+
+    /// Both runs cross plateaus far from the end. In the first the spread stands
+    /// still while the likelihood moves; in the second both barely move.
+    #[test]
+    fn weak_runs_are_fitted_past_their_plateaus() {
+        let smoother = Smoother::new(100, 30).unwrap();
+        for (real, seed) in [(300, 8), (200, 241)] {
+            let points = weak_run(real, seed);
+            let paths = smoother.paths(&points);
+            let axis = NodeAxis::spanning(&paths).unwrap();
+            let fit = fit_from(&points, axis, observed_span(&points), &paths, None).unwrap();
+            let spread = fit.spread;
+            assert!(
+                (50.0..85.0).contains(&spread),
+                "real={real} spread={spread}"
+            );
+            for library in [10.0, 50.0, 90.0] {
+                let error = fit.at(library) - (500.0 + 20.0 * library);
+                assert!(
+                    error.abs() < 77.0,
+                    "real={real} library={library} error={error}"
+                );
+            }
+        }
+    }
 }

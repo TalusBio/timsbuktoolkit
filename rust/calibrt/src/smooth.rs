@@ -26,10 +26,14 @@ const SUPPORT_BANDWIDTH: f64 = 0.06;
 pub(crate) const WINDOW_SPREADS: f64 = 3.0;
 /// Bins of observed RT for the noise density.
 const NOISE_BINS: usize = 20;
-/// Iterations that compare starting curves, and that finish the best one.
+/// Iterations that compare starting curves, and the most that finish the best one.
 const TRIAL_ITERATIONS: usize = 12;
-const FINAL_ITERATIONS: usize = 60;
-const RELATIVE_TOLERANCE: f64 = 1e-3;
+const FINAL_ITERATIONS: usize = 1000;
+/// A fit is done once an iteration changes its spread by less than this share
+/// and its log likelihood by less than this much per calibrant. A weak fit
+/// crosses long plateaus on its way, so looser values end it several times too wide.
+const SPREAD_TOLERANCE: f64 = 1e-4;
+const LIKELIHOOD_TOLERANCE: f64 = 1e-7;
 
 /// A calibrant and the score that ranked it. `calibrant` is the caller's handle
 /// to it: the fit only hands it back.
@@ -331,6 +335,7 @@ impl<Id: Copy> Calibrants<Id> {
         let mut log_likelihood = f64::NEG_INFINITY;
         for _ in 0..iterations {
             let noise = self.noise_density(&real);
+            let previous_log_likelihood = log_likelihood;
             log_likelihood = 0.0;
             for ((p, real), prior) in self.points.iter().zip(&mut real).zip(&prior) {
                 let z = (p.observed - interpolate(&curve, p.library_position)) / spread;
@@ -346,10 +351,14 @@ impl<Id: Copy> Calibrants<Id> {
                 squares += real * (p.observed - interpolate(&curve, p.library_position)).powi(2);
                 weight += real;
             }
-            let previous = spread;
+            let previous_spread = spread;
             spread = (squares / weight).sqrt().max(self.spread_floor);
             update_prior(&real, &mut prior);
-            if (spread - previous).abs() < RELATIVE_TOLERANCE * previous {
+            let spread_is_still =
+                (spread - previous_spread).abs() < SPREAD_TOLERANCE * previous_spread;
+            let likelihood_is_still =
+                (log_likelihood - previous_log_likelihood).abs() < LIKELIHOOD_TOLERANCE * n as f64;
+            if spread_is_still && likelihood_is_still {
                 break;
             }
         }
