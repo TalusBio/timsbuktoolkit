@@ -133,10 +133,7 @@ impl PyTimsIndex {
         Ok(PyChromatogramResult::new(collector, target.id()))
     }
 
-    /// Re-query into an existing ChromatogramResult, reusing its allocation.
-    ///
-    /// The internal arrays are reset and refilled. The Vec capacity is preserved,
-    /// so repeated calls with similarly-sized targets avoid reallocation.
+    /// Re-query into an existing ChromatogramResult, replacing its contents.
     ///
     /// Args:
     ///     result: A previously returned ChromatogramResult (mutated in place).
@@ -153,13 +150,11 @@ impl PyTimsIndex {
         let resolved_rt = resolve_query_rt(tol, target.rt_seconds(), &self.handle)?;
         let ref_rt = self.handle.ms1_cycle_mapping();
 
-        result
-            .collector
-            .try_reset_with(
-                &timsquery::ExtractionQuery::new(target, resolved_rt),
-                ref_rt,
-            )
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
+        result.collector = ChromatogramCollector::new(
+            &timsquery::ExtractionQuery::new(target, resolved_rt),
+            ref_rt,
+        )
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
 
         result.source_id.set_from(target.id());
         self.handle
@@ -278,9 +273,8 @@ impl PyTimsIndex {
 
     /// Streaming query over an iterator of targets.
     ///
-    /// Internally reuses collector allocations and processes queries in parallel
-    /// chunks via rayon. Yields lightweight ChromatogramArrays with owned numpy
-    /// arrays.
+    /// Processes queries in parallel chunks via rayon. Yields lightweight
+    /// ChromatogramArrays with owned numpy arrays.
     ///
     /// Args:
     ///     targets: Any Python iterable of Target objects.

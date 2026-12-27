@@ -90,9 +90,13 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
         query: &ExtractionQuery<'_, impl Target<Label = T>>,
         limits: IonLimits,
     ) -> &'s mut Self {
-        let collector = slot.get_or_insert_with(|| Self::with_capacity(query, limits));
-        collector.reset_with(query);
-        collector
+        match slot {
+            Some(collector) => {
+                collector.reset_with(query);
+                collector
+            }
+            None => slot.insert(Self::with_capacity(query, limits)),
+        }
     }
 
     /// Replaces the query and clears what was collected, in the same buffers.
