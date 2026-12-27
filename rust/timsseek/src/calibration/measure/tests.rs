@@ -178,7 +178,7 @@ fn calibrant_top_n_prefers_higher_lazyscore_over_higher_apex_profile() {
     let broad = flats.next().unwrap();
     let narrow = flats.next().unwrap();
     let bounds = broad_bounds(&scorer);
-    let mut worker = CalibrantWorker::new(21, false);
+    let mut worker = CalibrantWorker::new(library.ion_limits(), 21, false);
     let mut timings = PrescoreTimings::default();
     let mut pick = |flat| {
         scorer

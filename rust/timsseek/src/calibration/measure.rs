@@ -225,20 +225,20 @@ fn read_mz_errors<I>(
     table: &mut CalibrantTable,
 ) -> MzErrorSamples
 where
-    I: for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
+    I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
     let mut samples = MzErrorSamples::default();
-    let mut slot = None;
+    let mut spectrum = ApexSpectrum::with_capacity(library.ion_limits());
     for (row, &(flat, rt)) in apexes.iter().enumerate() {
         if !table.in_rt_window[row] {
             continue;
         }
         let item = library.item_at(flat);
         let query = ExtractionQuery::new(&item, rt);
-        let spectrum = ApexSpectrum::reuse(&mut slot, &query, library.ion_limits());
+        spectrum.reset_with(&query);
         index.add_query(
             &mut ObservedSpectrum {
-                spectrum: &mut *spectrum,
+                spectrum: &mut spectrum,
                 observe_peak: &mut |level, reference, observed| {
                     samples.observe_peak(level, reference, observed);
                 },
@@ -246,7 +246,7 @@ where
             tolerance,
         );
         samples.finish_calibrant();
-        let offsets = MzMobilityOffsets::new(spectrum, f64::from(item.mobility_ook0()));
+        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(item.mobility_ook0()));
         table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_ppm;
         table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_ppm;
     }
@@ -271,7 +271,7 @@ where
         return ms1_errors_pct;
     }
     let mut fragments = FragmentConsensus::new();
-    let mut slot = None;
+    let mut spectrum = ApexSpectrum::with_capacity(library.ion_limits());
     for &row in rows {
         let Some(library_mobility) = table.library_mobility[row].map(f64::from) else {
             continue;
@@ -279,15 +279,15 @@ where
         let (flat, rt) = apexes[row];
         let item = library.item_at(flat);
         let query = ExtractionQuery::new(&item, rt);
-        let spectrum = ApexSpectrum::reuse(&mut slot, &query, library.ion_limits());
+        spectrum.reset_with(&query);
         index.add_query(
             &mut ObservedSpectrum {
-                spectrum: &mut *spectrum,
+                spectrum: &mut spectrum,
                 observe_peak: &mut |_, _, _| {},
             },
             tolerance,
         );
-        let ms1_error_pct = MzMobilityOffsets::new(spectrum, library_mobility)
+        let ms1_error_pct = MzMobilityOffsets::new(&spectrum, library_mobility)
             .mean_ms1()
             .mobility_pct;
         ms1_errors_pct.extend(ms1_error_pct);

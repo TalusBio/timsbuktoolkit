@@ -54,17 +54,11 @@ pub struct SpectralCollector<T: KeyLike, V: Default + ValueLike> {
 }
 
 impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
-    /// A collector for `query`, with room for any query of up to `limits` ions.
-    ///
-    /// # Panics
-    /// When `query` is larger than that.
-    pub fn with_capacity(
-        query: &ExtractionQuery<'_, impl Target<Label = T>>,
-        limits: IonLimits,
-    ) -> Self {
-        let mut out = Self {
+    /// An empty collector with room for any query of up to `limits` ions.
+    pub fn with_capacity(limits: IonLimits) -> Self {
+        Self {
             mobility_ook0: 0.0,
-            rt: query.rt(),
+            rt: ResolvedRt::unset(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
             precursor_labels: TinyVec::with_capacity(limits.precursors),
@@ -74,29 +68,14 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
             precursors: Vec::with_capacity(limits.precursors),
             fragments: Vec::with_capacity(limits.fragments),
             limits,
-        };
-        out.reset_with(query);
-        out
+        }
     }
 
     /// A collector for `query` alone, with no room for a larger one.
     pub fn new(query: &ExtractionQuery<'_, impl Target<Label = T>>) -> Self {
-        Self::with_capacity(query, IonLimits::of(query.source()))
-    }
-
-    /// The collector in `slot`, reset with `query`; made for `limits` on first use.
-    pub fn reuse<'s>(
-        slot: &'s mut Option<Self>,
-        query: &ExtractionQuery<'_, impl Target<Label = T>>,
-        limits: IonLimits,
-    ) -> &'s mut Self {
-        match slot {
-            Some(collector) => {
-                collector.reset_with(query);
-                collector
-            }
-            None => slot.insert(Self::with_capacity(query, limits)),
-        }
+        let mut collector = Self::with_capacity(IonLimits::of(query.source()));
+        collector.reset_with(query);
+        collector
     }
 
     /// Replaces the query and clears what was collected, in the same buffers.

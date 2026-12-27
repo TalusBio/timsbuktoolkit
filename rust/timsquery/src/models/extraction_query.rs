@@ -111,6 +111,16 @@ impl ResolvedRt {
         }
     }
 
+    /// The window of a collector before its first query.
+    pub(crate) fn unset() -> Self {
+        let zero = ObservedRTSeconds(0.0);
+        Self {
+            cycles: None,
+            center: None,
+            bounds: TupleRange::try_new(zero, zero).expect("ordered RTs"),
+        }
+    }
+
     pub fn from_mapping(
         selection: RtSelection,
         tolerance: &RtTolerance,

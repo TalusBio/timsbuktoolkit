@@ -64,6 +64,7 @@ use timsquery::traits::{
 use timsquery::utils::TupleRange;
 use timsquery::{
     ExtractionQuery,
+    IonLimits,
     ResolvedRt,
 };
 
@@ -236,7 +237,7 @@ impl<'a, I: BatchIndex> BatchScorer<'a, I> {
                     max_frags = TOP_N_FRAGMENTS,
                     "worker init: MainWorker"
                 );
-                MainWorker::new(num_cycles, scorer.scoring.main)
+                MainWorker::new(library.ion_limits(), num_cycles, scorer.scoring.main)
             },
             |worker, chunk| {
                 let mut acc = IonSearchAccumulator::default();
@@ -277,19 +278,20 @@ impl<'a, I: BatchIndex> BatchScorer<'a, I> {
 /// One calibrant-search thread's scratch: the broad extraction and raw trace
 /// buffers, plus apex measurement scratch only when the calibrant dump is on.
 pub struct CalibrantWorker {
-    pub(crate) extraction: Option<Extraction<IonAnnot>>,
+    pub(crate) extraction: Extraction<IonAnnot>,
     pub(crate) traces: TraceBuffers,
     dump: Option<ApexScratch>,
 }
 
 impl CalibrantWorker {
-    /// Scratch for extractions of up to `num_cycles` cycles; `dumping` adds the
-    /// measurement scratch the calibrant dump reads.
+    /// Scratch for queries of up to `limits` ions and `num_cycles`
+    /// cycles; `dumping` adds the measurement scratch the calibrant dump reads.
     #[must_use]
-    pub fn new(num_cycles: usize, dumping: bool) -> Self {
+    pub fn new(limits: IonLimits, num_cycles: usize, dumping: bool) -> Self {
+        let spec = TraceSpec::new(Smoothing::Off);
         Self {
-            extraction: None,
-            traces: TraceBuffers::new(TraceSpec::new(Smoothing::Off), num_cycles, TOP_N_FRAGMENTS),
+            extraction: Extraction::with_capacity(limits, num_cycles),
+            traces: TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS),
             dump: dumping.then(|| ApexScratch::new(TOP_N_FRAGMENTS)),
         }
     }
@@ -300,22 +302,22 @@ impl CalibrantWorker {
 /// and the at-apex spectrum collectors.
 pub struct MainWorker {
     profile: Option<Profile>,
-    pub(crate) extraction: Option<Extraction<IonAnnot>>,
+    pub(crate) extraction: Extraction<IonAnnot>,
     pub(crate) traces: TraceBuffers,
     pub(crate) apex: ApexScratch,
     pub(crate) spectrum: SpectrumScratch,
 }
 
 impl MainWorker {
-    /// Scratch for extractions of up to `num_cycles` cycles, filled with
-    /// `spec` (`[scoring.main]`).
+    /// Scratch for queries of up to `limits` ions and `num_cycles` cycles,
+    /// filled with `spec` (`[scoring.main]`).
     #[must_use]
-    pub fn new(num_cycles: usize, spec: TraceSpec) -> Self {
+    pub fn new(limits: IonLimits, num_cycles: usize, spec: TraceSpec) -> Self {
         Self {
-            extraction: None,
+            extraction: Extraction::with_capacity(limits, num_cycles),
             traces: TraceBuffers::new(spec, num_cycles, TOP_N_FRAGMENTS),
             apex: ApexScratch::new(TOP_N_FRAGMENTS),
-            spectrum: SpectrumScratch::default(),
+            spectrum: SpectrumScratch::new(limits),
             profile: None,
         }
     }
@@ -510,18 +512,10 @@ impl<I: ScorerQueriable> Scorer<I> {
             )
         {
             // These outcomes all reached a freshly reset collector.
-            trace.rt_window = Some(
-                extraction
-                    .as_ref()
-                    .expect("extraction set by query")
-                    .chromatograms
-                    .rt,
-            );
+            trace.rt_window = Some(extraction.chromatograms.rt);
         }
         extracted.map_err(Rejected::at(Phase3Stage::Extraction))?;
-        let extraction = extraction
-            .as_ref()
-            .expect("extraction set by build_extraction_into");
+        let extraction = &*extraction;
 
         let (located, apex, poisson) = timed!(
             timings.scoring,
@@ -710,7 +704,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         &self,
         query: &RefQuery<'_>,
         bounds: &QueryBounds,
-        extraction: &'w mut Option<Extraction<IonAnnot>>,
+        extraction: &'w mut Extraction<IonAnnot>,
         traces: &'w mut TraceBuffers,
         timings: &mut PrescoreTimings,
     ) -> Result<(Located<'w, IonAnnot>, RankScore), SkipReason> {
@@ -728,10 +722,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                 )
             })
         )?;
-        let extraction: &'w Option<Extraction<IonAnnot>> = extraction;
-        let extraction = extraction
-            .as_ref()
-            .expect("extraction set by build_extraction_into");
+        let extraction: &'w Extraction<IonAnnot> = extraction;
 
         let result = timed!(
             timings.scoring,

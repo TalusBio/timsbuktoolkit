@@ -36,31 +36,17 @@ pub(super) fn measure_ms2_intensity_per_count<I: ScorerQueriable>(
     accepted: &[(FlatIdx, ResolvedRt)],
     tolerance: &PeakTolerance,
 ) -> Option<f64> {
-    let &(first_row, _) = accepted.first()?;
+    if accepted.is_empty() {
+        return None;
+    }
     let step = TimedStep::begin_deferred("  Poisson gain");
     let mapping = index.ms1_cycle_mapping();
     assert!(u32::try_from(mapping.len()).is_ok());
-    let windows: Vec<_> = accepted
-        .iter()
-        .map(|&(_, rt)| intensity_scale_window(mapping, rt))
-        .collect();
-    let max_cycles = windows
-        .iter()
-        .map(|window| ChromatogramCollector::<IonAnnot, f32>::query_cycles(window.rt, mapping).1)
-        .max()
-        .expect("accepted calibrants are nonempty");
-    assert!((1..=mapping.len()).contains(&max_cycles));
-
-    let first_item = library.item_at(first_row);
-    let mut chromatograms = ChromatogramCollector::<IonAnnot, f32>::with_capacity(
-        &ExtractionQuery::new(&first_item, windows[0].rt),
-        mapping,
-        library.ion_limits(),
-        max_cycles,
-    )
-    .expect("validated calibrant geometry");
+    let mut chromatograms =
+        ChromatogramCollector::<IonAnnot, f32>::with_capacity(library.ion_limits(), mapping.len());
     let mut samples = Vec::with_capacity(accepted.len());
-    for (&(row, _), window) in accepted.iter().zip(&windows) {
+    for &(row, rt) in accepted {
+        let window = intensity_scale_window(mapping, rt);
         let item = library.item_at(row);
         let query = ExtractionQuery::new(&item, window.rt);
         chromatograms

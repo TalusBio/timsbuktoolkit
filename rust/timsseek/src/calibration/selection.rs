@@ -278,7 +278,7 @@ impl<I: ScorerQueriable> CalibrantBatchScorer<'_, I> {
                 );
                 // Calibrant extractions keep at most `TOP_N_FRAGMENTS` rows,
                 // so one worker fits every batch it is reused for.
-                CalibrantWorker::new(num_cycles, dump.is_some())
+                CalibrantWorker::new(library.ion_limits(), num_cycles, dump.is_some())
             },
             |worker, chunk| {
                 let mut heaps = StratifiedTopN::for_library(

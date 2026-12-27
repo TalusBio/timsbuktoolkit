@@ -301,11 +301,6 @@ impl<'a> RefQuery<'a> {
         }
     }
 
-    /// See [`ReferenceLibrary::ion_limits`].
-    pub fn ion_limits(&self) -> IonLimits {
-        self.lib.ion_limits
-    }
-
     pub fn scoring_plan(&self) -> &plan::ScoringPlan {
         &self.lib.plan
     }

@@ -65,20 +65,12 @@ pub struct ChromatogramCollector<T: KeyLike, V: ArrayElement + ValueLike> {
 }
 
 impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
-    /// A collector for `query`, with room for any query of up to `limits` ions
-    /// and `max_cycles` cycles.
-    ///
-    /// # Panics
-    /// When `query` is larger than that.
-    pub fn with_capacity(
-        query: &ExtractionQuery<'_, impl Target<Label = T>>,
-        ref_rt_ms: &CycleToRTMapping<MS1CycleIndex>,
-        limits: IonLimits,
-        max_cycles: usize,
-    ) -> Result<Self, DataProcessingError> {
-        let mut collector = Self {
-            mobility_ook0: query.mobility_center(),
-            rt: query.rt(),
+    /// An empty collector with room for any query of up to `limits` ions and
+    /// `max_cycles` cycles.
+    pub fn with_capacity(limits: IonLimits, max_cycles: usize) -> Self {
+        Self {
+            mobility_ook0: 0.0,
+            rt: ResolvedRt::unset(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
             precursors: MzMajorIntensityArray {
@@ -96,9 +88,7 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
             n_quad_windows_matched: 0,
             limits,
             max_cycles,
-        };
-        collector.try_reset_with(query, ref_rt_ms)?;
-        Ok(collector)
+        }
     }
 
     /// A collector for `query` alone, with no room for a larger one.
@@ -107,7 +97,9 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
         ref_rt_ms: &CycleToRTMapping<MS1CycleIndex>,
     ) -> Result<Self, DataProcessingError> {
         let (_, num_cycles) = Self::query_cycles(query.rt(), ref_rt_ms);
-        Self::with_capacity(query, ref_rt_ms, IonLimits::of(query.source()), num_cycles)
+        let mut collector = Self::with_capacity(IonLimits::of(query.source()), num_cycles);
+        collector.try_reset_with(query, ref_rt_ms)?;
+        Ok(collector)
     }
 
     /// Replaces the query and clears what was collected, in the same buffers.
