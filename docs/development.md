@@ -142,12 +142,18 @@ viewer's unversioned session store embeds a snapshot too; one it cannot read
 drops the restored calibration with a warning, not the session.
 `fit` is written for reports and never read: a reader requires the key but
 skips its value.
-`fit` is `{"status": "fitted", "path", "ridge", "on_ridge"}`:
+`fit` is `{"status": "fitted", "path", "ridge", "on_ridge", "windows"}`:
 `path` is the curve's `[library_rt, observed_rt_seconds]` nodes sorted by
 library RT, `ridge` holds one `{library_rt, library_rt_bounds: [low, high],
 half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
 `on_ridge` holds one flag per `calibration.points` entry (is it inside the
-RT window; Phase 2 also drops those the RT fit finds more likely noise). When the state holds no curve (for example
+ridge; Phase 2 also drops those the RT fit finds more likely noise).
+`windows` holds the RT windows the search used, as columns with one entry per
+`path` node: `{library_rt, center_seconds, half_width_seconds}`, before clipping
+to the acquisition; it is `null` from a writer that does not search. Read these
+instead of deriving a window from `ridge`, which lacks the minimum width.
+Straight lines between nodes follow the search closely; past the first and last
+node the center keeps the end slope and the half-width stays constant. When the state holds no curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit
 `rt_seconds` JSON/Python inputs remain
 seconds. JSON `rt_axis` is preserved whether optional precursor/fragment labels are

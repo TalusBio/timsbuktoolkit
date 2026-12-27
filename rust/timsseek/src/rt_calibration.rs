@@ -872,6 +872,7 @@ impl CalibrationResult {
             rt_range_seconds,
             library_rt_axis: &self.library_rt_axis,
             rt_tolerance_minutes: self.rt_tolerance_minutes(),
+            windows: self.scoring.bounds.rt_curve().map(RtCurve::windows),
             residuals: Some(&residuals),
             mobility: self.mobility.as_ref(),
             n_scored,
@@ -1318,7 +1319,15 @@ mod tests {
             .expect("the fixture fits a curve");
         let mut recorded = serde_json::to_value(&fit).unwrap();
         recorded["status"] = serde_json::json!("fitted");
+        let windows = original.scoring.bounds.rt_curve().map(RtCurve::windows);
+        assert!(windows.is_some());
+        recorded["windows"] = serde_json::to_value(windows).unwrap();
         assert_eq!(written["fit"], recorded);
+        // Reports read these columns by name.
+        for column in ["library_rt", "center_seconds", "half_width_seconds"] {
+            let values = written["fit"]["windows"][column].as_array().unwrap();
+            assert_eq!(values.len(), fit.path.len(), "{column}");
+        }
 
         let curve = original.state().curve().unwrap();
         let widths = original.state().ridge_widths();

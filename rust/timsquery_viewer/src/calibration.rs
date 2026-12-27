@@ -189,6 +189,7 @@ mod tests {
             rt_range_seconds: [0.0, 600.0],
             library_rt_axis: &axis,
             rt_tolerance_minutes: 1.0,
+            windows: None,
             residuals: None,
             mobility: None,
             n_scored: 10,

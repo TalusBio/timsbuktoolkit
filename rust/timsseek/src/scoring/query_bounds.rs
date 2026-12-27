@@ -56,6 +56,15 @@ pub(crate) struct RtCurve {
     pub(crate) floor_minutes: f32,
 }
 
+/// The RT windows the search uses at the nodes of a fitted curve, before
+/// clipping to the acquisition: entry `i` of every column belongs to one node.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RtWindows {
+    pub library_rt: Vec<f64>,
+    pub center_seconds: Vec<f64>,
+    pub half_width_seconds: Vec<f64>,
+}
+
 impl QueryBounds {
     /// Full-run RT and `tolerance`'s peak windows, unrefined. Its RT component
     /// is never read: the full run needs none, and the at-apex window has its
@@ -175,6 +184,19 @@ impl RtCurve {
         }
     }
 
+    pub(crate) fn windows(&self) -> RtWindows {
+        let nodes = self.grid.curve().expect("an RT map holds a curve").points();
+        let half_width = |library: f64| {
+            let minutes = self.window_minutes(LibraryRT(library as f32));
+            f64::from(minutes) * 60.0
+        };
+        RtWindows {
+            library_rt: nodes.iter().map(|node| node.library).collect(),
+            center_seconds: nodes.iter().map(|node| node.observed).collect(),
+            half_width_seconds: nodes.iter().map(|node| half_width(node.library)).collect(),
+        }
+    }
+
     fn window_minutes(&self, library_rt: LibraryRT<f32>) -> f32 {
         rt_window_minutes(
             self.grid.ridge_widths(),
@@ -277,6 +299,23 @@ mod tests {
         // A floor below every ridge width leaves the ridge window narrower.
         let ridge = calibrated(0.0).primary(Some(LibraryRT(200.0))).unwrap();
         assert!(seconds(ridge).1 - seconds(ridge).0 < hi - lo);
+    }
+
+    #[test]
+    fn written_windows_are_the_ones_queries_get() {
+        for floor_minutes in [0.0, 2.0] {
+            let bounds = calibrated(floor_minutes);
+            let windows = bounds.rt_curve().unwrap().windows();
+            assert!(windows.library_rt.len() >= 2);
+            for (i, &library) in windows.library_rt.iter().enumerate() {
+                let rt = bounds.primary(Some(LibraryRT(library as f32))).unwrap();
+                let (start, end) = (ACQUISITION_MS.0 as f64 / 1e3, ACQUISITION_MS.1 as f64 / 1e3);
+                let (center, half) = (windows.center_seconds[i], windows.half_width_seconds[i]);
+                let (low, high) = seconds(rt);
+                assert!((f64::from(low) - (center - half).max(start)).abs() < 0.01);
+                assert!((f64::from(high) - (center + half).min(end)).abs() < 0.01);
+            }
+        }
     }
 
     #[test]

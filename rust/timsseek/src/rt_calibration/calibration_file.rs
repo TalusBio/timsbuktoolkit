@@ -14,6 +14,7 @@ use super::{
     MobilityRecord,
     ResidualBlock,
 };
+use crate::scoring::query_bounds::RtWindows;
 use calibrt::{
     CalibrationSnapshot,
     CalibrationState,
@@ -91,6 +92,9 @@ pub struct CalibrationRecord<'a> {
     /// The uniform RT tolerance a query falls back to where the grid measured
     /// no ridge.
     pub rt_tolerance_minutes: f32,
+    /// The RT windows the search used. `None` without a curve, and for a writer
+    /// that does not search.
+    pub windows: Option<RtWindows>,
     /// What a search measured beyond the curve. `None` for a writer that
     /// measures no residuals -- zeros there would read as "measured, and tight".
     pub residuals: Option<&'a ResidualBlock>,
@@ -348,6 +352,7 @@ impl From<&CalibrationRecord<'_>> for FileV6<FitV6> {
             rt_range_seconds,
             library_rt_axis,
             rt_tolerance_minutes,
+            windows,
             residuals,
             mobility: _,
             n_scored,
@@ -360,19 +365,26 @@ impl From<&CalibrationRecord<'_>> for FileV6<FitV6> {
             residuals: residuals.cloned(),
             n_scored: *n_scored,
             fit: match state.saved_fit() {
-                Some(fit) => FitV6::Fitted(fit),
+                Some(fit) => FitV6::Fitted {
+                    fit,
+                    windows: windows.clone(),
+                },
                 None => FitV6::NoCurve,
             },
         }
     }
 }
 
-/// `{"status": "fitted", "path", "ridge", "on_ridge"}`, or
+/// `{"status": "fitted", "path", "ridge", "on_ridge", "windows"}`, or
 /// `{"status": "no_curve"}` when the state holds no curve.
 #[derive(serde::Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum FitV6 {
-    Fitted(SavedFit),
+    Fitted {
+        #[serde(flatten)]
+        fit: SavedFit,
+        windows: Option<RtWindows>,
+    },
     NoCurve,
 }
 
@@ -428,6 +440,7 @@ mod tests {
             rt_range_seconds: [0.0, 1200.0],
             library_rt_axis: axis,
             rt_tolerance_minutes: 1.25,
+            windows: None,
             residuals: None,
             mobility: None,
             n_scored: 7,
@@ -636,7 +649,7 @@ mod tests {
         };
         assert_eq!(
             keys(&written["fit"]),
-            ["on_ridge", "path", "ridge", "status"]
+            ["on_ridge", "path", "ridge", "status", "windows"]
         );
         assert_eq!(
             keys(&written["fit"]["ridge"][0]),
