@@ -73,24 +73,10 @@ results = index.query_chromatograms_batch(targets, tolerance)
 results = index.query_chromatograms_batch(targets, [tol1, tol2, tol3])
 ```
 
-## Aggregator reuse
-
-Avoid repeated allocations by reusing a `ChromatogramResult` across queries.
-The internal `Vec<f32>` capacity grows to the largest target and stays there.
-
-```python
-result = index.query_chromatogram(target1, tolerance)   # first query -- allocates
-
-index.query_chromatogram_into(result, target2, tolerance)  # reuses allocation
-index.query_chromatogram_into(result, target3, tolerance)  # same allocation
-```
-
 ## Streaming queries (iterator in, iterator out)
 
 For large-scale workloads, stream targets from any Python iterator.
-Internally uses chunked rayon parallelism and reuses collector allocations
-across chunks -- after the first chunk, allocations settle and only `memcpy`
-into numpy remains.
+Internally uses chunked rayon parallelism.
 
 ```python
 # Any iterable works -- generator, list, map, etc.
@@ -113,8 +99,6 @@ for arrays in index.query_chromatograms_iter(target_iter, tol_iter, chunk_size=2
 ```
 
 `ChromatogramArrays` is a lightweight frozen object that owns its numpy arrays.
-The iterator's internal collector pool is never exposed -- it just keeps reusing
-the same Rust-side buffers across chunks.
 
 ## Spectral queries
 
@@ -206,8 +190,6 @@ rt_axis = np.array(index.rt_values_ms, dtype=np.float32) / 1000.0  # seconds
 
 ## Roadmap
 
-- [x] **Aggregator reuse** -- `query_chromatogram_into` reuses a `ChromatogramCollector`
-      allocation across queries, avoiding repeated allocation.
 - [x] **SpectralCollector** -- `query_spectrum` (summed f32) and `query_mz_mobility`
       (intensity-weighted mean m/z + mobility) per ion.
 - [ ] **PointIntensityAggregator** -- single scalar total intensity per target.
@@ -220,4 +202,4 @@ rt_axis = np.array(index.rt_values_ms, dtype=np.float32) / 1000.0  # seconds
 - [ ] **Library file I/O** -- read DIA-NN / Spectronaut libraries directly into
       lists of `PyTarget`, removing boilerplate on the Python side.
 - [x] **Streaming queries** -- `query_chromatograms_iter` streams from any Python
-      iterator with chunked rayon parallelism and internal collector reuse.
+      iterator with chunked rayon parallelism.

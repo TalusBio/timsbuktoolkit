@@ -22,8 +22,7 @@ pub enum ToleranceSource {
 
 /// Lightweight result yielded by the streaming iterator.
 ///
-/// Owns materialized numpy arrays and metadata. The iterator's internal
-/// collector pool is never exposed -- it reuses Rust-side buffers across chunks.
+/// Owns materialized numpy arrays and metadata.
 #[pyclass(frozen)]
 pub struct PyChromatogramArrays {
     id: timsquery::models::OwnedSourceId,
@@ -97,13 +96,12 @@ fn extract_arrays(
     })
 }
 
-/// Streaming chromatogram iterator with internal collector reuse.
+/// Streaming chromatogram iterator.
 #[pyclass]
 pub struct PyChromatogramIterator {
     handle: Arc<IndexedTimstofPeaks>,
     tol_source: ToleranceSource,
     target_source: Py<PyAny>,
-    pool: Vec<ChromatogramCollector<usize, f32>>,
     chunk_tolerances: Vec<timsquery::PeakTolerance>,
     buffer: VecDeque<PyChromatogramArrays>,
     chunk_size: usize,
@@ -121,7 +119,6 @@ impl PyChromatogramIterator {
             handle,
             tol_source,
             target_source,
-            pool: Vec::with_capacity(chunk_size),
             chunk_tolerances: Vec::with_capacity(chunk_size),
             buffer: VecDeque::with_capacity(chunk_size),
             chunk_size,
@@ -131,11 +128,11 @@ impl PyChromatogramIterator {
 
     fn fill_buffer(&mut self, py: Python<'_>) -> PyResult<()> {
         let ref_rt = self.handle.ms1_cycle_mapping();
-        let mut n_this_chunk = 0;
+        let mut collectors = Vec::with_capacity(self.chunk_size);
         let mut source_ids = Vec::with_capacity(self.chunk_size);
         self.chunk_tolerances.clear();
 
-        for i in 0..self.chunk_size {
+        for _ in 0..self.chunk_size {
             let next_result = self.target_source.call_method0(py, "__next__");
             match next_result {
                 Ok(obj) => {
@@ -161,28 +158,16 @@ impl PyChromatogramIterator {
 
                     let resolved_rt = resolve_query_rt(&tol, target.rt_seconds(), &self.handle)?;
 
-                    if i < self.pool.len() {
-                        self.pool[i]
-                            .try_reset_with(
-                                &timsquery::ExtractionQuery::new(target, resolved_rt),
-                                ref_rt,
-                            )
-                            .map_err(|e| {
-                                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:?}"))
-                            })?;
-                    } else {
-                        let collector = ChromatogramCollector::<usize, f32>::new(
-                            &timsquery::ExtractionQuery::new(target, resolved_rt),
-                            ref_rt,
-                        )
-                        .map_err(|e| {
-                            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:?}"))
-                        })?;
-                        self.pool.push(collector);
-                    }
+                    let collector = ChromatogramCollector::<usize, f32>::new(
+                        &timsquery::ExtractionQuery::new(target, resolved_rt),
+                        ref_rt,
+                    )
+                    .map_err(|e| {
+                        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:?}"))
+                    })?;
+                    collectors.push(collector);
                     source_ids.push(target.id().to_owned_id());
                     self.chunk_tolerances.push(tol.peak_tolerance());
-                    n_this_chunk += 1;
                 }
                 Err(err) if err.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) => {
                     self.exhausted = true;
@@ -192,19 +177,18 @@ impl PyChromatogramIterator {
             }
         }
 
-        if n_this_chunk == 0 {
+        if collectors.is_empty() {
             return Ok(());
         }
 
         // Release GIL for the parallel query work
-        let pool_slice = &mut self.pool[..n_this_chunk];
         let tol_slice = &self.chunk_tolerances[..];
         let handle = &self.handle;
         py.detach(|| {
-            handle.par_add_query_multi(pool_slice, tol_slice);
+            handle.par_add_query_multi(&mut collectors[..], tol_slice);
         });
 
-        for (collector, source_id) in self.pool[..n_this_chunk].iter().zip(source_ids) {
+        for (collector, source_id) in collectors.iter().zip(source_ids) {
             self.buffer
                 .push_back(extract_arrays(py, collector, source_id)?);
         }

@@ -1,6 +1,9 @@
 //! Library-query extraction into reused worker buffers.
 
-use crate::data_sources::reference_library::ExpectedIntensity;
+use crate::data_sources::reference_library::{
+    ExpectedIntensity,
+    RefQuery,
+};
 use crate::models::ExpectedIntensities;
 use crate::scoring::apex_finding::Extraction;
 use crate::traits::MappableRTCycles;
@@ -42,15 +45,15 @@ fn classify_post_add_query<T: KeyLike>(
 /// extraction's mutable buffers, where zero-signal and top-N filtering occur.
 ///
 /// On first call the `scratch` slot is `None` and a fresh `Extraction` is
-/// allocated. Subsequent calls reset the existing one in place.
-pub fn build_extraction_into<I, Q>(
+/// allocated for the largest entry of the library and a whole-run window.
+/// Subsequent calls reset the existing one in place.
+pub fn build_extraction_into<I>(
     scratch: &mut Option<Extraction<IonAnnot>>,
-    query: &ExtractionQuery<'_, Q>,
+    query: &ExtractionQuery<'_, RefQuery<'_>>,
     index: &I,
     tolerance: &PeakTolerance,
 ) -> Result<(), SkipReason>
 where
-    Q: timsquery::Target<Label = IonAnnot> + ExpectedIntensity,
     I: QueriableData<ChromatogramCollector<IonAnnot, f32>> + MappableRTCycles,
 {
     let cycle_mapping = index.ms1_cycle_mapping();
@@ -62,8 +65,13 @@ where
                 .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
         }
         None => {
-            let agg = ChromatogramCollector::new(query, cycle_mapping)
-                .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
+            let agg = ChromatogramCollector::with_capacity(
+                query,
+                cycle_mapping,
+                query.source().ion_limits(),
+                cycle_mapping.len(),
+            )
+            .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
             *scratch = Some(Extraction {
                 expected_intensities: ExpectedIntensities::default(),
                 chromatograms: agg,

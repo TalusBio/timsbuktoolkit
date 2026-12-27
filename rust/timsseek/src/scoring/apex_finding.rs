@@ -455,6 +455,7 @@ pub(crate) mod tests {
         MzMajorIntensityArray,
     };
     use timsquery::{
+        IonLimits,
         ResolvedRt,
         RtSelection,
     };
@@ -487,6 +488,11 @@ pub(crate) mod tests {
                 n_precursor_peaks_added: u64::try_from(cycles).unwrap(),
                 n_fragment_peaks_added: u64::try_from(cycles).unwrap(),
                 n_quad_windows_matched: 1,
+                limits: IonLimits {
+                    precursors: 1,
+                    fragments: 1,
+                },
+                max_cycles: cycles,
             },
         }
     }

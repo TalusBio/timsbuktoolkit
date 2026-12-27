@@ -13,7 +13,7 @@ Streaming chromatogram extraction from timsTOF data.
 This example demonstrates the three query modes in timsquery_pyo3:
 
   1. Single query           -- one target at a time
-  2. Aggregator reuse       -- reuse allocations across sequential queries
+  2. Result reuse           -- replace the contents of one result object
   3. Streaming iterator     -- iterator-in, iterator-out with chunked parallelism
 
 Usage:
@@ -129,9 +129,9 @@ def main():
     print(f"  last result: {result}")
 
     # ------------------------------------------------------------------
-    # Mode 2: Aggregator reuse (query_chromatogram_into)
+    # Mode 2: Result reuse (query_chromatogram_into)
     # ------------------------------------------------------------------
-    print(f"\n--- Mode 2: Aggregator reuse ({n_queries} queries) ---")
+    print(f"\n--- Mode 2: Result reuse ({n_queries} queries) ---")
 
     t0 = time.perf_counter()
     result = index.query_chromatogram(targets[0], tolerance)
