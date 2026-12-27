@@ -1,5 +1,3 @@
-use std::ops::ControlFlow;
-
 use super::*;
 use crate::calibration::link::tests::empty_main_link;
 use crate::calibration::selection::tests::score_slots;
@@ -8,7 +6,6 @@ use crate::calibration::top_n::{
     CalibrantTopN,
 };
 use crate::calibration::{
-    Aborted,
     CalibrantInputs,
     CalibrantSearch,
     CalibrationConfig,
@@ -369,20 +366,15 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         assert!(!calibration.has_rt_calibration());
         // Calibrant search actually visits RT-free rows rather than returning early.
         if library_rt.is_none() {
-            let calibrants = CalibrantSearch::new(&scorer, &inputs, None)
-                .run(&mut |_, _| ControlFlow::Continue(()))
-                .unwrap();
+            let calibrants = CalibrantSearch::new(&scorer, &inputs, None).run(&mut || ());
             assert_eq!(calibrants.timings.n_passed_filter, 1);
             assert_eq!(scorer.index.queries.lock().unwrap().len(), 4);
         }
     }
 }
 
-/// The observer sees the merged calibrants after every batch, and the
-/// selection returns the last view it saw; breaking stops the search right
-/// after that batch's frame.
 #[test]
-fn the_observer_sees_every_batch_and_can_abort() {
+fn every_batch_is_scored_and_reported() {
     let (library, scorer) = flat_and_spike_candidates();
     let bounds = broad_bounds(&scorer);
     let config = CalibrationConfig::default();
@@ -396,26 +388,8 @@ fn the_observer_sees_every_batch_and_can_abort() {
     };
     let search = CalibrantSearch::new(&scorer, &inputs, None);
     assert_eq!(search.n_batches(), 2);
-    let mut frames = Vec::with_capacity(2);
-    let calibrants = search
-        .run(&mut |batch, view| {
-            frames.push((batch, view.iter().map(|pick| pick.flat).collect::<Vec<_>>()));
-            ControlFlow::Continue(())
-        })
-        .unwrap();
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frames[0].0, 0);
-    assert_eq!(frames[1].0, 1);
-    assert_eq!(frames[0].1.len(), 1);
-    let kept: Vec<_> = calibrants.picks.iter().map(|pick| pick.flat).collect();
-    assert_eq!(frames[1].1, kept);
+    let mut batches = 0;
+    let calibrants = search.run(&mut || batches += 1);
+    assert_eq!(batches, 2);
     assert_eq!(calibrants.timings.n_scored, 2);
-
-    let mut seen = 0;
-    let aborted = CalibrantSearch::new(&scorer, &inputs, None).run(&mut |_, _| {
-        seen += 1;
-        ControlFlow::Break(())
-    });
-    assert_eq!(aborted.err(), Some(Aborted { batch: 0 }));
-    assert_eq!(seen, 1);
 }

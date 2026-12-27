@@ -60,14 +60,12 @@ jobs:
           version: ${{ env.TASK_VERSION }}
       - name: Build and test CLI, simulator, macros, dashboard and viewer
         run: task test:cli-and-sim
-      # calibrt compiles in every leg but nothing above runs its tests, and
-      # calib_dash is built by no other leg at all. The feature leg is the only
-      # one that compiles `calib_dash_hook`'s real arm.
-      - name: Run calibrt / calib_dash tests
+      # calibrt compiles in every leg but nothing above runs its tests.
+      - name: Run calibrt tests
         run: task test:calibration
       # Opt-in, so these call sites compile under no other leg.
-      - name: Type-check dashboard features
-        run: task check:dashboards
+      - name: Type-check dashboard feature
+        run: task check:dashboard
       - name: Type-check instrumentation feature
         run: task check:instrumentation
 

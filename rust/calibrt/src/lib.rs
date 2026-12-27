@@ -193,9 +193,8 @@ pub struct RidgeMeasurement {
 }
 
 /// Everything a consumer reports about a fit's [`RidgeMeasurement`]s, folded in
-/// the one place the arithmetic is written -- the dashboard, the search's derived
-/// tolerances and the CLI's log line all read this rather than each summing the
-/// slice their own way.
+/// the one place the arithmetic is written: the search's derived tolerances and
+/// the CLI's log line both read this.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RidgeSummary {
     /// Mean half-width with each column weighted by its `ridge_weight`, so a

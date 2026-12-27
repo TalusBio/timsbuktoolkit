@@ -20,7 +20,6 @@ msspeculator-inference = { git = "https://github.com/TalusBio/msspeculator", rev
 # For `builtin::BUILTIN_PREFIX` and `builtin::names()`, which the inference
 # crate does not re-export. Same revision, already in the graph.
 msspeculator-core = { git = "https://github.com/TalusBio/msspeculator", rev = "d1e062008ecd259c0f96d4c54959f64b0d3e0439" }
-calib_dash = { path = "../calib_dash", optional = true }
 
 # The error type of msspeculator's `LibrarySink`, which this crate implements.
 anyhow = "1"
@@ -51,9 +50,6 @@ default = ["parallel", "aws", "mzdata"]
 parallel = ["timsseek/rayon"]
 instrumentation = ["timsseek/instrumentation", "tracing-profile"]
 track-alloc = ["alloc_track/enabled"]
-# Dev-only calibration fit dashboard (TIMSSEEK_CALIB_DASHBOARD=1). Opt-in;
-# build with `--features calib-dashboard`.
-calib-dashboard = ["dep:calib_dash"]
 # S3 is default (see above). GCS/Azure stay opt-in -- add when actually needed.
 aws = ["tims_stage/aws", "timscentroid/aws"]
 gcp = ["tims_stage/gcp", "timscentroid/gcp"]

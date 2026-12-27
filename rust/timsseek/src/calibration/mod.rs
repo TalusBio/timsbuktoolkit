@@ -8,11 +8,10 @@
 //!
 //! [`CalibrantSearch`] gates the library once (the range gate), visits slots
 //! in a stable hashed order, and keeps the best [`CalibrantPick`]s per fold (2)
-//! and RT band (3). Bands and dashboard frames use the calibration library's
+//! and RT band (3). Bands use the calibration library's
 //! RT; each entry entering the run-level set is linked to the main library's
 //! RT axis by [`RtLink`], and convergence, the fit and the ridge filter read
-//! that linked RT. After each batch a borrowed observer sees the set and may
-//! abort; then the convergence stop is checked. Selection is decoy-blind.
+//! that linked RT. The convergence stop is checked after each batch. Selection is decoy-blind.
 //!
 //! [`calibrate`] fits the RT curve on the linked RTs and sets the m/z windows
 //! from the m/z errors at the calibrant apexes. Within those windows it then
@@ -30,10 +29,8 @@ pub use convergence::CalibrantFit;
 pub use link::RtLink;
 pub use measure::calibrate;
 pub use selection::{
-    Aborted,
     CalibrantInputs,
     CalibrantSearch,
-    CalibrantView,
     Calibrants,
 };
 pub use top_n::CalibrantPick;

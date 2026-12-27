@@ -1,8 +1,6 @@
 //! The selection driver: gate once, score batches in a stable visit order,
 //! keep the best per fold and band, stop at convergence.
 
-use std::ops::ControlFlow;
-
 use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
 use tracing::warn;
@@ -65,24 +63,6 @@ pub struct Calibrants {
     pub timings: PrescoreTimings,
 }
 
-/// The per-batch observer stopped calibrant search after batch `batch`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Aborted {
-    pub batch: usize,
-}
-
-/// The run-level calibrants after a batch merged, as the observer sees them.
-pub struct CalibrantView<'a> {
-    heaps: &'a StratifiedTopN<Option<f64>>,
-}
-
-impl<'a> CalibrantView<'a> {
-    /// Fold by fold, band by band, each band best first.
-    pub fn iter(&self) -> impl Iterator<Item = &'a CalibrantPick> + Clone {
-        self.heaps.iter()
-    }
-}
-
 /// A calibrant search over the slots that passed the range gate.
 pub struct CalibrantSearch<'a, I: ScorerQueriable> {
     scorer: &'a Scorer<I>,
@@ -128,17 +108,9 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         self.gated.len().div_ceil(self.inputs.batch_size)
     }
 
-    /// Scores batch after batch. After each merge `observer` sees the
-    /// run-level calibrants and may stop the search; then the convergence
-    /// stop is checked.
-    ///
-    /// # Errors
-    ///
-    /// [`Aborted`] when `observer` breaks.
-    pub fn run(
-        self,
-        observer: &mut dyn FnMut(usize, CalibrantView<'_>) -> ControlFlow<()>,
-    ) -> Result<Calibrants, Aborted> {
+    /// Scores batch after batch until the calibrants converge or the library
+    /// ends. `batch_done` is called after each batch.
+    pub fn run(self, batch_done: &mut dyn FnMut()) -> Calibrants {
         let Self {
             scorer,
             inputs,
@@ -171,13 +143,11 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         };
         let total = gated.len();
         let mut visited = 0usize;
-        for (index, batch) in gated.chunks(inputs.batch_size).enumerate() {
+        for batch in gated.chunks(inputs.batch_size) {
             visited += batch.len();
             let batch_heaps = batches.score(batch, &mut timings);
             heaps.merge_linked(batch_heaps, |pick| inputs.link.linked_rt(library, pick));
-            if observer(index, CalibrantView { heaps: &heaps }).is_break() {
-                return Err(Aborted { batch: index });
-            }
+            batch_done();
             // Observed after the last batch too: its fit is the search's curve.
             let settled = convergence
                 .as_mut()
@@ -187,11 +157,11 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             }
         }
         assert!(visited <= total, "visited={visited} total={total}");
-        Ok(Calibrants {
+        Calibrants {
             picks: heaps.into_vec(),
             fit: convergence.and_then(|tracker| tracker.fit()),
             timings,
-        })
+        }
     }
 }
 
