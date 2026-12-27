@@ -4,8 +4,8 @@ use timsquery::IonAnnot;
 use timsquery::models::MzMajorIntensityArray;
 use timsseek_macros::ScoreBlock;
 
+use crate::calibration::ScoringCalibration;
 use crate::data_sources::reference_library::MAX_FRAGMENTS;
-use crate::rt_calibration::ScoringCalibration;
 use crate::scoring::apex_finding::Located;
 use crate::scoring::pipeline::TOP_N_FRAGMENTS;
 

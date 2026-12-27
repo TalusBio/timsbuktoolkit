@@ -60,8 +60,8 @@ jobs:
           version: ${{ env.TASK_VERSION }}
       - name: Build and test CLI, simulator, macros, dashboard and viewer
         run: task test:cli-and-sim
-      # calibrt compiles in every leg but nothing above runs its tests.
-      - name: Run calibrt tests
+      # rt_calibration compiles in every leg but nothing above runs its tests.
+      - name: Run rt_calibration tests
         run: task test:calibration
       # Opt-in, so these call sites compile under no other leg.
       - name: Type-check dashboard feature

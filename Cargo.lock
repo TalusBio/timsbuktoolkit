@@ -1772,18 +1772,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "calibrt"
-version = "0.36.0"
-dependencies = [
- "array2d",
- "rand 0.9.3",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6810,6 +6798,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rt_calibration"
+version = "0.36.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7886,7 +7882,6 @@ dependencies = [
  "arrow 59.2.0",
  "bincode",
  "bon",
- "calibrt",
  "csv",
  "flate2",
  "half",
@@ -7896,6 +7891,7 @@ dependencies = [
  "mzcv",
  "parquet 59.3.3",
  "rayon",
+ "rt_calibration",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7944,7 +7940,6 @@ dependencies = [
 name = "timsquery_viewer"
 version = "0.36.0"
 dependencies = [
- "calibrt",
  "clap",
  "eframe",
  "egui",
@@ -7955,6 +7950,7 @@ dependencies = [
  "mimalloc",
  "rfd",
  "ron 0.12.1",
+ "rt_calibration",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -8081,7 +8077,6 @@ dependencies = [
  "alloc_track",
  "array2d",
  "arrow 59.2.0",
- "calibrt",
  "forust-ml",
  "half",
  "libm",
@@ -8092,6 +8087,7 @@ dependencies = [
  "parquet 59.3.3",
  "rand 0.9.3",
  "rayon",
+ "rt_calibration",
  "rusqlite",
  "serde",
  "serde_json",
@@ -8123,6 +8119,7 @@ dependencies = [
  "rayon",
  "regex",
  "rescore_dash",
+ "rt_calibration",
  "serde",
  "serde_json",
  "sha2 0.10.9",

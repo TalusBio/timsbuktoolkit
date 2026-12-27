@@ -17,7 +17,7 @@ mass spectrometry data. The project consists of several components:
 - `timsseek`: Implement spectral library reading+build and core logic to score peptide-data matches.
 - `timsseek_cli`: Command-line interface for a peptide-centric search engine.
 - `timscentroid`: Internal library for indexing and centroiding timsTOF data.
-- `calibrt`: Internal library for retention time calibration.
+- `rt_calibration`: Internal library for retention time calibration.
 - `alloc_track`: Dev-only tracking global allocator. Opt-in via `--features track-alloc` on `timsseek_cli`; emits per-phase allocation deltas on stderr.
 
 ## Installation

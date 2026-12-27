@@ -1,6 +1,4 @@
-// --------------------------------------------------------------------------------
-// Module 2: Optimal Ascending Path Identification
-// --------------------------------------------------------------------------------
+//! The heaviest rising path through the nodes a grid kept.
 
 /// Minimum distance threshold for edge weight calculation.
 /// Distances smaller than this are treated as degenerate to avoid numerical instability.
@@ -10,11 +8,11 @@ const DISTANCE_THRESHOLD: f64 = 1e-6;
 /// cleared and refilled, so they stop reallocating once the problem size settles.
 #[derive(Default)]
 pub(crate) struct PathfindingScratch {
-    pub max_weights: Vec<f64>,
-    pub prev_node_indices: Vec<Option<usize>>,
+    max_weights: Vec<f64>,
+    prev_node_indices: Vec<Option<usize>>,
     /// The DP chain, appended to the assembled path once Pass 2 has laid the
     /// greedy prefix down ahead of it.
-    pub path: Vec<crate::Point>,
+    path: Vec<crate::Point>,
 }
 
 impl PathfindingScratch {
@@ -35,16 +33,14 @@ impl PathfindingScratch {
 /// - Edges exist only between nodes where both x and y increase (monotonic constraint)
 /// - Edge weights favor high-confidence nodes that are geometrically close
 ///
-/// Returns the assembled path (DP chain plus any greedily-attached prefix/suffix,
-/// see Pass 2 below) and the index range within it the DP itself chose
-/// (`path[..range.start]` and `path[range.end..]` are the greedy tails).
+/// Returns that path with the nodes Pass 2 below attaches at either end.
 pub(crate) fn find_optimal_path(
     nodes: &mut [crate::grid::Node],
     lookback: usize,
     scratch: &mut PathfindingScratch,
-) -> (Vec<crate::Point>, std::ops::Range<usize>) {
+) -> Vec<crate::Point> {
     if nodes.is_empty() {
-        return (Vec::new(), 0..0);
+        return Vec::new();
     }
     scratch.begin(nodes.len());
     let PathfindingScratch {
@@ -116,9 +112,6 @@ pub(crate) fn find_optimal_path(
     }
     path.reverse();
 
-    // At least `end_of_path_idx` was pushed, so the DP chain is never empty here.
-    let dp_len = path.len();
-
     // Pass 2: Greedily extend the path beyond the DP endpoints.
     // The DP optimizes total weight and may skip sparse-but-valid regions at
     // the edges. We extend by walking through remaining non-suppressed nodes
@@ -127,7 +120,7 @@ pub(crate) fn find_optimal_path(
     // Extend backward: find nodes before the path start that satisfy monotonicity.
     // Nodes are sorted by (library, observed), so candidates are before the path's
     // first node in the sorted order.
-    let first = path[0];
+    let first = path[0]; // `end_of_path_idx` was pushed, so there is one.
     // Walk backward through sorted nodes, greedily picking the nearest monotonic predecessor
     let first_sorted_idx = nodes.iter().position(|n| {
         (n.center.library - first.library).abs() < 1e-9
@@ -148,9 +141,6 @@ pub(crate) fn find_optimal_path(
         out_path.reverse();
     }
 
-    // The DP's own span sits after the greedy prefix and before the greedy
-    // suffix in the assembled path.
-    let dp_range = out_path.len()..(out_path.len() + dp_len);
     out_path.append(path);
 
     // Extend forward: find nodes after the path end that satisfy monotonicity.
@@ -173,7 +163,7 @@ pub(crate) fn find_optimal_path(
         }
     }
 
-    (out_path, dp_range)
+    out_path
 }
 
 #[cfg(test)]
@@ -222,18 +212,13 @@ mod tests {
             .collect();
         let mut scratch = PathfindingScratch::default();
 
-        let (path, dp_range) = find_optimal_path(&mut nodes, 5, &mut scratch);
+        let path = find_optimal_path(&mut nodes, 5, &mut scratch);
 
         assert_eq!(
             path.len(),
             5,
             "all five nodes are monotonic and weight > 0, so all five appear \
              in the assembled path"
-        );
-        assert_eq!(
-            dp_range,
-            1..5,
-            "the DP declines node 0, choosing only nodes 1..4"
         );
     }
 
@@ -258,7 +243,7 @@ mod tests {
         ];
         let mut scratch = PathfindingScratch::default();
 
-        let (path, dp_range) = find_optimal_path(&mut nodes, 1, &mut scratch);
+        let path = find_optimal_path(&mut nodes, 1, &mut scratch);
 
         assert_eq!(
             path.len(),
@@ -266,20 +251,6 @@ mod tests {
             "the three chain nodes plus the stray; the dip is not monotonic \
              against the chain and appears nowhere: {path:?}"
         );
-        assert_eq!(
-            dp_range,
-            0..3,
-            "the DP chooses only the core chain, so the stray is outside its \
-             span: {path:?}"
-        );
-        assert!(
-            dp_range.end < path.len(),
-            "a `dp_range` reaching the end of the path would report the greedy \
-             suffix as DP-chosen"
-        );
-        assert_eq!(
-            path[dp_range.end].library, 4.5,
-            "the one node past the DP's span must be the greedily attached stray"
-        );
+        assert_eq!(path[3].library, 4.5, "the stray is attached last");
     }
 }

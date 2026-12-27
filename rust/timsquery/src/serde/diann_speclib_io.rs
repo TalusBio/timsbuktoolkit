@@ -245,7 +245,7 @@ impl<'a> Peptide<'a> {
         static INDEX: crate::models::RtAxis =
             crate::models::RtAxis::NormalizedIndex { scale: None };
         crate::models::RtCoordinate {
-            value: calibrt::LibraryRT(self.i_rt()),
+            value: rt_calibration::LibraryRT(self.i_rt()),
             axis: &INDEX,
         }
     }

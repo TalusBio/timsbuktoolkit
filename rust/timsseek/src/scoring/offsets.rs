@@ -34,6 +34,37 @@ pub struct MzMobilityOffsets {
     pub(crate) ref_mobility: f64,
 }
 
+/// Intensity-weighted mean errors over an MS level's ions; `None` where no ion
+/// with signal has one. The two are independent: a run without mobility still
+/// has m/z errors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MeanErrors {
+    pub(crate) mz_ppm: Option<f32>,
+    pub(crate) mobility_pct: Option<f32>,
+}
+
+impl MeanErrors {
+    fn of(ions: &[ObsIonWithError]) -> Self {
+        let mean = |error: fn(&ObsIonWithError) -> f32| {
+            let (mut weight, mut sum) = (0.0f64, 0.0f64);
+            for ion in ions.iter().filter(|ion| ion.intensity > 0.0) {
+                let error = error(ion);
+                if !error.is_nan() {
+                    weight += ion.intensity;
+                    sum += ion.intensity * f64::from(error);
+                }
+            }
+            (weight > 0.0)
+                .then_some((sum / weight) as f32)
+                .filter(|mean| mean.is_finite())
+        };
+        Self {
+            mz_ppm: mean(|ion| ion.mz_error_ppm),
+            mobility_pct: mean(|ion| ion.mobility_error_pct),
+        }
+    }
+}
+
 /// Observed ion measurement with deviations from theoretical values.
 ///
 /// Represents a single ion measurement including its observed intensity and
@@ -79,8 +110,7 @@ impl MzMobilityOffsets {
 
         // Guard the percent-error divide: a zero/absent reference mobility
         // (no-IM library, or an mzML sentinel) would yield `inf`, which slips
-        // past the `is_nan()`-only accumulator guards in `weighted_ms1/ms2`
-        // (Phase-2 calibration). NaN is the correct "no information" sentinel.
+        // past the `is_nan()`-only accumulator guards in `MeanErrors::of`. NaN is the correct "no information" sentinel.
         let ref_mob_f32 = ref_mobility as f32;
         let ref_mob_valid = ref_mob_f32.is_finite() && ref_mob_f32 != 0.0;
 
@@ -132,45 +162,14 @@ impl MzMobilityOffsets {
         }
     }
 
-    /// Intensity-weighted mean of precursor mz / mobility errors across the
-    /// top-N (label >= 0) channels. Returns None when no channel has signal.
-    /// Used by Phase-2 calibration to estimate population-level offsets;
-    /// rescoring uses the per-ion arrays directly.
-    pub fn weighted_ms1(&self) -> Option<(f32, f32)> {
-        let (mut w_mz, mut mz) = (0.0f64, 0.0f64);
-        let (mut w_mob, mut mob) = (0.0f64, 0.0f64);
-        for v in self.ms1.get_values_sorted() {
-            if v.intensity <= 0.0 {
-                continue;
-            }
-            if !v.mz_error_ppm.is_nan() {
-                w_mz += v.intensity;
-                mz += v.intensity * v.mz_error_ppm as f64;
-            }
-            if !v.mobility_error_pct.is_nan() {
-                w_mob += v.intensity;
-                mob += v.intensity * v.mobility_error_pct as f64;
-            }
-        }
-        // m/z and mobility are INDEPENDENT: a run with no searchable mobility
-        // (mzML against a no-IM library) has all-NaN mobility errors, but its m/z
-        // errors are perfectly good and MUST still calibrate. Gate each on its
-        // own weight; return NaN mobility rather than dropping the whole calibrant.
-        if w_mz > 0.0 || w_mob > 0.0 {
-            let mz_avg = if w_mz > 0.0 {
-                (mz / w_mz) as f32
-            } else {
-                f32::NAN
-            };
-            let mob_avg = if w_mob > 0.0 {
-                (mob / w_mob) as f32
-            } else {
-                f32::NAN
-            };
-            Some((mz_avg, mob_avg))
-        } else {
-            None
-        }
+    /// Precursor errors, over the top channels with label >= 0.
+    pub(crate) fn mean_ms1(&self) -> MeanErrors {
+        MeanErrors::of(&self.ms1.get_values_sorted())
+    }
+
+    /// Fragment errors, over the top channels.
+    pub(crate) fn mean_ms2(&self) -> MeanErrors {
+        MeanErrors::of(&self.ms2.get_values_sorted())
     }
 
     pub fn ms1_mz_errors(&self) -> [f32; PRECURSOR_TOP_N] {
@@ -262,49 +261,16 @@ mod tests {
     }
 
     #[test]
-    fn weighted_ms1_calibrates_mz_when_mobility_absent() {
-        // mzML vs no-IM library: finite m/z error, NaN mobility error. m/z MUST
-        // still calibrate -- the calibrant must not be dropped just because
-        // mobility is absent (regression guard for the `w_mz && w_mob` gate).
-        let mut ms1 = TopNArray::new();
-        ms1.push(ion(10.0, 5.0, f32::NAN));
-        ms1.push(ion(20.0, 7.0, f32::NAN));
-        let offsets = MzMobilityOffsets {
-            ms1,
-            ms2: TopNArray::new(),
-            ref_mobility: 0.0,
+    fn mz_and_mobility_errors_are_averaged_independently() {
+        let mean = |mz_ppm, mobility_pct| MeanErrors {
+            mz_ppm,
+            mobility_pct,
         };
-        let (mz, mob) = offsets
-            .weighted_ms1()
-            .expect("m/z must calibrate even when mobility is absent");
-        assert!(mz.is_finite() && mz > 0.0, "mz avg should be finite: {mz}");
-        assert!(
-            mob.is_nan(),
-            "mobility must stay NaN, not fabricated: {mob}"
-        );
-    }
-
-    #[test]
-    fn weighted_ms1_calibrates_mobility_when_mz_absent() {
-        let mut ms1 = TopNArray::new();
-        ms1.push(ion(10.0, f32::NAN, 2.0));
-        let offsets = MzMobilityOffsets {
-            ms1,
-            ms2: TopNArray::new(),
-            ref_mobility: 1.0,
-        };
-        let (mz, mob) = offsets.weighted_ms1().unwrap();
-        assert!(mz.is_nan());
-        assert_eq!(mob, 2.0);
-    }
-
-    #[test]
-    fn weighted_ms1_none_without_mz_signal() {
-        let offsets = MzMobilityOffsets {
-            ms1: TopNArray::new(),
-            ms2: TopNArray::new(),
-            ref_mobility: 0.9,
-        };
-        assert!(offsets.weighted_ms1().is_none());
+        // A run without mobility must still calibrate m/z.
+        let no_mobility = [ion(10.0, 5.0, f32::NAN), ion(30.0, 7.0, f32::NAN)];
+        assert_eq!(MeanErrors::of(&no_mobility), mean(Some(6.5), None));
+        let no_mz = [ion(10.0, f32::NAN, 2.0), ion(0.0, 5.0, 9.0)];
+        assert_eq!(MeanErrors::of(&no_mz), mean(None, Some(2.0)));
+        assert_eq!(MeanErrors::of(&[]), mean(None, None));
     }
 }

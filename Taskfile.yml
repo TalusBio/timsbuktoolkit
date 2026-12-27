@@ -63,7 +63,7 @@ tasks:
 
   test:calibration:
     cmds:
-      - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo test --verbose -p calibrt
+      - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo test --verbose -p rt_calibration
 
   check:dashboard:
     cmds:

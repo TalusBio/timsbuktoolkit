@@ -32,13 +32,13 @@ use super::blocks::transmission::{
     Sweep,
     Transmission,
 };
+use crate::calibration::ScoringCalibration;
 use crate::data_sources::reference_library::{
     ExpectedIntensity,
     RefQuery,
     ReferenceLibrary,
 };
 use crate::errors::TimsSeekError;
-use crate::rt_calibration::ScoringCalibration;
 use crate::scoring::query_bounds::QueryBounds;
 use crate::traits::BatchIndex;
 use crate::utils::maybe_par::{

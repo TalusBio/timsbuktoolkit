@@ -72,7 +72,7 @@ fn spike_index(cycle_ms: u32) -> TestIndex {
 /// The calibration query window: +-5 s around `apex_seconds`.
 fn five_second_window(index: &TestIndex, apex_seconds: f32) -> ResolvedRt {
     ResolvedRt::from_mapping(
-        RtSelection::Centered(crate::rt_calibration::ObservedRTSeconds(apex_seconds)),
+        RtSelection::Centered(rt_calibration::ObservedRTSeconds(apex_seconds)),
         &RtTolerance::Minutes((5.0 / 60.0, 5.0 / 60.0)),
         &index.rt,
     )

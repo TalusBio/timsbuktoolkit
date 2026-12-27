@@ -122,7 +122,7 @@ impl<T: KeyLike> OwnedTarget<T> {
 
     pub fn rt(&self) -> Option<crate::models::RtCoordinate<'_>> {
         (self.rt_axis != crate::models::RtAxis::Absent).then_some(crate::models::RtCoordinate {
-            value: calibrt::LibraryRT(self.rt_value),
+            value: rt_calibration::LibraryRT(self.rt_value),
             axis: &self.rt_axis,
         })
     }

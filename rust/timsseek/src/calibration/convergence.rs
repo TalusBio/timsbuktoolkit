@@ -1,59 +1,33 @@
-//! The convergence stop: calibrant search ends early once the RT curve is good
-//! and has settled. The tests are [`Settling`]'s; this feeds it the kept picks.
+//! What calibrant search tells the RT fit after each batch, and what it logs.
 
-use std::collections::{
-    HashMap,
-    HashSet,
-};
-
-use calibrt::settle::{
-    Settling,
-    Smoother,
-};
-use calibrt::smooth::{
-    ScoredPoint,
-    SmoothCurve,
+use rt_calibration::{
+    CalibrantColumns,
+    CalibrantHalves,
+    CurveStatus,
+    PASSES_TO_SETTLE,
+    RtCalibratorState,
 };
 use timsquery::models::FlatIdx;
-use tracing::{
-    debug,
-    info,
-};
+use tracing::debug;
 
-use super::CalibrationConfig;
-use super::top_n::{
-    CalibrantPick,
-    StratifiedTopN,
-};
-use crate::rt_calibration::CalibRtError;
+use super::top_n::StratifiedTopN;
 
-pub(super) struct Convergence {
-    settling: Settling<FlatIdx>,
-    /// The batch each kept calibrant arrived in.
-    entered: HashMap<FlatIdx, usize>,
-    batch: usize,
-}
-
-/// The smooth RT fit of a search's calibrants.
-pub struct CalibrantFit {
-    pub curve: SmoothCurve,
-    /// The calibrants more likely real than noise. Many others lie within the
-    /// curve's window by chance.
-    pub likely_real: HashSet<FlatIdx>,
-}
-
-/// The picks with a linked RT, as the smooth fit reads them.
-fn scored_points<'a>(picks: impl Iterator<Item = &'a CalibrantPick>) -> Vec<ScoredPoint<FlatIdx>> {
-    picks
-        .filter_map(|pick| {
-            Some(ScoredPoint {
-                calibrant: pick.flat,
-                library: pick.linked_rt?,
-                observed: f64::from(pick.apex_rt.0),
-                score: f64::from(pick.rank.get()),
-            })
-        })
-        .collect()
+/// The kept calibrants that have an RT on the main library's axis.
+pub(super) fn linked_halves(kept: &StratifiedTopN<Option<f64>>) -> CalibrantHalves<FlatIdx> {
+    let half = |group| {
+        let mut columns = CalibrantColumns::default();
+        for pick in kept.group_iter(group) {
+            if let Some(library_rt) = pick.linked_rt {
+                let score = f64::from(pick.rank.get());
+                columns.push(pick.flat, library_rt, f64::from(pick.apex_rt.0), score);
+            }
+        }
+        columns
+    };
+    CalibrantHalves {
+        first: half(0),
+        second: half(1),
+    }
 }
 
 /// Rounded to three decimals, for the log.
@@ -61,87 +35,52 @@ fn readable(value: f64) -> f64 {
     (value * 1e3).round() / 1e3
 }
 
-impl Convergence {
-    pub(super) fn new(config: &CalibrationConfig) -> Result<Self, CalibRtError> {
-        let smoother = Smoother::new(config.grid_size, config.dp_lookback)?;
-        Ok(Self {
-            settling: Settling::new(smoother),
-            entered: HashMap::new(),
-            batch: 0,
-        })
-    }
-
-    /// The fit of the calibrants last observed.
-    pub(super) fn fit(&self) -> Option<CalibrantFit> {
-        let fit = self.settling.usable()?;
-        Some(CalibrantFit {
-            curve: fit.curve(),
-            likely_real: fit.likely_real.iter().copied().collect(),
-        })
-    }
-
-    /// Records the calibrants kept after another batch, `visited` of the `total`
-    /// library slots in; `true` once the search can stop.
-    pub(super) fn observe(
-        &mut self,
-        heaps: &StratifiedTopN<Option<f64>>,
-        visited: usize,
-        total: usize,
-    ) -> bool {
-        self.batch += 1;
-        self.entered = heaps
-            .iter()
-            .filter(|pick| pick.linked_rt.is_some())
-            .map(|pick| {
-                let batch = self.entered.get(&pick.flat).copied();
-                (pick.flat, batch.unwrap_or(self.batch))
-            })
-            .collect();
-        let entered: Vec<usize> = self.entered.values().copied().collect();
-        let halves = [0, 1].map(|half| scored_points(heaps.group_iter(half)));
-        let stop = self
-            .settling
-            .observe(self.batch, [&halves[0], &halves[1]], &entered);
-        self.log_batch(visited, total, entered.len());
-        if stop && let Some(fit) = self.settling.latest() {
-            info!(
-                visited,
-                spread_seconds = fit.spread,
-                real_calibrants = fit.real,
-                "Phase 1 calibration converged"
-            );
-        }
-        stop
-    }
-
-    fn log_batch(&self, visited: usize, total: usize, calibrants: usize) {
-        let batch = self.batch;
-        let (Some(look), Some(fit)) = (self.settling.look(), self.settling.latest()) else {
+/// Logs what the last batch, `visited` of the `total` library slots in, did to
+/// the curve.
+pub(super) fn log_batch(
+    state: &RtCalibratorState<'_, FlatIdx>,
+    status: CurveStatus,
+    visited: usize,
+    total: usize,
+) {
+    let batch = state.batch;
+    let calibrants: usize = state.halves.iter().map(|h| h.calibrants().len()).sum();
+    let (checks, passes) = match status {
+        CurveStatus::Unchanged => {
             debug!(
                 batch,
-                visited,
-                total,
-                calibrants,
-                passes = self.settling.passes(),
-                "Phase 1 calibration: calibrants unchanged, or no fit"
+                visited, total, calibrants, "Phase 1 calibration: calibrants unchanged"
             );
             return;
-        };
-        debug!(
-            batch,
-            visited,
-            total,
-            calibrants,
-            real = readable(fit.real),
-            spread_seconds = readable(fit.spread),
-            on_curve = look.on_curve,
-            rising = look.rising,
-            same_ridge = look.same_ridge,
-            halves_gap = look.halves_gap.map(readable),
-            moved = look.moved.map(readable),
-            passes = self.settling.passes(),
-            loss = readable(fit.loss()),
-            "Phase 1 calibration fit"
-        );
-    }
+        }
+        CurveStatus::NoFit => {
+            debug!(
+                batch,
+                visited, total, calibrants, "Phase 1 calibration: no fit"
+            );
+            return;
+        }
+        CurveStatus::Unsettled {
+            checks,
+            passes_in_a_row,
+        } => (checks, passes_in_a_row),
+        CurveStatus::Settled(checks) => (checks, PASSES_TO_SETTLE),
+    };
+    let fit = state.current().expect("a fit was checked");
+    debug!(
+        batch,
+        visited,
+        total,
+        calibrants,
+        real = readable(fit.real_total()),
+        spread_seconds = readable(fit.spread_seconds()),
+        on_curve = checks.on_curve,
+        rising = checks.rising,
+        same_ridge = checks.same_ridge,
+        halves_gap = checks.halves_gap.map(readable),
+        moved = checks.moved.map(readable),
+        passes,
+        loss = readable(fit.loss()),
+        "Phase 1 calibration fit"
+    );
 }

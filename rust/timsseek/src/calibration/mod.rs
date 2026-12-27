@@ -1,38 +1,72 @@
 //! Calibrant selection and calibration.
 //!
-//! Calibrant search walks a library (the main one, or `--calib-lib`) within
-//! [`QueryBounds::broad`](crate::scoring::QueryBounds::broad). Per slot the
-//! seam yields three values: the pick (apex value and location, read by the
-//! dump), the rank ([`calibrant_rank`](crate::scoring::rank::calibrant_rank)),
-//! and the grid weight, [`calibrt::CALIBRANT_WEIGHT`] for every calibrant.
+//! [`CalibrantSearch`] walks a library (the main one, or `--calib-lib`) within
+//! [`QueryBounds::broad`](crate::scoring::QueryBounds::broad). It gates the
+//! library once (the range gate), visits slots in a stable hashed order, and keeps
+//! the best [`CalibrantPick`]s, ranked by
+//! [`calibrant_rank`](crate::scoring::rank::calibrant_rank), per fold (2) and RT
+//! band (3). Bands use the calibration library's RT; each entry entering the
+//! run-level set is linked to the main library's RT axis by [`RtLink`], the axis of
+//! the RT fit. After each batch [`rt_calibration::RtCalibrator`] fits the kept
+//! calibrants, one half per fold, and the search stops once the curve has settled.
+//! Selection is decoy-blind.
 //!
-//! [`CalibrantSearch`] gates the library once (the range gate), visits slots
-//! in a stable hashed order, and keeps the best [`CalibrantPick`]s per fold (2)
-//! and RT band (3). Bands use the calibration library's
-//! RT; each entry entering the run-level set is linked to the main library's
-//! RT axis by [`RtLink`], and convergence, the fit and the ridge filter read
-//! that linked RT. The convergence stop is checked after each batch. Selection is decoy-blind.
-//!
-//! [`calibrate`] fits the RT curve on the linked RTs and sets the m/z windows
-//! from the m/z errors at the calibrant apexes. Within those windows it then
-//! measures mobility errors and MS2 intensity per count, and returns a
-//! [`CalibrationResult`](crate::rt_calibration::CalibrationResult).
+//! [`measure_calibrants`] reads the spectra at the calibrant apexes and returns
+//! the [`Calibration`]: the RT curve, an m/z window per MS level, the mobility
+//! window, and the MS2 intensity per count. [`Calibration::scoring`] is what the
+//! library is then scored with.
 
 mod convergence;
+mod error_stats;
+mod file;
+mod gaussian_uniform;
 mod intensity_scale;
 mod link;
 mod measure;
+mod mobility;
+mod mz;
 mod selection;
+mod table;
 mod top_n;
 
-pub use convergence::CalibrantFit;
+pub use error_stats::ErrorStats;
+pub use file::{
+    CALIBRATION_FORMAT_VERSION,
+    CalibratedLibrary,
+    CalibratedRun,
+    CalibrationFileError,
+    SavedCalibration,
+};
+pub use gaussian_uniform::{
+    GaussianUniform,
+    GaussianUniformFailure,
+};
 pub use link::RtLink;
-pub use measure::calibrate;
+pub use measure::{
+    Calibration,
+    RtCalibration,
+    ScoringCalibration,
+    measure_calibrants,
+};
+pub use mobility::{
+    MobilityCalibration,
+    MobilityFit,
+    MzAndChargeModel,
+};
+pub use mz::{
+    FailedMzFit,
+    MzCalibration,
+    MzErrorHistogram,
+    MzFit,
+    NotFitted,
+    unobserved_mz,
+};
 pub use selection::{
     CalibrantInputs,
     CalibrantSearch,
     Calibrants,
 };
+pub use table::CalibrantTable;
 pub use top_n::CalibrantPick;
 pub(crate) use top_n::CalibrantSplitHasher;
 
@@ -50,7 +84,9 @@ pub struct CalibrationConfig {
     #[serde(default = "default_fallback_mz_ppm")]
     pub fallback_mz_ppm: f64,
     pub mobility_sigma: f32,
+    /// Unused. Kept so that older configs still parse.
     pub rt_sigma_factor: f32,
+    /// No RT window is narrower than this on either side.
     pub min_rt_tolerance_minutes: f32,
     pub calibration_query_rt_window_minutes: f32,
     pub dp_lookback: usize,

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 sha2 = "0.10"
 timsseek = { path = "../timsseek", default-features = false }
+rt_calibration = { path = "../rt_calibration" }
 timsquery = { path = "../timsquery" }
 timscentroid = { path = "../timscentroid" }
 tims_stage = { path = "../tims_stage" }

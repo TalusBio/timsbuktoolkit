@@ -81,13 +81,13 @@ pub use crate::models::retention_time::{
 };
 pub use crate::traits::Target;
 
-pub use calibrt::{
-    LibraryRT,
-    ObservedRTSeconds,
-};
 pub use models::extraction_query::{
     ExtractionQuery,
     ResolvedRt,
     RtSelection,
 };
 pub use models::tolerance::PeakTolerance;
+pub use rt_calibration::{
+    LibraryRT,
+    ObservedRTSeconds,
+};

@@ -3,7 +3,7 @@ resolver = "2"
 members = [
     "rust/alloc_track",
     "rust/array2d",
-    "rust/calibrt",
+    "rust/rt_calibration",
     "rust/micromzpaf",
     "rust/timscentroid",
     "rust/timsseek",
@@ -20,7 +20,7 @@ members = [
 default-members = [
     "rust/alloc_track",
     "rust/array2d",
-    "rust/calibrt",
+    "rust/rt_calibration",
     "rust/micromzpaf",
     "rust/timscentroid",
     "rust/timsseek",

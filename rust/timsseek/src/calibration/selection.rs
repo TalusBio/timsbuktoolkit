@@ -1,14 +1,28 @@
 //! The selection driver: gate once, score batches in a stable visit order,
 //! keep the best per fold and band, stop at convergence.
 
+use rt_calibration::{
+    CalibrantFit,
+    CurveStatus,
+    LibraryRT,
+    NoCurve,
+    ObservedRTSeconds,
+    RtCalibrationError,
+    RtCalibrator,
+    RtCalibratorConfig,
+};
 use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
-use tracing::warn;
+use tracing::{
+    info,
+    warn,
+};
 
 use super::convergence::{
-    CalibrantFit,
-    Convergence,
+    linked_halves,
+    log_batch,
 };
+use super::link::MIN_SHARED_FRAGMENTS;
 use super::top_n::{
     CALIBRANT_RT_BANDS,
     CalibrantPick,
@@ -20,10 +34,6 @@ use super::{
 };
 use crate::ScorerQueriable;
 use crate::data_sources::reference_library::ReferenceLibrary;
-use crate::rt_calibration::{
-    LibraryRT,
-    ObservedRTSeconds,
-};
 use crate::scoring::phase1_dump::{
     Phase1Dump,
     Rows,
@@ -40,7 +50,7 @@ use crate::utils::maybe_par::BlockWorkers;
 /// Fixed so a run and its calibrant-search history can be reproduced exactly.
 const VISIT_ORDER_SEED: u64 = 0x05EE_D130;
 
-/// What calibrant search and calibration read.
+/// What calibrant search reads.
 pub struct CalibrantInputs<'a> {
     /// The library calibrant search walks: `--calib-lib`, else the main
     /// library.
@@ -58,8 +68,8 @@ pub struct CalibrantInputs<'a> {
 pub struct Calibrants {
     /// Fold by fold, band by band, each band best first.
     pub picks: Vec<CalibrantPick>,
-    /// The smooth RT fit of `picks`, if they have one.
-    pub fit: Option<CalibrantFit>,
+    /// The RT fit of `picks`, or why there is none.
+    pub fit: Result<CalibrantFit<FlatIdx>, NoCurve>,
     pub timings: PrescoreTimings,
 }
 
@@ -69,6 +79,7 @@ pub struct CalibrantSearch<'a, I: ScorerQueriable> {
     inputs: &'a CalibrantInputs<'a>,
     dump: Option<&'a Phase1Dump>,
     gated: Vec<FlatIdx>,
+    calibrator: RtCalibrator<FlatIdx>,
     timings: PrescoreTimings,
 }
 
@@ -78,12 +89,21 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
     /// batches and visit counts (the convergence checkpoints) cover only
     /// scorable slots whatever else the library holds. With `dump`, every
     /// candidate scored is written there, accepted or not.
+    ///
+    /// # Errors
+    ///
+    /// A `grid_size` or `min_rt_tolerance_minutes` no RT fit can use.
     pub fn new(
         scorer: &'a Scorer<I>,
         inputs: &'a CalibrantInputs<'a>,
         dump: Option<&'a Phase1Dump>,
-    ) -> Self {
+    ) -> Result<Self, RtCalibrationError> {
         assert!(inputs.batch_size > 0);
+        let calibrator = RtCalibrator::new(RtCalibratorConfig {
+            grid_bins: inputs.config.grid_size,
+            lookback: inputs.config.dp_lookback,
+            min_half_width_seconds: f64::from(inputs.config.min_rt_tolerance_minutes) * 60.0,
+        })?;
         let mut timings = PrescoreTimings::default();
         // Ordered by flat index, not source-order chunks: libraries are
         // commonly ordered by RT, sequence, or decoy variant, and a prefix
@@ -94,13 +114,14 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             inputs.library.flats_in_stable_order(VISIT_ORDER_SEED),
             &mut timings,
         );
-        Self {
+        Ok(Self {
             scorer,
             inputs,
             dump,
             gated,
+            calibrator,
             timings,
-        }
+        })
     }
 
     /// The batches [`Self::run`] scores at most.
@@ -108,7 +129,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         self.gated.len().div_ceil(self.inputs.batch_size)
     }
 
-    /// Scores batch after batch until the calibrants converge or the library
+    /// Scores batch after batch until the RT curve settles or the library
     /// ends. `batch_done` is called after each batch.
     pub fn run(self, batch_done: &mut dyn FnMut()) -> Calibrants {
         let Self {
@@ -116,6 +137,7 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             inputs,
             dump,
             gated,
+            mut calibrator,
             mut timings,
         } = self;
         let library = inputs.library;
@@ -124,14 +146,6 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
         let acquisition_rt_range = scorer.acquisition_rt_range_seconds();
         let mut heaps =
             StratifiedTopN::for_library(capacity_per_band, rt_range, acquisition_rt_range);
-        let mut convergence = Convergence::new(inputs.config)
-            .inspect_err(|error| {
-                warn!(
-                    ?error,
-                    "could not initialize Phase-1 convergence; running exhaustively"
-                );
-            })
-            .ok();
         let mut batches = CalibrantBatchScorer {
             scorer,
             library,
@@ -149,19 +163,47 @@ impl<'a, I: ScorerQueriable> CalibrantSearch<'a, I> {
             heaps.merge_linked(batch_heaps, |pick| inputs.link.linked_rt(library, pick));
             batch_done();
             // Observed after the last batch too: its fit is the search's curve.
-            let settled = convergence
-                .as_mut()
-                .is_some_and(|tracker| tracker.observe(&heaps, visited, total));
-            if settled {
+            let status = calibrator.observe(&linked_halves(&heaps));
+            log_batch(&calibrator.state(), status, visited, total);
+            if let CurveStatus::Settled(_) = status {
+                info!(visited, total, "The RT curve has settled");
                 break;
             }
         }
         assert!(visited <= total, "visited={visited} total={total}");
+        let picks = heaps.into_vec();
+        if inputs.link.matches_main() {
+            report_match_rate(&picks);
+        }
+        let fit = calibrator.fit();
+        if let Err(reason) = &fit {
+            warn!("Every library entry will be searched over the whole run: {reason}");
+        }
         Calibrants {
-            picks: heaps.into_vec(),
-            fit: convergence.and_then(|tracker| tracker.fit()),
+            picks,
+            fit,
             timings,
         }
+    }
+}
+
+/// How many calibrants of a separate library have an RT on the main one's axis.
+fn report_match_rate(picks: &[CalibrantPick]) {
+    let total = picks.len();
+    let matched = picks.iter().filter(|p| p.linked_rt.is_some()).count();
+    let rate = matched as f64 / total.max(1) as f64;
+    if matched < 2 || rate < 0.10 {
+        warn!(
+            "Calibration: only {matched}/{total} calibrants ({:.1}%) matched the main speclib (>= {MIN_SHARED_FRAGMENTS} shared fragments). \
+             RT fitting may fail; m/z and mobility calibration still run. Common causes: main speclib \
+             entries carry < {MIN_SHARED_FRAGMENTS} usable fragments (e.g. over-aggressive fragment filtering on load), or the \
+             calib lib and main speclib m/z scales don't align.",
+            rate * 100.0,
+        );
+    } else {
+        info!(
+            "Calibration: {matched} of {total} calibrants matched in main speclib (>={MIN_SHARED_FRAGMENTS} shared fragments)"
+        );
     }
 }
 

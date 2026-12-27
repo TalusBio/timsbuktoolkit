@@ -6,23 +6,26 @@ use crate::mem_log::{
     Candidates,
 };
 use crate::search::SearchSetup;
+use rt_calibration::{
+    RtCalibrationError,
+    RtFit,
+};
 use std::path::Path;
 use timsquery::QueriableData;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
-use timsquery::models::tolerance::MzTolerance;
 use timsseek::calibration::{
     CalibrantInputs,
     CalibrantSearch,
     Calibrants,
+    FailedMzFit,
+    MobilityFit,
+    MzFit,
     RtLink,
-    calibrate,
+    ScoringCalibration,
+    measure_calibrants,
 };
 use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::errors::TimsSeekError;
-use timsseek::rt_calibration::{
-    MzFitOutcome,
-    ScoringCalibration,
-};
 use timsseek::scoring::phase1_dump::Phase1Dump;
 use timsseek::scoring::pipeline::Scorer;
 use timsseek::scoring::timings::{
@@ -91,11 +94,8 @@ impl SearchSetup<'_> {
             batch_size: self.config.analysis.chunk_size,
         };
         let step = TimedStep::begin("Phase 1: Prescore");
-        let Calibrants {
-            picks: calibrants,
-            fit,
-            timings: phase1_timings,
-        } = search_calibrants(scorer, &inputs, dump.as_ref());
+        let calibrants = search_calibrants(scorer, &inputs, dump.as_ref())?;
+        let phase1_timings = &calibrants.timings;
         if let Some(dump) = dump {
             dump.finish().map_err(|source| TimsSeekError::Io {
                 source,
@@ -105,7 +105,7 @@ impl SearchSetup<'_> {
         report.phase1_prescore_ms = step
             .finish_with(format_args!(
                 "{} calibrants/ {} candidates",
-                calibrants.len(),
+                calibrants.picks.len(),
                 phase1_timings.n_scored
             ))
             .as_millis() as u64;
@@ -121,84 +121,102 @@ impl SearchSetup<'_> {
             phase1_timings.n_scored,
         );
 
-        report.phase1_detail = phase1_timings;
-
         info!("Phase 2: Calibration...");
         let step = TimedStep::begin_deferred("Phase 2: Calibrate");
-        let calibration = calibrate(
-            scorer,
-            &inputs,
+        let calibration = measure_calibrants(
+            &scorer.index,
+            calibration_library,
             &calibrants,
-            fit,
             &self.config.analysis.tolerance,
-        )
-        .with_rt_axis(library.geometry().rt_axis());
+            &self.config.calibration,
+        );
+        report.phase1_detail = calibrants.timings;
+        let likely_real = calibration.calibrants.likely_real.iter();
         report.phase2_calibration_ms = step
             .finish_with(format_args!(
-                "{} fit points → {} path nodes",
-                calibration.state().fit_points().len(),
-                calibration.ridge_width_summary().map_or(0, |s| s.n_columns),
+                "{} calibrants, {} likely real",
+                calibration.calibrants.len(),
+                likely_real.filter(|&&real| real).count(),
             ))
             .as_millis() as u64;
         alloc_track::snap!("Phase 2: Calibrate");
         mem_log::log_phase("calibrate", library, Some(&scorer.index), Candidates::None);
-        if let Some(summary) = calibration.ridge_width_summary() {
-            println!(
-                "  RT tolerance (ridge): avg {:.0}s, min {:.0}s, max {:.0}s ({} cols, {:.0}% in-ridge)",
-                summary.weighted_half_width,
-                summary.min_half_width,
-                summary.max_half_width,
-                summary.n_columns,
-                summary.in_ridge_ratio * 100.0,
-            );
-        }
-        let fits = calibration.mz_fits();
-        let peak = calibration.peak_tolerance();
+        println!("  RT: {}", rt_summary(&calibration.rt.fit));
         println!(
-            "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}   RT fit: {}",
-            mz_fit_summary(&peak.ms1, fits.map(|f| f.ms1)),
-            mz_fit_summary(&peak.ms2, fits.map(|f| f.ms2)),
-            if let Some(widths) = calibration.mobility_summary() {
-                let values = widths
-                    .iter()
-                    .map(|(z, half, n)| format!("{z}+ ±{half:.5} (n={n})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("MS2 1/K0 (inverse-charge log width, {values})")
-            } else if scorer.index.mobility_kind().is_scoreable() {
-                format!("run-wide fallback {:?}", peak.mobility)
+            "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}",
+            mz_summary(&calibration.ms1_mz.fit),
+            mz_summary(&calibration.ms2_mz.fit),
+            if scorer.index.mobility_kind().is_scoreable() {
+                mobility_summary(&calibration.mobility.fit)
             } else {
                 "disabled (no searchable axis)".to_owned()
             },
-            calibration.has_rt_calibration()
         );
 
         let calibration_path = output_dir.join("calibration.json");
         let (rt_min_seconds, rt_max_seconds) = scorer.acquisition_rt_range_seconds();
-        match calibration.save_json(
-            [rt_min_seconds, rt_max_seconds],
-            calibration_library.len(),
-            &calibration_path,
-        ) {
+        match calibration.write([rt_min_seconds, rt_max_seconds], library, &calibration_path) {
             Ok(()) => info!("Saved calibration to {:?}", calibration_path),
             Err(error) => warn!("Failed to save calibration: {}", error),
         }
-        Ok(calibration.into_scoring())
+        Ok(calibration.scoring(
+            &self.config.analysis.tolerance,
+            scorer.index.ms1_cycle_mapping(),
+        ))
     }
 }
 
-fn mz_fit_summary(tolerance: &MzTolerance, outcome: Option<MzFitOutcome>) -> String {
-    let (estimate, status) = match outcome {
-        Some(MzFitOutcome::Fitted(fit)) => (Some(fit), ""),
-        Some(MzFitOutcome::Fallback { estimate, .. }) => (estimate, ", fallback"),
-        None => (None, ""),
-    };
-    match estimate {
-        Some(fit) => format!(
-            "{tolerance:?} (mu={:+.3} ppm, sigma={:.3} ppm, bg={:.3}{status})",
-            fit.mu, fit.sigma, fit.background_fraction,
+fn rt_summary(fit: &RtFit) -> String {
+    match fit {
+        RtFit::Curve(curve) => {
+            let widths = curve.half_width_seconds();
+            let narrowest = widths.iter().copied().fold(f64::INFINITY, f64::min);
+            let widest = widths.iter().copied().fold(0.0, f64::max);
+            format!("curve ± {narrowest:.0} to {widest:.0} s")
+        }
+        RtFit::WholeRun { reason } => format!("whole run searched, {reason}"),
+    }
+}
+
+fn mz_summary(fit: &MzFit) -> String {
+    let window = fit.window();
+    match fit {
+        MzFit::GaussianUniform {
+            window: _,
+            estimate,
+        } => format!(
+            "{window:?} (mu={:+.3} ppm, sigma={:.3} ppm, bg={:.3})",
+            estimate.mu, estimate.sigma, estimate.background_fraction,
         ),
-        None => format!("{tolerance:?} (mu=n/a, sigma=n/a, bg=n/a{status})"),
+        MzFit::Fallback {
+            window: _,
+            tried:
+                FailedMzFit::GaussianUniform {
+                    failure,
+                    n: _,
+                    estimate: _,
+                },
+        } => format!("{window:?} (fallback: {failure})"),
+        MzFit::Configured {
+            window: _,
+            reason: _,
+        } => format!("{window:?} (as configured)"),
+    }
+}
+
+fn mobility_summary(fit: &MobilityFit) -> String {
+    match fit {
+        MobilityFit::MzAndCharge { model, window: _ } => {
+            let widths = model
+                .summary()
+                .iter()
+                .map(|(z, half, n)| format!("{z}+ ±{half:.5} (n={n})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("1/K0 from m/z and charge ({widths})")
+        }
+        MobilityFit::RunWide { window } => format!("run-wide {window:?}"),
+        MobilityFit::Configured { window } => format!("{window:?} (as configured)"),
     }
 }
 
@@ -211,8 +229,8 @@ fn search_calibrants<I: ScorerQueriable>(
     scorer: &Scorer<I>,
     inputs: &CalibrantInputs<'_>,
     dump: Option<&Phase1Dump>,
-) -> Calibrants {
-    let search = CalibrantSearch::new(scorer, inputs, dump);
+) -> Result<Calibrants, RtCalibrationError> {
+    let search = CalibrantSearch::new(scorer, inputs, dump)?;
     let n_batches = search.n_batches();
     let pb = make_progress_bar(n_batches as u64, "Phase 1");
     let calibrants = search.run(&mut || pb.inc(1));
@@ -220,7 +238,7 @@ fn search_calibrants<I: ScorerQueriable>(
     if pb.position() == n_batches as u64 {
         pb.finish_using_style();
     }
-    calibrants
+    Ok(calibrants)
 }
 
 /// Check that two speclibs are on a compatible RT scale.

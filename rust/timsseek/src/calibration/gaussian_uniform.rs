@@ -1,10 +1,9 @@
-use super::ErrorStats;
-use serde::{
-    Deserialize,
-    Serialize,
-};
+//! A Gaussian over a uniform background: real matches among chance ones.
 
-pub(super) const MZ_SIGMA_MULTIPLIER: f64 = 3.0;
+use super::error_stats::ErrorStats;
+use serde::Serialize;
+
+const MZ_SIGMA_MULTIPLIER: f64 = 3.0;
 const MAX_ITERATIONS: u16 = 200;
 const MIN_SAMPLES: usize = 32;
 const CONVERGENCE_TOLERANCE: f64 = 1e-5;
@@ -12,9 +11,8 @@ const MAX_BACKGROUND_FRACTION: f64 = 0.98;
 const SQRT_TWO_PI: f64 = 2.506_628_274_631_000_2;
 
 /// Gaussian center and standard deviation, both in ppm.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MzFit {
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct GaussianUniform {
     pub mu: f64,
     pub sigma: f64,
     pub background_fraction: f64,
@@ -23,11 +21,9 @@ pub struct MzFit {
     pub n: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum MzFitFailure {
-    NoSharedPpmWindow,
-    InvalidWindow,
+pub enum GaussianUniformFailure {
     TooFewSamples,
     CollapsedSigma,
     BackgroundDominated,
@@ -37,46 +33,50 @@ pub enum MzFitFailure {
     WindowDoesNotOverlap,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-pub enum MzFitOutcome {
-    Fitted(MzFit),
-    Fallback {
-        reason: MzFitFailure,
-        n: usize,
-        #[serde(deserialize_with = "Option::deserialize")]
-        estimate: Option<MzFit>,
-    },
-}
-
-impl MzFitOutcome {
-    pub(super) fn fallback(reason: MzFitFailure, n: usize, estimate: Option<MzFit>) -> Self {
-        Self::Fallback {
-            reason,
-            n,
-            estimate,
-        }
+impl std::fmt::Display for GaussianUniformFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TooFewSamples => "too few calibrant peaks to fit",
+            Self::CollapsedSigma => "the calibrant errors have no spread",
+            Self::BackgroundDominated | Self::NoEvidenceAgainstUniform => {
+                "no peak stands out from the background; the errors may lie outside the window"
+            }
+            Self::GaussianSpansWindow => {
+                "the error distribution is wider than the window, which cuts its tails"
+            }
+            Self::NotConverged => {
+                "the fit did not settle: the window cuts the distribution or its peak is too faint"
+            }
+            Self::WindowDoesNotOverlap => {
+                "the fitted center lies outside the window; the instrument may be off by more than \
+                 it"
+            }
+        })
     }
 }
 
 /// Fits a Gaussian plus a uniform background to errors observed only inside
 /// `window` (signed ppm). The Gaussian is normalized over the window, so its
 /// sigma does not shrink with a window that cuts its tails.
-pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64)) -> MzFitOutcome {
+pub(super) fn fit_mixture(
+    samples: &[f32],
+    stats: &ErrorStats,
+    window: (f64, f64),
+) -> Result<GaussianUniform, (GaussianUniformFailure, Option<GaussianUniform>)> {
     let width = window.1 - window.0;
     assert!(width.is_finite() && width > 0.0);
     let n = samples.len();
     if n < MIN_SAMPLES {
-        return MzFitOutcome::fallback(MzFitFailure::TooFewSamples, n, None);
+        return Err((GaussianUniformFailure::TooFewSamples, None));
     }
     if samples.iter().all(|x| *x == samples[0]) {
-        return MzFitOutcome::fallback(MzFitFailure::CollapsedSigma, n, None);
+        return Err((GaussianUniformFailure::CollapsedSigma, None));
     }
 
     // Scale densities by the window width so the uniform density is one.
     // The sigma bound only guards the Gaussian density calculation.
     let min_sigma = (width * 1e-9).max(f64::MIN_POSITIVE);
-    let mut fit = MzFit {
+    let mut fit = GaussianUniform {
         mu: f64::from(stats.median),
         sigma: (1.4826 * f64::from(stats.mad)).max(min_sigma),
         background_fraction: 0.5,
@@ -88,7 +88,7 @@ pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64
     assert!(fit.sigma.is_finite());
     for iteration in 1..=MAX_ITERATIONS {
         let Some(cut) = Truncation::of(&fit, window) else {
-            return MzFitOutcome::fallback(MzFitFailure::WindowDoesNotOverlap, n, Some(fit));
+            return Err((GaussianUniformFailure::WindowDoesNotOverlap, Some(fit)));
         };
         let (signal_scale, background) = scaled_densities(&fit, width, cut.visible);
         let inverse_sigma = fit.sigma.recip();
@@ -107,7 +107,7 @@ pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64
             weighted_delta_sq += weight * delta * delta;
         }
         if signal_weight <= f64::EPSILON {
-            return MzFitOutcome::fallback(MzFitFailure::BackgroundDominated, n, Some(fit));
+            return Err((GaussianUniformFailure::BackgroundDominated, Some(fit)));
         }
         // EM for truncated data: add the moments of the signal expected
         // outside the window. The background has none there.
@@ -127,7 +127,7 @@ pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64
         let converged = shift.abs() <= CONVERGENCE_TOLERANCE * fit.sigma
             && (sigma - fit.sigma).abs() <= CONVERGENCE_TOLERANCE * fit.sigma
             && (background_fraction - fit.background_fraction).abs() <= CONVERGENCE_TOLERANCE;
-        fit = MzFit {
+        fit = GaussianUniform {
             mu,
             sigma,
             background_fraction,
@@ -140,23 +140,23 @@ pub(super) fn fit_mixture(samples: &[f32], stats: &ErrorStats, window: (f64, f64
         }
     }
 
-    let reason = if fit.background_fraction >= MAX_BACKGROUND_FRACTION {
-        MzFitFailure::BackgroundDominated
+    let failure = if fit.background_fraction >= MAX_BACKGROUND_FRACTION {
+        GaussianUniformFailure::BackgroundDominated
     } else if fit.sigma <= min_sigma {
-        MzFitFailure::CollapsedSigma
+        GaussianUniformFailure::CollapsedSigma
     } else if !beats_uniform(samples, &fit, window) {
         // Before the width check: a flat distribution also fits as a very wide
         // Gaussian, and a wider window would not help it.
-        MzFitFailure::NoEvidenceAgainstUniform
+        GaussianUniformFailure::NoEvidenceAgainstUniform
     } else if !fit.converged {
         // Sigma can still move either way, so no width check applies to it.
-        MzFitFailure::NotConverged
+        GaussianUniformFailure::NotConverged
     } else if 2.0 * MZ_SIGMA_MULTIPLIER * fit.sigma >= width {
-        MzFitFailure::GaussianSpansWindow
+        GaussianUniformFailure::GaussianSpansWindow
     } else {
-        return MzFitOutcome::Fitted(fit);
+        return Ok(fit);
     };
-    MzFitOutcome::fallback(reason, n, Some(fit))
+    Err((failure, Some(fit)))
 }
 
 /// Zeroth to second moments about `mu` of the unit Gaussian's part outside the
@@ -170,7 +170,7 @@ struct Truncation {
 
 impl Truncation {
     /// `None` when the window holds too little of the Gaussian to weigh it.
-    fn of(fit: &MzFit, window: (f64, f64)) -> Option<Self> {
+    fn of(fit: &GaussianUniform, window: (f64, f64)) -> Option<Self> {
         const MIN_VISIBLE: f64 = 1e-6;
         let low = (window.0 - fit.mu) / fit.sigma;
         let high = (window.1 - fit.mu) / fit.sigma;
@@ -189,7 +189,7 @@ impl Truncation {
     }
 }
 
-fn scaled_densities(fit: &MzFit, width: f64, visible: f64) -> (f64, f64) {
+fn scaled_densities(fit: &GaussianUniform, width: f64, visible: f64) -> (f64, f64) {
     let background = fit
         .background_fraction
         .clamp(f64::EPSILON, 1.0 - f64::EPSILON);
@@ -203,7 +203,7 @@ fn scaled_gaussian(delta: f64, inverse_sigma: f64, scale: f64) -> f64 {
     scale * (-0.5 * (delta * inverse_sigma).powi(2)).exp()
 }
 
-fn beats_uniform(samples: &[f32], fit: &MzFit, window: (f64, f64)) -> bool {
+fn beats_uniform(samples: &[f32], fit: &GaussianUniform, window: (f64, f64)) -> bool {
     let Some(cut) = Truncation::of(fit, window) else {
         return false;
     };
@@ -262,7 +262,7 @@ mod tests {
         for (seed, background) in [0.0, 0.25, 0.5, 0.8].into_iter().enumerate() {
             let samples = synthetic_samples(30_000, mu, sigma, background, window, seed as u64);
             let result = fit_mixture(&samples, &ErrorStats::from_slice(&samples), window);
-            let MzFitOutcome::Fitted(fit) = result else {
+            let Ok(fit) = result else {
                 panic!("background {background}: {result:?}");
             };
             assert!((fit.mu - mu).abs() < 0.12, "{fit:?}");
@@ -290,7 +290,7 @@ mod tests {
                 .filter(|x| f64::from(x.abs()) <= half_width)
                 .collect();
             let result = fit_mixture(&cut, &ErrorStats::from_slice(&cut), window);
-            let MzFitOutcome::Fitted(fit) = result else {
+            let Ok(fit) = result else {
                 panic!("±{half_width}: {result:?}");
             };
             assert!((fit.sigma - sigma).abs() < 0.4, "±{half_width}: {fit:?}");
@@ -303,12 +303,7 @@ mod tests {
         let all = synthetic_samples(200_000, -2.4, 9.0, 0.5, (-60.0, 60.0), 12);
         let cut: Vec<f32> = all.into_iter().filter(|x| x.abs() <= 25.0).collect();
         let result = fit_mixture(&cut, &ErrorStats::from_slice(&cut), (-25.0, 25.0));
-        let MzFitOutcome::Fallback {
-            reason: MzFitFailure::GaussianSpansWindow,
-            estimate: Some(fit),
-            ..
-        } = result
-        else {
+        let Err((GaussianUniformFailure::GaussianSpansWindow, Some(fit))) = result else {
             panic!("{result:?}");
         };
         assert!((fit.mu + 2.4).abs() < 1.0, "{fit:?}");
@@ -328,12 +323,7 @@ mod tests {
             14,
         ));
         let result = fit_mixture(&cut, &ErrorStats::from_slice(&cut), (-15.0, 15.0));
-        let MzFitOutcome::Fallback {
-            reason: MzFitFailure::NotConverged,
-            estimate: Some(fit),
-            ..
-        } = result
-        else {
+        let Err((GaussianUniformFailure::NotConverged, Some(fit))) = result else {
             panic!("{result:?}");
         };
         assert_eq!(fit.iterations, MAX_ITERATIONS);
@@ -342,14 +332,17 @@ mod tests {
     #[test]
     fn rejects_too_few_samples_and_a_collapsed_core() {
         for (samples, expected) in [
-            (&[1.0; MIN_SAMPLES - 1][..], MzFitFailure::TooFewSamples),
-            (&[1.0; MIN_SAMPLES][..], MzFitFailure::CollapsedSigma),
+            (
+                &[1.0; MIN_SAMPLES - 1][..],
+                GaussianUniformFailure::TooFewSamples,
+            ),
+            (
+                &[1.0; MIN_SAMPLES][..],
+                GaussianUniformFailure::CollapsedSigma,
+            ),
         ] {
             let result = fit_mixture(samples, &ErrorStats::from_slice(samples), (-15.0, 15.0));
-            assert_eq!(
-                result,
-                MzFitOutcome::fallback(expected, samples.len(), None)
-            );
+            assert_eq!(result, Err((expected, None)));
         }
     }
 
@@ -357,20 +350,16 @@ mod tests {
     fn uniform_background_falls_back() {
         let samples = synthetic_samples(20_000, 0.0, 1.0, 1.0, (-15.0, 15.0), 4);
         let result = fit_mixture(&samples, &ErrorStats::from_slice(&samples), (-15.0, 15.0));
-        let MzFitOutcome::Fallback {
-            reason,
-            estimate: Some(_),
-            ..
-        } = result
-        else {
+        let Err((failure, Some(_))) = result else {
             panic!("{result:?}");
         };
         assert!(
             matches!(
-                reason,
-                MzFitFailure::BackgroundDominated | MzFitFailure::NoEvidenceAgainstUniform
+                failure,
+                GaussianUniformFailure::BackgroundDominated
+                    | GaussianUniformFailure::NoEvidenceAgainstUniform
             ),
-            "{reason:?}"
+            "{failure:?}"
         );
     }
 }

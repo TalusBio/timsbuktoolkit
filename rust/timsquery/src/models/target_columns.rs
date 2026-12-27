@@ -672,12 +672,12 @@ impl<L: KeyLike> TargetColumns<L> {
 
     pub fn rt(&self, tgt: RowIdx) -> Option<crate::models::RtCoordinate<'_>> {
         (self.rt_axis != crate::models::RtAxis::Absent).then(|| crate::models::RtCoordinate {
-            value: calibrt::LibraryRT(self.rt_values[tgt.get()]),
+            value: rt_calibration::LibraryRT(self.rt_values[tgt.get()]),
             axis: &self.rt_axis,
         })
     }
 
-    pub fn library_rt(&self, tgt: RowIdx) -> Option<calibrt::LibraryRT<f32>> {
+    pub fn library_rt(&self, tgt: RowIdx) -> Option<rt_calibration::LibraryRT<f32>> {
         self.rt(tgt).map(|r| r.value)
     }
 

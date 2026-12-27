@@ -683,7 +683,7 @@ mod tests {
         );
         let scorer = super::super::tests::scorer_with_window(window, 1_000);
         let batch: Vec<_> = library.geometry().flats().collect();
-        let calibration = timsseek::rt_calibration::ScoringCalibration::broad(
+        let calibration = timsseek::calibration::ScoringCalibration::broad(
             &timsquery::Tolerance::default(),
             scorer.index.ms1_cycle_mapping(),
         );

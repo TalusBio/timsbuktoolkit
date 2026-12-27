@@ -1,77 +1,51 @@
 //! The RT calibration the viewer projects library RT with.
 //!
-//! The viewer fits nothing: it loads a search's `calibration.json`, or restores
-//! the snapshot its session store kept, and maps a precursor's library RT to
-//! acquisition seconds for extraction and the "Calibrated RT" reference line.
+//! The viewer fits nothing: it loads the curve in a search's `calibration.json`,
+//! or restores the one its session store kept, and maps a precursor's library RT
+//! to acquisition seconds for extraction and the "Calibrated RT" reference line.
 
 use eframe::egui;
 
-use calibrt::{
-    CalibrationState,
+use rt_calibration::{
     LibraryRT,
+    RtCurve,
+    RtFit,
 };
-use timsseek::rt_calibration::SavedCalibration;
+use timsseek::calibration::SavedCalibration;
 
-/// A loaded RT calibration and the library RT axis it was fit on.
+/// A loaded RT curve and the library RT axis it was fit on.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ViewerCalibration {
     pub library_rt_axis: timsquery::RtAxis,
-    /// `None` when nothing is loaded, or the file holds no RT fit (an m/z-only
-    /// calibration).
-    pub calibration_state: Option<CalibrationState>,
+    /// `None` when nothing is loaded, or the search had no curve.
+    pub rt_curve: Option<RtCurve>,
 }
 
 impl Default for ViewerCalibration {
     fn default() -> Self {
         Self {
             library_rt_axis: timsquery::RtAxis::Unspecified,
-            calibration_state: None,
+            rt_curve: None,
         }
     }
 }
 
 impl ViewerCalibration {
-    /// Reconstruct from a persisted snapshot (app state restore).
-    pub fn from_snapshot(
-        snapshot: Option<calibrt::CalibrationSnapshot>,
-        axis: Option<timsquery::RtAxis>,
-    ) -> Self {
-        let (Some(snapshot), Some(axis)) = (snapshot, axis) else {
-            return Self::default();
-        };
-        match CalibrationState::from_snapshot(&snapshot) {
-            Ok(state) => Self {
-                library_rt_axis: axis,
-                calibration_state: Some(state),
-            },
-            Err(error) => {
-                tracing::warn!("Dropping the saved calibration: it does not rebuild: {error:?}");
-                Self::default()
-            }
-        }
-    }
-
-    /// The fitted state's snapshot, for the session store. `None` without
-    /// calibrant points: there is nothing to restore.
-    pub fn snapshot_for_persistence(&self) -> Option<calibrt::CalibrationSnapshot> {
-        let state = self.calibration_state.as_ref()?;
-        if state.fit_points().is_empty() {
-            return None;
-        }
-        Some(state.snapshot())
-    }
-
-    /// Acquisition seconds for `library_rt` on `axis`, or `None` without a
-    /// fitted curve on that axis. Out-of-range library RT extrapolates.
+    /// Acquisition seconds for `library_rt` on `axis`, or `None` without a curve
+    /// on that axis. Past the curve's ends it extrapolates.
     pub fn project(&self, library_rt: f32, axis: &timsquery::RtAxis) -> Option<f64> {
         if &self.library_rt_axis != axis {
             return None;
         }
-        let curve = self.calibration_state.as_ref()?.curve()?;
-        match curve.predict(LibraryRT(f64::from(library_rt))) {
-            Ok(seconds) => Some(seconds.0),
-            Err(calibrt::CalibRtError::OutOfBounds(seconds)) => Some(seconds),
-            Err(_) => None,
-        }
+        let window = match self
+            .rt_curve
+            .as_ref()?
+            .window(LibraryRT(f64::from(library_rt)))
+        {
+            Ok(window) => window,
+            Err(outside) => outside.window,
+        };
+        Some(window.center_seconds)
     }
 
     /// Load a saved calibration, returning the provenance warning if the file
@@ -83,13 +57,14 @@ impl ViewerCalibration {
     ) -> Result<Option<String>, String> {
         let (saved, warning) =
             SavedCalibration::read(path, raw_rt_range).map_err(|error| error.to_string())?;
-        self.calibration_state = match CalibrationState::from_snapshot(saved.calibration()) {
-            Ok(state) => Some(state),
-            // An m/z-only calibration: no RT fit to rebuild.
-            Err(calibrt::CalibRtError::NoPoints) => None,
-            Err(error) => return Err(format!("calibration grid does not rebuild: {error:?}")),
+        self.rt_curve = match saved.rt.fit {
+            RtFit::Curve(curve) => Some(curve),
+            RtFit::WholeRun { reason } => {
+                tracing::warn!("The loaded calibration has no RT curve: {reason}");
+                None
+            }
         };
-        self.library_rt_axis = saved.library_rt_axis;
+        self.library_rt_axis = saved.library.rt_axis;
         Ok(warning)
     }
 
@@ -113,14 +88,9 @@ impl ViewerCalibration {
                 Err(e) => tracing::error!("Failed to load calibration: {}", e),
             }
         }
-        ui.label(match &self.calibration_state {
-            Some(state) if state.curve().is_some() => format!(
-                "RT curve on {} calibrants, library axis {}",
-                state.fit_points().len(),
-                self.library_rt_axis
-            ),
-            Some(_) => "Loaded calibration has no RT curve".to_owned(),
-            None => "No RT calibration loaded: library RT is not projected".to_owned(),
+        ui.label(match &self.rt_curve {
+            Some(_) => format!("RT curve loaded, library axis {}", self.library_rt_axis),
+            None => "No RT curve loaded: library RT is not projected".to_owned(),
         });
     }
 }
@@ -128,90 +98,57 @@ impl ViewerCalibration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use calibrt::ObservedRTSeconds;
-    use timsquery::Tolerance;
-    use timsseek::rt_calibration::{
-        CalibrationRecord,
-        CalibrationResult,
-    };
 
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("tbtk-viewer-{name}-{}.json", std::process::id()))
-    }
-
-    #[test]
-    fn loading_calibration_without_rt_fit_clears_previous_rt_fit() {
-        let mut grid = CalibrationState::deferred(10, 3).unwrap();
-        grid.refit(10, [(0.0, 30.0), (100.0, 180.0)].into_iter())
-            .unwrap();
-        assert!(grid.curve().is_some());
-        let mut viewer = ViewerCalibration {
-            library_rt_axis: timsquery::RtAxis::Unspecified,
-            calibration_state: Some(grid),
-        };
-        let calibration = CalibrationResult::fallback(
-            &Tolerance::default(),
-            &timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 600_000]),
-        )
-        .with_rt_axis(&timsquery::RtAxis::Absent);
-        let path = temp_path("no-rt-calibration");
-        calibration.save_json([0.0, 600.0], 2, &path).unwrap();
+    /// The parts of a search's file the viewer reads.
+    fn load(viewer: &mut ViewerCalibration, name: &str, axis: &timsquery::RtAxis, rt: &str) {
+        let path =
+            std::env::temp_dir().join(format!("tbtk-viewer-{name}-{}.json", std::process::id()));
+        let axis = serde_json::to_string(axis).unwrap();
+        let json = format!(
+            r#"{{"version": "v9", "run": {{"rt_range_seconds": [0.0, 600.0]}},
+                 "library": {{"n_entries": 2, "rt_axis": {axis}}}, "rt": {{"fit": {rt}}}}}"#
+        );
+        std::fs::write(&path, json).unwrap();
         let loaded = viewer.load_from_file(&path, None);
         std::fs::remove_file(&path).unwrap();
         loaded.unwrap();
-        assert!(viewer.calibration_state.is_none());
-        assert_eq!(viewer.library_rt_axis, timsquery::RtAxis::Absent);
-        assert_eq!(viewer.project(50.0, &timsquery::RtAxis::Absent), None);
     }
 
-    /// A search's file and a session restore both rebuild the written grid --
-    /// on its own bounds, not the points' -- and project library RT through it.
     #[test]
-    fn file_load_and_session_restore_rebuild_the_written_grid() {
-        let mut grid = CalibrationState::new(10, (-50.0, 150.0), (0.0, 300.0), 3).unwrap();
-        let points = (0..10).map(|i| {
-            let library = f64::from(i) * 10.0;
-            (
-                LibraryRT(library),
-                ObservedRTSeconds(30.0 + library * 1.5),
-                1.0,
-            )
-        });
-        grid.update(points).unwrap();
-        grid.fit();
-        let (snapshot, fit) = (grid.snapshot(), grid.saved_fit());
-        assert!(fit.is_some());
-        let axis = timsquery::RtAxis::Seconds;
+    fn library_rt_is_projected_with_the_loaded_curve_on_its_axis() {
+        let mut viewer = ViewerCalibration::default();
+        let seconds = timsquery::RtAxis::Seconds;
+        load(
+            &mut viewer,
+            "curve",
+            &seconds,
+            r#"{"kind": "curve", "library_rt": [0.0, 100.0], "center_seconds": [30.0, 180.0],
+                "half_width_seconds": [30.0, 30.0]}"#,
+        );
+        assert_eq!(viewer.project(50.0, &seconds), Some(105.0));
+        assert_eq!(viewer.project(120.0, &seconds), Some(210.0));
+        assert_eq!(viewer.project(50.0, &timsquery::RtAxis::Unspecified), None);
 
-        let path = temp_path("calibration-round-trip");
-        CalibrationRecord {
-            state: &grid,
-            rt_range_seconds: [0.0, 600.0],
-            library_rt_axis: &axis,
-            rt_tolerance_minutes: 1.0,
-            residuals: None,
-            mobility: None,
-            n_scored: 10,
-        }
-        .write(&path)
-        .unwrap();
-        let mut loaded = ViewerCalibration::default();
-        let result = loaded.load_from_file(&path, None);
-        std::fs::remove_file(&path).unwrap();
-        result.unwrap();
-        let rebuilt = loaded.calibration_state.as_ref().unwrap();
-        assert_eq!(rebuilt.snapshot(), snapshot);
-        assert_eq!(rebuilt.saved_fit(), fit);
+        // A search without a curve clears the previous one.
+        load(
+            &mut viewer,
+            "whole-run",
+            &timsquery::RtAxis::Absent,
+            r#"{"kind": "whole_run", "reason": "no_fit"}"#,
+        );
+        assert_eq!(viewer.rt_curve, None);
+        assert_eq!(viewer.library_rt_axis, timsquery::RtAxis::Absent);
+    }
 
-        let expected = grid.curve().unwrap().predict(LibraryRT(45.0)).unwrap().0;
-        assert_eq!(loaded.project(45.0, &axis), Some(expected));
-        assert_eq!(loaded.project(45.0, &timsquery::RtAxis::Unspecified), None);
-
-        let restored =
-            ViewerCalibration::from_snapshot(loaded.snapshot_for_persistence(), Some(axis.clone()));
-        let rebuilt = restored.calibration_state.as_ref().unwrap();
-        assert_eq!(rebuilt.snapshot(), snapshot);
-        assert_eq!(rebuilt.saved_fit(), fit);
-        assert_eq!(restored.project(45.0, &axis), Some(expected));
+    #[test]
+    fn a_session_restores_the_curve() {
+        let viewer = ViewerCalibration {
+            library_rt_axis: timsquery::RtAxis::Seconds,
+            rt_curve: Some(
+                RtCurve::new(vec![0.0, 100.0], vec![30.0, 180.0], vec![30.0, 30.0]).unwrap(),
+            ),
+        };
+        let stored = ron::to_string(&viewer).unwrap();
+        assert_eq!(ron::from_str::<ViewerCalibration>(&stored).unwrap(), viewer);
     }
 }
