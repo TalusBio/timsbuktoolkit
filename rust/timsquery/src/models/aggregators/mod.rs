@@ -96,9 +96,9 @@ mod tests {
         )
         .unwrap();
         let (small, large) = (target(1, 2), target(3, 40));
+        let mut collector = ChromatogramCollector::<_, f32>::with_capacity(LIMITS, 50);
         let query = ExtractionQuery::new(&small, near);
-        let mut collector =
-            ChromatogramCollector::<_, f32>::with_capacity(&query, &mapping, LIMITS, 50).unwrap();
+        collector.try_reset_with(&query, &mapping).unwrap();
         assert!(collector.num_cycles() < 50);
         let buffers = |c: &ChromatogramCollector<usize, f32>| {
             let row = |a: &crate::MzMajorIntensityArray<_, f32>| a.get_row_idx(0).unwrap().as_ptr();
@@ -122,10 +122,8 @@ mod tests {
     #[should_panic(expected = "41 fragments")]
     fn a_reset_with_more_fragments_than_the_limit_is_a_bug() {
         let mapping = cycles(5);
-        let (small, large) = (target(1, 2), target(3, 41));
-        let query = ExtractionQuery::new(&small, whole_run(&mapping));
-        let mut collector =
-            ChromatogramCollector::<_, f32>::with_capacity(&query, &mapping, LIMITS, 5).unwrap();
+        let large = target(3, 41);
+        let mut collector = ChromatogramCollector::<_, f32>::with_capacity(LIMITS, 5);
         let query = ExtractionQuery::new(&large, whole_run(&mapping));
         let _ = collector.try_reset_with(&query, &mapping);
     }
@@ -133,11 +131,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "50 cycles, max 5")]
     fn a_reset_with_more_cycles_than_the_limit_is_a_bug() {
-        let (short, long) = (cycles(5), cycles(50));
+        let long = cycles(50);
         let small = target(1, 2);
-        let query = ExtractionQuery::new(&small, whole_run(&short));
-        let mut collector =
-            ChromatogramCollector::<_, f32>::with_capacity(&query, &short, LIMITS, 5).unwrap();
+        let mut collector = ChromatogramCollector::<_, f32>::with_capacity(LIMITS, 5);
         let query = ExtractionQuery::new(&small, whole_run(&long));
         let _ = collector.try_reset_with(&query, &long);
     }
@@ -146,7 +142,7 @@ mod tests {
     fn a_reused_spectral_collector_keeps_its_buffers_up_to_its_limits() {
         let rt = whole_run(&cycles(5));
         let (small, large) = (target(1, 2), target(3, 40));
-        let mut slot: Option<SpectralCollector<usize, f32>> = None;
+        let mut collector = SpectralCollector::<usize, f32>::with_capacity(LIMITS);
         let buffers = |c: &SpectralCollector<usize, f32>| {
             let (_, value) = c.iter_fragments().next().unwrap();
             (
@@ -155,20 +151,18 @@ mod tests {
                 std::ptr::from_ref(value),
             )
         };
-        let query = ExtractionQuery::new(&small, rt);
-        let before = buffers(SpectralCollector::reuse(&mut slot, &query, LIMITS));
-        let query = ExtractionQuery::new(&large, rt);
-        let collector = SpectralCollector::reuse(&mut slot, &query, LIMITS);
+        collector.reset_with(&ExtractionQuery::new(&small, rt));
+        let before = buffers(&collector);
+        collector.reset_with(&ExtractionQuery::new(&large, rt));
         assert_eq!(collector.iter_fragments().count(), 40);
-        assert_eq!(buffers(collector), before);
+        assert_eq!(buffers(&collector), before);
     }
 
     #[test]
     #[should_panic(expected = "4 precursors")]
     fn a_spectral_reset_with_more_precursors_than_the_limit_is_a_bug() {
-        let rt = whole_run(&cycles(5));
-        let mut slot: Option<SpectralCollector<usize, f32>> = None;
-        SpectralCollector::reuse(&mut slot, &ExtractionQuery::new(&target(1, 2), rt), LIMITS);
-        SpectralCollector::reuse(&mut slot, &ExtractionQuery::new(&target(4, 2), rt), LIMITS);
+        let mut collector = SpectralCollector::<usize, f32>::with_capacity(LIMITS);
+        let large = target(4, 2);
+        collector.reset_with(&ExtractionQuery::new(&large, whole_run(&cycles(5))));
     }
 }

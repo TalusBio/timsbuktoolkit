@@ -22,6 +22,7 @@ use timscentroid::rt_mapping::{
 use timsquery::models::indexed_data::ProfiledSpectrum;
 use timsquery::{
     ExtractionQuery,
+    IonLimits,
     MzMobilityStatsCollector,
     ResolvedRt,
     SpectralCollector,
@@ -57,13 +58,13 @@ pub struct SpectralBlocks {
 }
 
 /// The collectors of [`measure_spectrum`], owned by a main worker and reused
-/// across candidates. Allocated on first use.
-#[derive(Debug, Default)]
+/// across candidates.
+#[derive(Debug)]
 pub struct SpectrumScratch {
     /// The spectral, then the refined pass.
-    refined: Option<SpectralCollector<IonAnnot, MzMobilityStatsCollector>>,
+    refined: SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
     /// The isotope pass; stale when the library disables fragment isotopes.
-    isotope: Option<SpectralCollector<IonAnnot, f32>>,
+    isotope: SpectralCollector<IonAnnot, f32>,
 }
 
 /// The spectral blocks of `query` in the at-apex window `rt`.
@@ -85,6 +86,14 @@ pub fn measure_spectrum<I: ScorerQueriable>(
 }
 
 impl SpectrumScratch {
+    /// Collectors for queries of up to `limits` ions.
+    pub fn new(limits: IonLimits) -> Self {
+        Self {
+            refined: SpectralCollector::with_capacity(limits),
+            isotope: SpectralCollector::with_capacity(limits),
+        }
+    }
+
     /// Measure the ordinary spectrum and, on a sweep, collect transmission
     /// using the primary tolerance. The pick is relative to the extraction.
     pub(crate) fn measure_at_apex(
@@ -137,8 +146,8 @@ impl SpectrumScratch {
     ) -> R {
         let (center, peak) = bounds.primary_peak(query);
         let spectral_query = ExtractionQuery::new(query, rt).with_mobility(center);
-        let limits = query.ion_limits();
-        let refined = SpectralCollector::reuse(&mut self.refined, &spectral_query, limits);
+        let Self { refined, isotope } = self;
+        refined.reset_with(&spectral_query);
         let result = primary(refined, &peak);
         let mobility = recentering_mobility(refined);
         let refined_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
@@ -147,7 +156,7 @@ impl SpectrumScratch {
         if !isotopes_enabled(query) {
             return result;
         }
-        let isotope = SpectralCollector::reuse(&mut self.isotope, &refined_query, limits);
+        isotope.reset_with(&refined_query);
         crate::utils::elution_group_ops::shift_fragment_isotopes(isotope, 1);
         index.add_query(isotope, bounds.refined());
         result
@@ -155,16 +164,9 @@ impl SpectrumScratch {
 
     /// The blocks of the last [`Self::requery`] of `query`. Fragment isotopes
     /// disabled: the isotope score and log difference are NaN.
-    ///
-    /// # Panics
-    /// Before any [`Self::requery`].
     fn blocks(&self, query: &RefQuery<'_>) -> SpectralBlocks {
-        let refined = self.refined.as_ref().expect("requeried");
-        let isotope = if isotopes_enabled(query) {
-            Some(self.isotope.as_ref().expect("requeried with isotopes"))
-        } else {
-            None
-        };
+        let Self { refined, isotope } = self;
+        let isotope = isotopes_enabled(query).then_some(isotope);
         let offsets = MzMobilityOffsets::new(refined, f64::from(query.mobility_ook0()));
         SpectralBlocks {
             mobility: Mobility::compute(&offsets),
@@ -330,7 +332,8 @@ mod tests {
         };
         let bounds = QueryBounds::whole_run(measured, &tolerance, cycles);
         let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
-        measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default())
+        let mut scratch = SpectrumScratch::new(library.ion_limits());
+        measure_spectrum(&index, &query, rt, &bounds, &mut scratch)
     }
 
     #[test]
@@ -345,7 +348,8 @@ mod tests {
         assert!((f64::from(center) - DROPPED.0).abs() < 1e-5);
         assert_eq!(peak.mobility, MobilityTolerance::Absolute((0.001, 0.001)));
         let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
-        let blocks = measure_spectrum(&index, &query, rt, &bounds, &mut SpectrumScratch::default());
+        let mut scratch = SpectrumScratch::new(library.ion_limits());
+        let blocks = measure_spectrum(&index, &query, rt, &bounds, &mut scratch);
         assert_eq!(
             blocks.secondary_lazy.ms2_lazyscore,
             single_lazyscore([DROPPED.1; 2])

@@ -13,6 +13,7 @@ use timsquery::{
     ChromatogramCollector,
     ExtractionQuery,
     IonAnnot,
+    IonLimits,
     KeyLike,
     PeakTolerance,
     QueriableData,
@@ -43,12 +44,8 @@ fn classify_post_add_query<T: KeyLike>(
 /// Extract directly from a validated library query, reusing collector and
 /// expected-intensity buffers. Reference values are copied only into the
 /// extraction's mutable buffers, where zero-signal and top-N filtering occur.
-///
-/// On first call the `scratch` slot is `None` and a fresh `Extraction` is
-/// allocated for the largest entry of the library and a whole-run window.
-/// Subsequent calls reset the existing one in place.
 pub fn build_extraction_into<I>(
-    scratch: &mut Option<Extraction<IonAnnot>>,
+    extraction: &mut Extraction<IonAnnot>,
     query: &ExtractionQuery<'_, RefQuery<'_>>,
     index: &I,
     tolerance: &PeakTolerance,
@@ -56,40 +53,29 @@ pub fn build_extraction_into<I>(
 where
     I: QueriableData<ChromatogramCollector<IonAnnot, f32>> + MappableRTCycles,
 {
-    let cycle_mapping = index.ms1_cycle_mapping();
+    extraction
+        .chromatograms
+        .try_reset_with(query, index.ms1_cycle_mapping())
+        .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
+    refill_expected(extraction, query.source());
+    index.add_query(&mut extraction.chromatograms, tolerance);
 
-    match scratch {
-        Some(extr) => {
-            extr.chromatograms
-                .try_reset_with(query, cycle_mapping)
-                .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
-        }
-        None => {
-            let agg = ChromatogramCollector::with_capacity(
-                query,
-                cycle_mapping,
-                query.source().ion_limits(),
-                cycle_mapping.len(),
-            )
-            .map_err(|_| SkipReason::RetentionTimeOutOfBounds)?;
-            *scratch = Some(Extraction {
-                expected_intensities: ExpectedIntensities::default(),
-                chromatograms: agg,
-            });
-        }
-    }
+    classify_post_add_query(&extraction.chromatograms)?;
 
-    let extr = scratch
-        .as_mut()
-        .expect("extraction set by build_extraction_into");
-    refill_expected(extr, query.source());
-    index.add_query(&mut extr.chromatograms, tolerance);
-
-    classify_post_add_query(&extr.chromatograms)?;
-
-    prune(extr);
+    prune(extraction);
 
     Ok(())
+}
+
+impl<T: KeyLike + Default> Extraction<T> {
+    /// An empty extraction with room for any query of up to `limits` ions and
+    /// `max_cycles` cycles.
+    pub fn with_capacity(limits: IonLimits, max_cycles: usize) -> Self {
+        Self {
+            expected_intensities: ExpectedIntensities::default(),
+            chromatograms: ChromatogramCollector::with_capacity(limits, max_cycles),
+        }
+    }
 }
 
 /// Prunes an extraction in place before tracing: drops ions with no positive
@@ -355,7 +341,7 @@ mod tests {
 
         let index = TestIndex(CycleToRTMapping::new(vec![0, 20]));
         let tolerance = Tolerance::default();
-        let mut slot = None;
+        let mut extraction = Extraction::with_capacity(lib.ion_limits(), 2);
         let mut allocation = None;
         for query in lib.iter() {
             // Twice per query: the second extraction reuses the first one's buffers.
@@ -390,13 +376,13 @@ mod tests {
                     &tolerance.peak_tolerance(),
                 );
                 build_extraction_into(
-                    &mut slot,
+                    &mut extraction,
                     &direct_query,
                     &index,
                     &tolerance.peak_tolerance(),
                 )
                 .unwrap();
-                let actual = slot.as_ref().unwrap();
+                let actual = &extraction;
                 assert_eq!(
                     actual.expected_intensities.fragment_intensities,
                     baseline.expected_intensities.fragment_intensities
@@ -416,7 +402,7 @@ mod tests {
                 allocation = Some(ptr);
             }
             build_extraction_into(
-                &mut slot,
+                &mut extraction,
                 &ExtractionQuery::new(
                     &query,
                     timsquery::ResolvedRt::from_mapping(
@@ -430,10 +416,7 @@ mod tests {
                 &tolerance.peak_tolerance(),
             )
             .unwrap();
-            assert_eq!(
-                slot.as_ref().unwrap().chromatograms.rt.center().unwrap().0,
-                0.01
-            );
+            assert_eq!(extraction.chromatograms.rt.center().unwrap().0, 0.01);
             assert_eq!(
                 timsquery::Target::library_rt(&query).unwrap().0,
                 0.0,

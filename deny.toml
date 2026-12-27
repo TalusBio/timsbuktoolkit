@@ -116,6 +116,11 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant unmaintained; no fixed version, reached via eframe -> accesskit" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive unmaintained; no fixed version, reached via eframe -> accesskit" },
 
+  # Fixed in zbus 6.9, but even the newest accesskit requires zbus 5. Only Linux
+  # builds of the viewer and apex_sim use it: a malformed message can cut them
+  # off from the desktop bus.
+  { id = "RUSTSEC-2026-0724", reason = "zbus < 6.9 stops reading at an unknown header field; blocked on eframe -> accesskit and rfd -> ashpd" },
+
   # Blocked on timsrust-core: its filemanager pins rusqlite 0.35 (bundled SQLite
   # via libsqlite3-sys 0.33) and parquet 57 (thrift 0.17). libsqlite3-sys declares
   # `links = "sqlite3"`, so the workspace cannot move to the fixed 0.39 alone.
