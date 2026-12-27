@@ -424,12 +424,12 @@ mod tests {
         (0..2700).map(point).collect()
     }
 
-    /// Both runs have a plateau far from the end: in the first the spread stands
-    /// still, in the second the likelihood nearly does too.
+    /// Both runs cross plateaus far from the end. In the first the spread stands
+    /// still while the likelihood moves; in the second both barely move.
     #[test]
     fn weak_runs_are_fitted_past_their_plateaus() {
         let smoother = Smoother::new(100, 30).unwrap();
-        for (real, seed) in [(300, 107), (200, 241)] {
+        for (real, seed) in [(300, 8), (200, 241)] {
             let points = weak_run(real, seed);
             let paths = smoother.paths(&points);
             let axis = NodeAxis::spanning(&paths).unwrap();
