@@ -5,10 +5,13 @@ use std::hash::{
     Hasher,
 };
 use std::path::Path;
-use timsquery::IonAnnot;
 use timsquery::serde::{
     TargetTable,
     read_targets_with as read_timsquery_library,
+};
+use timsquery::{
+    IonAnnot,
+    IonLimits,
 };
 
 use crate::errors::TargetReadingError;
@@ -38,6 +41,8 @@ pub struct ReferenceLibrary {
     /// Parallel to `geom.frag_labels` / `geom.frag_mzs`; same `frag_off` ranges.
     frag_intens: Vec<f32>,
     plan: plan::ScoringPlan,
+    /// Of the largest entry.
+    ion_limits: IonLimits,
     /// Original opaque labels; aligned with packed extraction keys when present.
     opaque_labels: Option<Vec<std::sync::Arc<str>>>,
 }
@@ -70,6 +75,12 @@ impl ReferenceLibrary {
     /// Reference intensities in the geometry's fragment order.
     pub fn fragment_intensities(&self) -> &[f32] {
         &self.frag_intens
+    }
+
+    /// The ions of the largest entry: the room a collector needs to be reused
+    /// for any of them.
+    pub fn ion_limits(&self) -> IonLimits {
+        self.ion_limits
     }
 
     pub fn len(&self) -> usize {
@@ -167,6 +178,10 @@ impl ReferenceLibrary {
                         ),
                     });
                 }
+                let mut ion_limits = IonLimits {
+                    precursors: usize::from(n_isotopes),
+                    fragments: 0,
+                };
                 let mut seen = HashSet::new();
                 for (row_index, row) in geom.rows().enumerate() {
                     let labels = geom.frag_labels(row);
@@ -179,6 +194,7 @@ impl ReferenceLibrary {
                             ),
                         });
                     }
+                    ion_limits.fragments = ion_limits.fragments.max(labels.len());
                     seen.clear();
                     for &label in labels {
                         if !seen.insert(label) {
@@ -212,6 +228,7 @@ impl ReferenceLibrary {
                     geom,
                     frag_intens,
                     plan,
+                    ion_limits,
                     opaque_labels: None,
                 })
             }
@@ -282,6 +299,11 @@ impl<'a> RefQuery<'a> {
             lib,
             geom: Query::new(&lib.geom, flat),
         }
+    }
+
+    /// See [`ReferenceLibrary::ion_limits`].
+    pub fn ion_limits(&self) -> IonLimits {
+        self.lib.ion_limits
     }
 
     pub fn scoring_plan(&self) -> &plan::ScoringPlan {
@@ -608,6 +630,7 @@ impl alloc_track::HeapSize for ReferenceLibrary {
             frag_intens,
             // Per-column decisions: a few KiB.
             plan: _,
+            ion_limits: _,
             opaque_labels,
         } = self;
         // A label shared between entries is counted once per entry.
@@ -663,6 +686,34 @@ mod tests {
             frag_intens: Some(vec![1.0, 0.5]),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn the_ion_limits_are_those_of_the_largest_entry() {
+        let mut caps = TargetCapabilities::default_diann();
+        caps.isotopes = IsotopeStrategy::FromComposition { n_isotopes: 2 };
+        let mut geom = TargetColumnsBuilder::with_capabilities(caps);
+        let frags: Vec<_> = ["y3", "y4", "y5", "y6"]
+            .map(|label| (IonAnnot::try_from(label).unwrap(), 300.0))
+            .into();
+        for n in [2, 4, 1] {
+            geom.push_row(Row {
+                precursor_mz: 900.4,
+                charge: 2,
+                frags: &frags[..n],
+                ..Default::default()
+            });
+        }
+        let library = ReferenceLibrary::try_from(TargetTable::Mzpaf {
+            geom: geom.seal(crate::models::DecoyPolicy::Never).unwrap(),
+            frag_intens: Some(vec![1.0; 7]),
+        })
+        .unwrap();
+        let expected = IonLimits {
+            precursors: 2,
+            fragments: 4,
+        };
+        assert_eq!(library.ion_limits(), expected);
     }
 
     fn validation_arena(labels: &[&str], intensity_count: usize, n_isotopes: u8) -> TargetTable {

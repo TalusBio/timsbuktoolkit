@@ -26,7 +26,6 @@ use tracing::{
 use crate::ScorerQueriable;
 use crate::data_sources::reference_library::{
     MAX_FRAGMENTS,
-    MAX_PRECURSORS,
     ReferenceLibrary,
 };
 use crate::scoring::timings::TimedStep;
@@ -53,11 +52,10 @@ pub(super) fn measure_ms2_intensity_per_count<I: ScorerQueriable>(
     assert!((1..=mapping.len()).contains(&max_cycles));
 
     let first_item = library.item_at(first_row);
-    let mut chromatograms = ChromatogramCollector::<IonAnnot, f32>::new_with_capacity(
+    let mut chromatograms = ChromatogramCollector::<IonAnnot, f32>::with_capacity(
         &ExtractionQuery::new(&first_item, windows[0].rt),
         mapping,
-        MAX_PRECURSORS,
-        MAX_FRAGMENTS,
+        library.ion_limits(),
         max_cycles,
     )
     .expect("validated calibrant geometry");
@@ -68,7 +66,6 @@ pub(super) fn measure_ms2_intensity_per_count<I: ScorerQueriable>(
         chromatograms
             .try_reset_with(&query, mapping)
             .expect("validated calibrant geometry");
-        assert!(chromatograms.num_cycles() <= max_cycles);
         index.add_query(&mut chromatograms, tolerance);
         let apex_local = window
             .apex_cycle

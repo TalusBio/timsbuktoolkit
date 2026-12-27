@@ -8,6 +8,7 @@ pub use tinyvec;
 pub use crate::models::Tolerance;
 pub use crate::models::aggregators::{
     ChromatogramCollector,
+    IonLimits,
     MzMobilityStatsCollector,
     PointIntensityAggregator,
     SpectralCollector,

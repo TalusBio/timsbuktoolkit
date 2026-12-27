@@ -335,6 +335,10 @@ pub fn build(params: &SimParams) -> SimData {
     let rt_range_ms =
         TupleRange::try_new(map(0), map(n - 1)).expect("start < end for positive period");
 
+    let limits = timsquery::IonLimits {
+        precursors: precursors.num_ions(),
+        fragments: fragments.num_ions(),
+    };
     let chromatograms = ChromatogramCollector::<String, f32> {
         mobility_ook0: 1.0,
         rt: timsquery::ResolvedRt::resolve(
@@ -354,6 +358,8 @@ pub fn build(params: &SimParams) -> SimData {
         n_precursor_peaks_added: n_prec_peaks,
         n_fragment_peaks_added: n_frag_peaks,
         n_quad_windows_matched: 1,
+        limits,
+        max_cycles: n,
     };
 
     let mut extraction = Extraction {

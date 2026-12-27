@@ -4,6 +4,7 @@ use crate::{
 };
 use serde::Serialize;
 
+use super::IonLimits;
 use crate::errors::DataProcessingError;
 use crate::models::base::{
     Array2D,
@@ -55,18 +56,24 @@ pub struct ChromatogramCollector<T: KeyLike, V: ArrayElement + ValueLike> {
     /// Isolation window groups matched since reset. Each matching group
     /// counts once, even when none of the queried fragments have peaks.
     pub n_quad_windows_matched: u32,
+
+    /// The largest query the buffers were allocated for.
+    #[serde(skip)]
+    pub limits: IonLimits,
+    #[serde(skip)]
+    pub max_cycles: usize,
 }
 
 impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
-    /// Initialize a reusable collector with storage for the largest query.
+    /// A collector for `query`, with room for any query of up to `limits` ions
+    /// and `max_cycles` cycles.
     ///
     /// # Panics
-    /// Panics if the initial query exceeds the reserved row or cycle bounds.
-    pub fn new_with_capacity(
+    /// When `query` is larger than that.
+    pub fn with_capacity(
         query: &ExtractionQuery<'_, impl Target<Label = T>>,
         ref_rt_ms: &CycleToRTMapping<MS1CycleIndex>,
-        max_precursors: usize,
-        max_fragments: usize,
+        limits: IonLimits,
         max_cycles: usize,
     ) -> Result<Self, DataProcessingError> {
         let mut collector = Self {
@@ -75,62 +82,38 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
             precursors: MzMajorIntensityArray {
-                arr: Array2D::with_capacity(max_cycles, max_precursors),
-                mz_order: Vec::with_capacity(max_precursors),
+                arr: Array2D::with_capacity(max_cycles, limits.precursors),
+                mz_order: Vec::with_capacity(limits.precursors),
                 cycle_offset: 0,
             },
             fragments: MzMajorIntensityArray {
-                arr: Array2D::with_capacity(max_cycles, max_fragments),
-                mz_order: Vec::with_capacity(max_fragments),
+                arr: Array2D::with_capacity(max_cycles, limits.fragments),
+                mz_order: Vec::with_capacity(limits.fragments),
                 cycle_offset: 0,
             },
             n_precursor_peaks_added: 0,
             n_fragment_peaks_added: 0,
             n_quad_windows_matched: 0,
+            limits,
+            max_cycles,
         };
-        assert!(query.source().precursor_count() <= max_precursors);
-        assert!(query.source().fragment_count() <= max_fragments);
-        let (_, num_cycles) = Self::query_cycles(query.rt(), ref_rt_ms);
-        assert!(num_cycles <= max_cycles);
         collector.try_reset_with(query, ref_rt_ms)?;
         Ok(collector)
     }
 
+    /// A collector for `query` alone, with no room for a larger one.
     pub fn new(
         query: &ExtractionQuery<'_, impl Target<Label = T>>,
         ref_rt_ms: &CycleToRTMapping<MS1CycleIndex>,
     ) -> Result<Self, DataProcessingError> {
-        let eg = query.source();
-        let (start, num_cycles) = Self::query_cycles(query.rt(), ref_rt_ms);
-
-        let precursor_order: Vec<_> = eg.iter_precursors().collect();
-        let fragment_order: Vec<_> = eg
-            .iter_fragments_refs()
-            .map(|(k, v)| (k.clone(), v))
-            .collect();
-        if precursor_order.is_empty() && fragment_order.is_empty() {
-            return Err(DataProcessingError::ExpectedNonEmptyData);
-        }
-        if num_cycles == 0 {
-            return Err(DataProcessingError::ExpectedNonEmptyData);
-        }
-
-        let precursors = MzMajorIntensityArray::try_new_empty(precursor_order, num_cycles, start)
-            .expect("Already checked non-empty");
-        let fragments = MzMajorIntensityArray::try_new_empty(fragment_order, num_cycles, start)?;
-        Ok(Self {
-            mobility_ook0: query.mobility_center(),
-            rt: query.rt(),
-            precursor_mono_mz: eg.mono_precursor_mz(),
-            precursor_charge: eg.precursor_charge(),
-            precursors,
-            fragments,
-            n_precursor_peaks_added: 0,
-            n_fragment_peaks_added: 0,
-            n_quad_windows_matched: 0,
-        })
+        let (_, num_cycles) = Self::query_cycles(query.rt(), ref_rt_ms);
+        Self::with_capacity(query, ref_rt_ms, IonLimits::of(query.source()), num_cycles)
     }
 
+    /// Replaces the query and clears what was collected, in the same buffers.
+    ///
+    /// # Panics
+    /// When `query` is larger than the collector was made for.
     pub fn try_reset_with(
         &mut self,
         query: &ExtractionQuery<'_, impl Target<Label = T>>,
@@ -138,6 +121,12 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
     ) -> Result<(), DataProcessingError> {
         let eg = query.source();
         let (start, num_cycles) = Self::query_cycles(query.rt(), ref_rt_ms);
+        self.limits.assert_holds(eg);
+        assert!(
+            num_cycles <= self.max_cycles,
+            "{num_cycles} cycles, max {}",
+            self.max_cycles
+        );
 
         if eg.precursor_count() == 0 && eg.fragment_count() == 0 {
             return Err(DataProcessingError::ExpectedNonEmptyData);

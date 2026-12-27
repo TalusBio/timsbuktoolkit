@@ -137,10 +137,8 @@ impl SpectrumScratch {
     ) -> R {
         let (center, peak) = bounds.primary_peak(query);
         let spectral_query = ExtractionQuery::new(query, rt).with_mobility(center);
-        let refined = self
-            .refined
-            .get_or_insert_with(|| SpectralCollector::new(&spectral_query));
-        refined.reset_with(&spectral_query);
+        let limits = query.ion_limits();
+        let refined = SpectralCollector::reuse(&mut self.refined, &spectral_query, limits);
         let result = primary(refined, &peak);
         let mobility = recentering_mobility(refined);
         let refined_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
@@ -149,10 +147,7 @@ impl SpectrumScratch {
         if !isotopes_enabled(query) {
             return result;
         }
-        let isotope = self
-            .isotope
-            .get_or_insert_with(|| SpectralCollector::new(&refined_query));
-        isotope.reset_with(&refined_query);
+        let isotope = SpectralCollector::reuse(&mut self.isotope, &refined_query, limits);
         crate::utils::elution_group_ops::shift_fragment_isotopes(isotope, 1);
         index.add_query(isotope, bounds.refined());
         result

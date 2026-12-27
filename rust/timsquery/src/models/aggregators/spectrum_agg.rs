@@ -8,6 +8,7 @@ use timscentroid::indexing::IndexedPeak;
 use timscentroid::rt_mapping::RTIndex;
 use tinyvec::TinyVec;
 
+use super::IonLimits;
 use crate::traits::Target;
 use crate::traits::queriable_data::{
     HasQueryData,
@@ -48,28 +49,59 @@ pub struct SpectralCollector<T: KeyLike, V: Default + ValueLike> {
     pub fragment_mzs: TinyVec<[f64; SPEC_INLINE_CAP]>,
     precursors: Vec<V>,
     fragments: Vec<V>,
+    #[serde(skip)]
+    limits: IonLimits,
 }
 
 impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
-    pub fn new(query: &ExtractionQuery<'_, impl Target<Label = T>>) -> Self {
+    /// A collector for `query`, with room for any query of up to `limits` ions.
+    ///
+    /// # Panics
+    /// When `query` is larger than that.
+    pub fn with_capacity(
+        query: &ExtractionQuery<'_, impl Target<Label = T>>,
+        limits: IonLimits,
+    ) -> Self {
         let mut out = Self {
             mobility_ook0: 0.0,
             rt: query.rt(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
-            precursor_labels: TinyVec::new(),
-            precursor_mzs: TinyVec::new(),
-            fragment_labels: TinyVec::new(),
-            fragment_mzs: TinyVec::new(),
-            precursors: Vec::new(),
-            fragments: Vec::new(),
+            precursor_labels: TinyVec::with_capacity(limits.precursors),
+            precursor_mzs: TinyVec::with_capacity(limits.precursors),
+            fragment_labels: TinyVec::with_capacity(limits.fragments),
+            fragment_mzs: TinyVec::with_capacity(limits.fragments),
+            precursors: Vec::with_capacity(limits.precursors),
+            fragments: Vec::with_capacity(limits.fragments),
+            limits,
         };
         out.reset_with(query);
         out
     }
 
+    /// A collector for `query` alone, with no room for a larger one.
+    pub fn new(query: &ExtractionQuery<'_, impl Target<Label = T>>) -> Self {
+        Self::with_capacity(query, IonLimits::of(query.source()))
+    }
+
+    /// The collector in `slot`, reset with `query`; made for `limits` on first use.
+    pub fn reuse<'s>(
+        slot: &'s mut Option<Self>,
+        query: &ExtractionQuery<'_, impl Target<Label = T>>,
+        limits: IonLimits,
+    ) -> &'s mut Self {
+        let collector = slot.get_or_insert_with(|| Self::with_capacity(query, limits));
+        collector.reset_with(query);
+        collector
+    }
+
+    /// Replaces the query and clears what was collected, in the same buffers.
+    ///
+    /// # Panics
+    /// When `query` is larger than the collector was made for.
     pub fn reset_with(&mut self, query: &ExtractionQuery<'_, impl Target<Label = T>>) {
         let eg = query.source();
+        self.limits.assert_holds(eg);
         self.mobility_ook0 = query.mobility_center();
         self.rt = query.rt();
         self.precursor_mono_mz = eg.mono_precursor_mz();
