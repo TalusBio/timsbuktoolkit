@@ -150,8 +150,7 @@ half_width_seconds, ridge_weight, column_weight}` per measured path cell, and
 ridge; Phase 2 also drops those the RT fit finds more likely noise).
 `windows` holds the RT windows the search used, as columns with one entry per
 `path` node: `{library_rt, center_seconds, half_width_seconds}`, before clipping
-to the acquisition; it is `null` from a writer that does not search. Read these
-instead of deriving a window from `ridge`, which lacks the minimum width.
+to the acquisition. Read these instead of deriving a window from `ridge`, which lacks the minimum width.
 Straight lines between nodes follow the search closely; past the first and last
 node the center keeps the end slope and the half-width stays constant. When the state holds no curve (for example
 fewer than two usable points), `fit` is `{"status": "no_curve"}`. Explicit

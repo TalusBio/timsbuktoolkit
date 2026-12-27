@@ -92,8 +92,7 @@ pub struct CalibrationRecord<'a> {
     /// The uniform RT tolerance a query falls back to where the grid measured
     /// no ridge.
     pub rt_tolerance_minutes: f32,
-    /// The RT windows the search used. `None` without a curve, and for a writer
-    /// that does not search.
+    /// The RT windows the search used. `None` without a curve.
     pub windows: Option<RtWindows>,
     /// What a search measured beyond the curve. `None` for a writer that
     /// measures no residuals -- zeros there would read as "measured, and tight".
