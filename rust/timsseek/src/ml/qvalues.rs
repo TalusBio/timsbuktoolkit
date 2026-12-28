@@ -14,9 +14,9 @@ use super::cv::{
     GBMConfig,
     GbmFoldModel,
     PrecomputedFeatures,
+    RawRows,
     RescoreFeatureStats,
     StreamingDataset,
-    fold_feature_stats,
 };
 use super::lda::{
     LdaConfig,
@@ -268,7 +268,7 @@ fn finalize(
 /// A cross-fit (leak-free) model over the canonical rescore fold partition.
 ///
 /// See `crossfit` for the partition contract.
-struct CrossFit<M: FoldModel> {
+struct CrossFit<M> {
     /// Held-out score per row, row-aligned with the input matrix.
     scores: Vec<f64>,
     /// The per-fold fitted models, indexed by fold. Always
@@ -280,16 +280,20 @@ struct CrossFit<M: FoldModel> {
     fold_rows: Vec<Vec<usize>>,
 }
 
-impl<M: FoldModel> CrossFit<M> {
+impl<M> CrossFit<M> {
     /// Per-fold sidecar stats, on the GBM path's shared implementation
-    /// ([`fold_feature_stats`]): for fold `f` the means / NaN ratios cover the
+    /// ([`FoldDataset::feature_stats`]): for fold `f` the means / NaN ratios cover the
     /// rows `models[f]` scored, and the importance is that model's own
     /// per-column measurement.
     ///
     /// `data` must be the dataset this was cross-fit over.
-    fn feature_stats<D: FoldDataset>(&self, data: &D) -> RescoreFeatureStats {
-        let models: Vec<Option<&M>> = self.models.iter().map(Some).collect();
-        fold_feature_stats(data, &self.fold_rows, &models)
+    fn feature_stats<D: FoldDataset>(&self, data: &D) -> RescoreFeatureStats
+    where
+        M: FoldModel<D>,
+    {
+        let importance: Vec<Option<Vec<f32>>> =
+            self.models.iter().map(|m| Some(m.importance())).collect();
+        data.feature_stats(&self.fold_rows, &importance)
     }
 }
 
@@ -307,7 +311,7 @@ impl<M: FoldModel> CrossFit<M> {
 /// Returns an error if any fold cannot fit or score all of its held-out rows.
 /// Callers therefore cannot accidentally consume a partially filled score
 /// column.
-fn crossfit<D: FoldDataset, M: FoldModel>(
+fn crossfit<D: FoldDataset, M: FoldModel<D>>(
     data: &D,
     cfg: &M::Config,
     what: &'static str,
@@ -378,7 +382,7 @@ where
 ///
 /// `N_RESCORE_FOLDS` fits instead of 1 is affordable precisely because the LDA
 /// is closed-form and cheap.
-fn crossfit_lda<D: FoldDataset>(data: &D) -> Result<CrossFit<LdaModel>, RescoreError> {
+fn crossfit_lda<D: RawRows>(data: &D) -> Result<CrossFit<LdaModel>, RescoreError> {
     crossfit::<D, LdaModel>(data, &LdaConfig::default(), "LDA")
 }
 
@@ -411,7 +415,7 @@ fn gbm(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt) ->
     let precomputed = PrecomputedFeatures::from_row_major(feat, plan.width(), responses);
 
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
+        CrossValidatedScorer::<ScoredCandidate, _, GbmFoldModel>::new_from_shuffled_with_precomputed(
             N_RESCORE_FOLDS,
             data,
             config,
@@ -550,7 +554,7 @@ fn hybrid(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt)
     let (precomputed, names) = hybrid_frame(plan, &data, responses, "lda_score", lda_score);
 
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
+        CrossValidatedScorer::<ScoredCandidate, _, GbmFoldModel>::new_from_shuffled_with_precomputed(
             N_RESCORE_FOLDS,
             data,
             config,
@@ -593,7 +597,7 @@ fn mlp(
     let write_row =
         |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_all_row(candidate, out);
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, MlpFoldModel>::new_from_shuffled_table(
+        CrossValidatedScorer::<ScoredCandidate, _, MlpFoldModel>::new_from_shuffled_table(
             N_MLP_FOLDS,
             data,
             config,
@@ -1561,14 +1565,15 @@ mod feature_tests {
         };
         for seed in [7u64, 13] {
             let fold_0_scores = |y: &[f64]| -> Vec<f64> {
-                let mut scorer = CrossValidatedScorer::<_, MlpFoldModel>::new_from_shuffled_table(
-                    N_MLP_FOLDS,
-                    test_rows(&feat, 2, y),
-                    mlp_test_cfg(seed),
-                    test_names(2),
-                    &write_test_row,
-                )
-                .unwrap();
+                let mut scorer =
+                    CrossValidatedScorer::<_, _, MlpFoldModel>::new_from_shuffled_table(
+                        N_MLP_FOLDS,
+                        test_rows(&feat, 2, y),
+                        mlp_test_cfg(seed),
+                        test_names(2),
+                        &write_test_row,
+                    )
+                    .unwrap();
                 scorer.fit().unwrap();
                 scorer
                     .get_scores()
@@ -1719,11 +1724,11 @@ mod feature_tests {
         ncols: usize,
     }
 
-    impl FoldModel for FoldSpy {
+    impl<D: FoldDataset> FoldModel<D> for FoldSpy {
         type Config = ();
         type Error = std::convert::Infallible;
 
-        fn fit<D: FoldDataset>(
+        fn fit(
             _cfg: &(),
             data: &D,
             _fold: usize,
@@ -1736,11 +1741,7 @@ mod feature_tests {
             })
         }
 
-        fn predict<D: FoldDataset>(
-            &self,
-            _data: &D,
-            rows: &[usize],
-        ) -> Result<Vec<f64>, std::convert::Infallible> {
+        fn predict(&self, _data: &D, rows: &[usize]) -> Result<Vec<f64>, std::convert::Infallible> {
             Ok(vec![0.0; rows.len()])
         }
 
@@ -1751,11 +1752,11 @@ mod feature_tests {
 
     struct ShortPredict;
 
-    impl FoldModel for ShortPredict {
+    impl<D: FoldDataset> FoldModel<D> for ShortPredict {
         type Config = ();
         type Error = std::convert::Infallible;
 
-        fn fit<D: FoldDataset>(
+        fn fit(
             _cfg: &(),
             _data: &D,
             _fold: usize,
@@ -1765,11 +1766,7 @@ mod feature_tests {
             Ok(Self)
         }
 
-        fn predict<D: FoldDataset>(
-            &self,
-            _data: &D,
-            rows: &[usize],
-        ) -> Result<Vec<f64>, Self::Error> {
+        fn predict(&self, _data: &D, rows: &[usize]) -> Result<Vec<f64>, Self::Error> {
             Ok(vec![0.0; rows.len().saturating_sub(1)])
         }
 
@@ -1814,7 +1811,7 @@ mod feature_tests {
         let (precomputed, names) =
             hybrid_frame(plan(), &data, responses, "spy_score", cf.scores.clone());
         let scorer =
-            CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
+            CrossValidatedScorer::<ScoredCandidate, _, GbmFoldModel>::new_from_shuffled_with_precomputed(
                 N_RESCORE_FOLDS,
                 data,
                 GBMConfig::default(),

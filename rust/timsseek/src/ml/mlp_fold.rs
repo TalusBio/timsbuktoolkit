@@ -11,6 +11,7 @@ use crate::ml::cv::{
     class_weight,
     split_stopping_carve,
 };
+use crate::ml::feature_table::FeatureTable;
 use crate::ml::mlp::{
     Adam,
     Mlp,
@@ -110,9 +111,9 @@ impl MlpFoldModel {
     }
 
     /// Member `member`'s own logits for `rows`, without averaging.
-    pub(crate) fn member_logits<D: FoldDataset>(
+    pub(crate) fn member_logits(
         &self,
-        data: &D,
+        data: &FeatureTable,
         rows: &[usize],
         member: usize,
     ) -> Vec<f64> {
@@ -182,16 +183,11 @@ fn batch_count(nrows: usize, batch_size: usize) -> usize {
     nrows.div_ceil(batch_size.max(1))
 }
 
-/// Copies `rows` into `x`. `scratch` is one row wide.
-fn gather<D: FoldDataset>(data: &D, rows: &[usize], scratch: &mut [f64], x: &mut Tensor) {
-    x.reshape(rows.len(), scratch.len());
+/// Copies `rows` into `x`.
+fn gather(data: &FeatureTable, rows: &[usize], x: &mut Tensor) {
+    x.reshape(rows.len(), data.column_names().len());
     for (at, &row) in rows.iter().enumerate() {
-        data.get_values(row, scratch);
-        for (out, &value) in x.row_mut(at).iter_mut().zip(&*scratch) {
-            #[allow(clippy::cast_possible_truncation)]
-            let value = value as f32;
-            *out = value;
-        }
+        x.row_mut(at).copy_from_slice(data.row(row));
     }
 }
 
@@ -200,12 +196,12 @@ fn gather<D: FoldDataset>(data: &D, rows: &[usize], scratch: &mut [f64], x: &mut
 /// Every member visits the same fixed chunks of these rows (chunk `c` is rows
 /// `c * batch_size..`), only in its own order. A chunk is copied into the
 /// member's batch when it is visited, so no fold holds a copy of its rows.
-struct FoldRows<'a, D> {
-    data: &'a D,
+struct FoldRows<'a> {
+    data: &'a FeatureTable,
     rows: &'a [usize],
 }
 
-impl<D: FoldDataset> FoldRows<'_, D> {
+impl FoldRows<'_> {
     /// Fill `batch` with each chunk in `chunk_order` and hand it to `consume`.
     fn visit_batches(
         &self,
@@ -216,12 +212,11 @@ impl<D: FoldDataset> FoldRows<'_, D> {
     ) {
         assert!(batch_size > 0);
         let nrows = self.rows.len();
-        let mut scratch = vec![0.0f64; self.data.column_names().len()];
         for &chunk in chunk_order {
             let start = chunk * batch_size;
             assert!(start < nrows, "chunk={chunk} nrows={nrows}");
             let rows = &self.rows[start..(start + batch_size).min(nrows)];
-            gather(self.data, rows, &mut scratch, &mut batch.x);
+            gather(self.data, rows, &mut batch.x);
             batch.y.clear();
             batch.w.clear();
             for &row in rows {
@@ -235,11 +230,11 @@ impl<D: FoldDataset> FoldRows<'_, D> {
 }
 
 /// The rows one fold's members fit and early-stop on: the same for every member.
-struct MemberRows<'a, D> {
+struct MemberRows<'a> {
     /// Rows the optimizer sees, in fixed chunks.
-    fit: FoldRows<'a, D>,
+    fit: FoldRows<'a>,
     /// Rows the stopping decision (or the trace) is measured on, if any.
-    validation: Option<FoldRows<'a, D>>,
+    validation: Option<FoldRows<'a>>,
 }
 
 /// Train member `member` of fold `fold` on `rows`.
@@ -247,9 +242,9 @@ struct MemberRows<'a, D> {
 /// Pure in its inputs: the net, the shuffle order and the optimizer state all
 /// come from [`MlpConfig::rng_for_member`], so a member trains to the same
 /// weights whichever thread runs it and whatever the other members do.
-fn fit_member<D: FoldDataset>(
+fn fit_member(
     cfg: &MlpConfig,
-    rows: &MemberRows<'_, D>,
+    rows: &MemberRows<'_>,
     fold: usize,
     member: usize,
     epoch_finished: &(dyn Fn() + Sync),
@@ -351,7 +346,7 @@ fn log_member_summary(summary: &MemberSummary, outcome: &TrainOutcome) {
     );
 }
 
-impl FoldModel for MlpFoldModel {
+impl FoldModel<FeatureTable> for MlpFoldModel {
     type Config = MlpConfig;
     type Error = MlpFoldError;
 
@@ -360,9 +355,9 @@ impl FoldModel for MlpFoldModel {
         (cfg.epochs * cfg.ensemble_size.get()) as u64
     }
 
-    fn fit<D: FoldDataset>(
+    fn fit(
         cfg: &MlpConfig,
-        data: &D,
+        data: &FeatureTable,
         fold: usize,
         train: &[usize],
         val: &[usize],
@@ -395,9 +390,9 @@ impl FoldModel for MlpFoldModel {
     /// still leak-free, but the folds would be correlated in a way nothing
     /// downstream would notice. The [`MlpConfig::ensemble_size`] members of one
     /// fold share every row slice; only their RNG differs.
-    fn fit_with_progress<D: FoldDataset>(
+    fn fit_with_progress(
         cfg: &MlpConfig,
-        data: &D,
+        data: &FeatureTable,
         fold: usize,
         train: &[usize],
         val: &[usize],
@@ -528,7 +523,7 @@ impl FoldModel for MlpFoldModel {
     /// [`MlpFoldError::NonFiniteScore`] -- see that variant for why the check lives
     /// here and not downstream. With several members the check runs on their
     /// mean, the score actually returned.
-    fn predict<D: FoldDataset>(&self, data: &D, rows: &[usize]) -> Result<Vec<f64>, MlpFoldError> {
+    fn predict(&self, data: &FeatureTable, rows: &[usize]) -> Result<Vec<f64>, MlpFoldError> {
         let got = data.column_names().len();
         if got != self.width {
             return Err(MlpFoldError::WidthMismatch {
@@ -587,9 +582,9 @@ impl MlpFoldModel {
     /// weights. The logits are then summed in member order as `f64` and divided
     /// by the member count: the same arithmetic as scoring the members one
     /// after another. The caller has already checked the column count.
-    fn mean_logits<D: FoldDataset>(
+    fn mean_logits(
         &self,
-        data: &D,
+        data: &FeatureTable,
         rows: &[usize],
         members: std::ops::Range<usize>,
     ) -> Vec<f64> {
@@ -629,18 +624,12 @@ impl MlpFoldModel {
 }
 
 /// `net`'s logit for each of `rows`, forwarded `batch_size` rows at a time.
-fn score_member<D: FoldDataset>(
-    net: &mut Mlp,
-    data: &D,
-    rows: &[usize],
-    batch_size: usize,
-) -> Vec<f32> {
+fn score_member(net: &mut Mlp, data: &FeatureTable, rows: &[usize], batch_size: usize) -> Vec<f32> {
     let width = data.column_names().len();
-    let mut scratch = vec![0.0f64; width];
     let mut batch = Tensor::new(batch_size, width);
     let mut logits = Vec::with_capacity(rows.len());
     for chunk in rows.chunks(batch_size) {
-        gather(data, chunk, &mut scratch, &mut batch);
+        gather(data, chunk, &mut batch);
         let out = net.forward(&batch);
         logits.extend((0..chunk.len()).map(|i| out.row(i)[0]));
     }
@@ -651,14 +640,10 @@ fn score_member<D: FoldDataset>(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::ml::cv::{
-        PrecomputedFeatures,
-        RowMajorDataset,
-    };
-    use crate::ml::feature_table::FeatureTable;
     use crate::ml::feature_table::test::{
         test_names,
         test_rows,
+        unscaled_table,
         write_test_row,
     };
     use rand::SeedableRng;
@@ -690,15 +675,6 @@ mod test {
     fn dataset(feat: Vec<f64>, ncols: usize, responses: Vec<f64>) -> FeatureTable {
         let rows = test_rows(&feat, ncols, &responses);
         FeatureTable::build(&rows, test_names(ncols), 2, &write_test_row).unwrap()
-    }
-
-    /// Columns as given, so that no row depends on another.
-    fn unscaled(feat: Vec<f64>, ncols: usize, responses: Vec<f64>) -> RowMajorDataset {
-        RowMajorDataset::new(
-            PrecomputedFeatures::from_row_major(feat, ncols, responses),
-            test_names(ncols),
-            2,
-        )
     }
 
     /// Chunk `c` is rows `c * batch_size..`, in the visit order, each with its
@@ -735,10 +711,8 @@ mod test {
         assert_eq!(seen_sizes, [2, 4, 4]);
         let source_order = [8usize, 9, 0, 1, 2, 3, 4, 5, 6, 7];
         let mut expected_x = Vec::new();
-        let mut raw = vec![0.0; 2];
         for i in source_order {
-            data.get_values(i, &mut raw);
-            expected_x.extend(raw.iter().map(|&value| value as f32));
+            expected_x.extend_from_slice(data.row(i));
         }
         let expected_bits: Vec<u32> = expected_x.iter().map(|v| v.to_bits()).collect();
         let seen_bits: Vec<u32> = seen_x.iter().map(|v| v.to_bits()).collect();
@@ -850,7 +824,7 @@ mod test {
                 feat.extend(extra.iter().map(|v| v * extra_scale + extra_shift));
                 let mut resp = y.clone();
                 resp.extend(extra_y);
-                unscaled(feat, 3, resp)
+                unscaled_table(&feat, 3, &resp)
             };
             let a = build(0.0, 1.0);
             let b = build(10.0, 3.0);
@@ -966,7 +940,8 @@ mod test {
         let model = MlpFoldModel::fit(&cfg(7), &data, 0, &train, &[]).unwrap();
         assert_eq!(model.importance().len(), 3);
 
-        let stats = data.feature_stats(&[Some(&model), None]);
+        let (even, odd) = split(300);
+        let stats = data.feature_stats(&[even, odd], &[Some(model.importance()), None]);
         assert!(stats[1].feature_importance.is_empty());
         let ranked = &stats[0].feature_importance;
         assert_eq!(ranked.len(), 5);

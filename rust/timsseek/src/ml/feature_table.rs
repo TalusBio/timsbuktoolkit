@@ -16,7 +16,6 @@ use crate::ml::cv::{
     FeatureLike,
     FeatureStat,
     FoldDataset,
-    FoldModel,
     FoldStats,
     RescoreFeatureStats,
     fold_index,
@@ -268,46 +267,10 @@ impl FeatureTable {
         self.fold_starts[fold_index(row, n_folds)] + row / n_folds
     }
 
-    fn row(&self, row: usize) -> &[f32] {
+    pub(crate) fn row(&self, row: usize) -> &[f32] {
         let width = self.columns.len();
         let start = self.slot(row) * width;
         &self.values[start..start + width]
-    }
-
-    /// Per fold, each feature's mean before scaling and its missing share over
-    /// the rows of that fold, and its weight in `models[fold]`. A dropped
-    /// feature weighs 0.
-    pub(crate) fn feature_stats<M: FoldModel>(&self, models: &[Option<&M>]) -> RescoreFeatureStats {
-        assert_eq!(models.len(), self.moments.len());
-        self.moments
-            .iter()
-            .zip(models)
-            .enumerate()
-            .map(|(fold, (moments, model))| {
-                let feature_stats = self
-                    .features
-                    .iter()
-                    .zip(moments)
-                    .filter(|(_, moments)| moments.rows() > 0)
-                    .map(|(name, moments)| FeatureStat {
-                        name: name.clone(),
-                        mean: if moments.observed > 0 {
-                            moments.mean as f32
-                        } else {
-                            f32::NAN
-                        },
-                        nan_ratio: moments.missing as f32 / moments.rows() as f32,
-                    })
-                    .collect();
-                FoldStats {
-                    fold: fold as u8,
-                    feature_stats,
-                    feature_importance: model.map_or_else(Vec::new, |model| {
-                        ranked_importance(&self.features, self.by_feature(&model.importance()))
-                    }),
-                }
-            })
-            .collect()
     }
 
     fn by_feature(&self, by_column: &[f32]) -> Vec<f32> {
@@ -364,14 +327,51 @@ impl FoldDataset for FeatureTable {
         fold_index(i, self.moments.len())
     }
 
-    fn get_values(&self, i: usize, out: &mut [f64]) {
-        for (out, &value) in out.iter_mut().zip(self.row(i)) {
-            *out = f64::from(value);
-        }
-    }
-
     fn is_decoy(&self, i: usize) -> bool {
         self.decoys[self.slot(i)]
+    }
+
+    /// The means are the ones before scaling. A dropped feature weighs 0.
+    fn feature_stats(
+        &self,
+        fold_rows: &[Vec<usize>],
+        importance: &[Option<Vec<f32>>],
+    ) -> RescoreFeatureStats {
+        assert_eq!(fold_rows.len(), self.moments.len());
+        assert_eq!(importance.len(), self.moments.len());
+        self.moments
+            .iter()
+            .zip(fold_rows)
+            .zip(importance)
+            .enumerate()
+            .map(|(fold, ((moments, rows), importance))| {
+                let feature_stats = self
+                    .features
+                    .iter()
+                    .zip(moments)
+                    .filter(|_| !rows.is_empty())
+                    .map(|(name, moments)| {
+                        assert_eq!(moments.rows(), rows.len() as u64, "fold {fold}");
+                        FeatureStat {
+                            name: name.clone(),
+                            mean: if moments.observed > 0 {
+                                moments.mean as f32
+                            } else {
+                                f32::NAN
+                            },
+                            nan_ratio: moments.missing as f32 / moments.rows() as f32,
+                        }
+                    })
+                    .collect();
+                FoldStats {
+                    fold: fold as u8,
+                    feature_stats,
+                    feature_importance: importance.as_ref().map_or_else(Vec::new, |weights| {
+                        ranked_importance(&self.features, &self.by_feature(weights))
+                    }),
+                }
+            })
+            .collect()
     }
 }
 
@@ -417,6 +417,20 @@ pub(crate) mod test {
                 score: 0.0,
             })
             .collect()
+    }
+
+    /// A table holding `feat` as given, so that no row depends on another.
+    pub(crate) fn unscaled_table(feat: &[f64], ncols: usize, y: &[f64]) -> FeatureTable {
+        let rows = test_rows(feat, ncols, y);
+        let mut table = FeatureTable::build(&rows, test_names(ncols), 2, &write_test_row).unwrap();
+        assert_eq!(table.columns.len(), ncols, "a feature was dropped");
+        for (row, raw) in feat.chunks_exact(ncols).enumerate() {
+            let start = table.slot(row) * ncols;
+            for (out, &value) in table.values[start..start + ncols].iter_mut().zip(raw) {
+                *out = value as f32;
+            }
+        }
+        table
     }
 
     fn table(feat: &[f64], ncols: usize, n_folds: usize) -> FeatureTable {
@@ -490,9 +504,11 @@ pub(crate) mod test {
             .map(|i| if i % 7 == 0 { f64::NAN } else { value(i) })
             .collect();
         let table = table(&feat, 1, 5);
-        let models: [Option<&crate::ml::mlp_fold::MlpFoldModel>; 5] = [None; 5];
-        for (fold, stats) in table.feature_stats(&models).iter().enumerate() {
-            let rows: Vec<usize> = (fold..nrows).step_by(5).collect();
+        let fold_rows: Vec<Vec<usize>> = (0..5)
+            .map(|fold| (fold..nrows).step_by(5).collect())
+            .collect();
+        let stats = table.feature_stats(&fold_rows, &[const { None }; 5]);
+        for (fold, (stats, rows)) in stats.iter().zip(&fold_rows).enumerate() {
             let seen: Vec<f64> = rows
                 .iter()
                 .map(|&i| feat[i])
