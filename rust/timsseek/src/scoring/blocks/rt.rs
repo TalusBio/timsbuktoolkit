@@ -10,7 +10,7 @@ pub struct Rt {
     #[feat(round, linear = false, optional)]
     pub calibrated_rt_seconds: f32,
     pub obs_rt_seconds: f32,
-    #[feat(raw, abs, linear = true, optional)]
+    #[feat(raw, abs, isna, linear = true)]
     pub calibrated_delta_rt: f32,
 }
 

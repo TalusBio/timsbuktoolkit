@@ -129,7 +129,7 @@ Rust source geometry exposes `LibraryRT<f32>` through `Target` and `OwnedTarget`
 window. `RtSelection::Centered(ObservedRTSeconds(...))` or `FullRun` resolves
 against the acquisition extent once. Collectors copy that window and reuse their
 geometry/intensity buffers; they retain no source borrow. Index queries accept
-`PeakTolerance` for m/z, mobility and quadrupole only. Isotope extraction shifts
+`PeakTolerance` for m/z and quadrupole only. Isotope extraction shifts
 collector buffers directly, without an owned target or library-axis clone.
 The viewer searches full-run without an RT fit, including libraries measured in
 seconds. Direct-query CLI restricted RT inputs explicitly mean acquisition

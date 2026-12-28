@@ -70,7 +70,7 @@ impl SpectrumOutput {
 
         SpectrumOutput {
             id: source_id.to_owned_id(),
-            mobility_ook0: agg.mobility_ook0,
+            mobility_ook0: agg.mobility.expected(),
             rt_seconds: agg.rt.center().map_or(f32::NAN, |r| r.0),
             precursor_mz: agg.precursor_mono_mz,
             fragment_mzs,
@@ -118,7 +118,8 @@ impl<T: KeyLike + Display> AggregatorContainer<T> {
                 };
                 let rt = timsquery::ResolvedRt::from_mapping(selection, &tolerance.rt, ref_rts)
                     .map_err(|e| CliError::DataProcessing(format!("{e:?}")))?;
-                Ok(timsquery::ExtractionQuery::new(q, rt))
+                let mobility = timsquery::ResolvedMobility::from_library(q, &tolerance.mobility);
+                Ok(timsquery::ExtractionQuery::new(q, rt, mobility))
             })
             .collect::<Result<Vec<_>, CliError>>()?;
         Ok(match aggregator {
@@ -317,6 +318,10 @@ mod tests {
                                 .unwrap(),
                             )
                             .unwrap(),
+                            timsquery::ResolvedMobility::from_library(
+                                q,
+                                &Tolerance::default().mobility,
+                            ),
                         ),
                         &cycles,
                     )

@@ -5,7 +5,7 @@ use timsseek_macros::ScoreBlock;
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ShadowScores {
     /// Cosine of predicted and residual fragment intensities at the apex.
-    #[feat(raw, optional)]
+    #[feat(raw, isna)]
     pub shadow_cosine: f32,
     /// Sum of residual matched intensity divided by the original matched sum.
     #[feat(raw, optional)]

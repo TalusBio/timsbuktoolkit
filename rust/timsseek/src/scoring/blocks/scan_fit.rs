@@ -6,7 +6,7 @@ use timsseek_macros::ScoreBlock;
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ScanFitScores {
     /// Fitted signal of the peptide over all fitted signal in its scans.
-    #[feat(raw, optional)]
+    #[feat(raw, isna)]
     pub scan_fit_share: f32,
     /// The same in the apex cycle.
     #[feat(raw, optional)]
@@ -24,10 +24,10 @@ pub struct ScanFitScores {
     #[feat(raw, optional)]
     pub scan_fit_scans: f32,
     /// Correlation of its coefficients with its MS1 signal.
-    #[feat(raw, optional)]
+    #[feat(raw, isna)]
     pub scan_fit_ms1_corr: f32,
     /// Cycles from the chosen apex to the largest coefficient.
-    #[feat(raw, optional)]
+    #[feat(raw, isna)]
     pub scan_fit_apex_shift: f32,
     /// Share of its matched intensity that another fitted peptide predicts.
     #[feat(raw, optional)]

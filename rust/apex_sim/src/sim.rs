@@ -340,7 +340,10 @@ pub fn build(params: &SimParams) -> SimData {
         fragments: fragments.num_ions(),
     };
     let chromatograms = ChromatogramCollector::<String, f32> {
-        mobility_ook0: 1.0,
+        mobility: timsquery::ResolvedMobility::resolve(
+            1.0,
+            &timsquery::models::tolerance::MobilityTolerance::Unrestricted,
+        ),
         rt: timsquery::ResolvedRt::resolve(
             timsquery::RtSelection::Centered(timsquery::ObservedRTSeconds(
                 (map((realized_apex as usize).min(n - 1)) as f32) / 1000.0,

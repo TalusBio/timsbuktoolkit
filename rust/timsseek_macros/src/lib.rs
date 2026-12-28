@@ -875,6 +875,10 @@ pub(crate) fn derive_score_block(input: DeriveInput) -> Result<TokenStream> {
 /// to propagate. Requesting an `isna` indicator also declares the field
 /// optional. Neither declaration allows infinities or invalid arithmetic.
 ///
+/// The network sees a missing value as the feature's mean, so something must
+/// tell the two apart. Fields that are always missing together need one `isna`
+/// between them: put it on the first, and `optional` on the rest.
+///
 /// ## Lanes
 ///
 /// `linear = true` is the **default**: a plain `#[feat(raw)]` field goes to the

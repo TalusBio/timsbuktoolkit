@@ -1,3 +1,7 @@
+use crate::ml::feature_table::{
+    FeatureTable,
+    NoUsableFeatures,
+};
 use crate::scoring::timings::{
     ProgressGroup,
     TimedStep,
@@ -499,57 +503,46 @@ pub(crate) struct RowMajorDataset {
     n_folds: usize,
 }
 
-/// How a [`CrossValidatedScorer`] obtains feature rows. Tree/LDA callers keep
-/// their precomputed matrix; the MLP uses the streaming arm so the raw
-/// `f64` frame never exists. The borrowed projector writes one complete row into
-/// caller-owned scratch.
-enum FeatureSource<'a, T> {
+/// How a [`CrossValidatedScorer`] obtains feature rows: the tree models from
+/// their `f64` matrix, the MLP from the shared `f32` table.
+enum FeatureSource {
     Precomputed(RowMajorDataset),
-    Streaming {
-        names: Vec<Arc<str>>,
-        write_row: &'a (dyn Fn(&T, &mut [f64]) + Sync),
-        n_folds: usize,
-    },
+    Table(FeatureTable),
 }
 
-/// A temporary dataset view over the scorer's records and feature source.
-/// Keeping this borrowed avoids a second owned copy of `T` merely to let the
-/// streaming feature source reach it.
-struct ScorerDataset<'a, T> {
-    data: &'a [T],
-    source: &'a FeatureSource<'a, T>,
-}
-
-impl<T: FeatureLike + Sync> FoldDataset for ScorerDataset<'_, T> {
+impl FoldDataset for FeatureSource {
     fn nrows(&self) -> usize {
-        self.data.len()
+        match self {
+            Self::Precomputed(d) => d.nrows(),
+            Self::Table(table) => table.nrows(),
+        }
     }
 
     fn column_names(&self) -> &[Arc<str>] {
-        match self.source {
-            FeatureSource::Precomputed(d) => d.column_names(),
-            FeatureSource::Streaming { names, .. } => names,
+        match self {
+            Self::Precomputed(d) => d.column_names(),
+            Self::Table(table) => table.column_names(),
         }
     }
 
     fn get_fold(&self, i: usize) -> usize {
-        match self.source {
-            FeatureSource::Precomputed(d) => d.get_fold(i),
-            FeatureSource::Streaming { n_folds, .. } => fold_index(i, *n_folds),
+        match self {
+            Self::Precomputed(d) => d.get_fold(i),
+            Self::Table(table) => table.get_fold(i),
         }
     }
 
     fn get_values(&self, i: usize, out: &mut [f64]) {
-        match self.source {
-            FeatureSource::Precomputed(d) => d.get_values(i, out),
-            FeatureSource::Streaming { write_row, .. } => write_row(&self.data[i], out),
+        match self {
+            Self::Precomputed(d) => d.get_values(i, out),
+            Self::Table(table) => table.get_values(i, out),
         }
     }
 
     fn is_decoy(&self, i: usize) -> bool {
-        match self.source {
-            FeatureSource::Precomputed(d) => d.is_decoy(i),
-            FeatureSource::Streaming { .. } => self.data[i].get_y() <= 0.5,
+        match self {
+            Self::Precomputed(d) => d.is_decoy(i),
+            Self::Table(table) => table.is_decoy(i),
         }
     }
 }
@@ -815,6 +808,20 @@ pub struct FoldStats {
 
 pub type RescoreFeatureStats = Vec<FoldStats>;
 
+/// Pairs each finite value with its name, largest first. Zero is a value; NaN
+/// means unreported. Equal values keep column order.
+pub(crate) fn ranked_importance(names: &[Arc<str>], values: Vec<f32>) -> Vec<(Arc<str>, f32)> {
+    assert_eq!(values.len(), names.len());
+    let mut pairs: Vec<(Arc<str>, f32)> = names
+        .iter()
+        .cloned()
+        .zip(values)
+        .filter(|(_, value)| value.is_finite())
+        .collect();
+    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    pairs
+}
+
 /// Per-fold feature means, NaN ratios and model importance. `fold_rows[f]`
 /// contains the rows summarized for fold `f`, and `models[f]` supplies that
 /// fold's importance values. Both callers pass the rows `models[f]` SCORED.
@@ -829,25 +836,7 @@ pub(crate) fn fold_feature_stats<D: FoldDataset, M: FoldModel>(
     for (fold, rows) in fold_rows.iter().enumerate() {
         // Keep finite importances, including zero; NaN means unreported.
         let importance: Vec<(Arc<str>, f32)> = match models.get(fold).copied().flatten() {
-            Some(model) => {
-                let raw_imp = model.importance();
-                debug_assert_eq!(
-                    raw_imp.len(),
-                    names.len(),
-                    "FoldModel::importance must be lane-indexed"
-                );
-                let mut pairs: Vec<(Arc<str>, f32)> = raw_imp
-                    .into_iter()
-                    .zip(names.iter())
-                    .filter(|(v, _)| v.is_finite())
-                    .map(|(v, n)| (n.clone(), v))
-                    .collect();
-                // Every surviving value is finite, so this comparison is total;
-                // the sort is stable, so equal gains (e.g. a run of genuine
-                // 0.0s) keep lane order.
-                pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                pairs
-            }
+            Some(model) => ranked_importance(names, model.importance()),
             None => Vec::new(),
         };
 
@@ -907,10 +896,10 @@ pub(crate) fn fold_feature_stats<D: FoldDataset, M: FoldModel>(
 ///
 /// `M` is the model being cross-fitted ([`FoldModel`]); the partition above is
 /// the scorer's and does not vary with it.
-pub(crate) struct CrossValidatedScorer<'a, T: FeatureLike + Sync, M: FoldModel> {
+pub(crate) struct CrossValidatedScorer<T: FeatureLike + Sync, M: FoldModel> {
     n_folds: u8,
     data: Vec<T>,
-    feature_source: FeatureSource<'a, T>,
+    feature_source: FeatureSource,
     /// `fold_rows[f]` contains fold `f`'s row indices in ascending order.
     /// Materialized once because every fit and scoring pass needs it.
     fold_rows: Vec<Vec<usize>>,
@@ -918,7 +907,7 @@ pub(crate) struct CrossValidatedScorer<'a, T: FeatureLike + Sync, M: FoldModel> 
     config: M::Config,
 }
 
-impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
+impl<T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<T, M> {
     /// Create a new CrossValidatedScorer
     ///
     /// NOTE: THIS ASSUMES YOUR DATA IS ALREADY SHUFFLED
@@ -952,31 +941,25 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
         Self::new(n_folds, data, config, precomputed, names)
     }
 
-    /// Construct without a raw feature matrix. `write_row` is called into a
-    /// reusable one-row scratch buffer whenever a model needs a feature row.
-    /// The MLP turns those rows directly into two reusable transformed `f32`
-    /// batch buffers; it never retains a raw or transformed fold frame.
-    pub(crate) fn new_from_shuffled_streaming(
+    /// Construct from the rows `write_row` fills, stored once as a [`FeatureTable`].
+    pub(crate) fn new_from_shuffled_table(
         n_folds: u8,
         data: Vec<T>,
         config: M::Config,
         names: Vec<Arc<str>>,
-        write_row: &'a (dyn Fn(&T, &mut [f64]) + Sync),
-    ) -> Self {
+        write_row: &(dyn Fn(&T, &mut [f64]) + Sync),
+    ) -> Result<Self, NoUsableFeatures> {
         assert_valid_cv_fold_count(n_folds);
         let fold_rows = partition_rows(data.len(), n_folds as usize);
-        Self {
+        let table = FeatureTable::build(&data, names, n_folds as usize, write_row)?;
+        Ok(Self {
             n_folds,
             data,
-            feature_source: FeatureSource::Streaming {
-                names,
-                write_row,
-                n_folds: n_folds as usize,
-            },
+            feature_source: FeatureSource::Table(table),
             fold_rows,
             fold_models: Vec::new(),
             config,
-        }
+        })
     }
 
     fn new(
@@ -1010,13 +993,6 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
             fold_rows,
             fold_models: Vec::new(),
             config,
-        }
-    }
-
-    fn dataset(&self) -> ScorerDataset<'_, T> {
-        ScorerDataset {
-            data: &self.data,
-            source: &self.feature_source,
         }
     }
 
@@ -1056,9 +1032,8 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
             ))
         });
 
-        let dataset = self.dataset();
+        let dataset = &self.feature_source;
         let results = std::thread::scope(|scope| {
-            let dataset = &dataset;
             let config = &self.config;
             let fold_rows = &self.fold_rows;
             let n_folds = self.n_folds;
@@ -1125,12 +1100,11 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
         let mut scored_count: usize = 0;
 
         let step = TimedStep::begin_stderr("  Scoring folds...");
-        let dataset = self.dataset();
         for (fold, rows) in self.fold_rows.iter().enumerate() {
             let model = self.fold_models[fold]
                 .as_ref()
                 .unwrap_or_else(|| panic!("fold {fold} has no fitted model"));
-            let preds = model.predict(&dataset, rows)?;
+            let preds = model.predict(&self.feature_source, rows)?;
             assert_eq!(
                 preds.len(),
                 rows.len(),
@@ -1176,7 +1150,10 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
     /// model (shouldn't happen post-fit) produce empty maps.
     pub(crate) fn feature_stats(&self) -> RescoreFeatureStats {
         let models: Vec<Option<&M>> = self.fold_models.iter().map(|m| m.as_ref()).collect();
-        fold_feature_stats(&self.dataset(), &self.fold_rows, &models)
+        match &self.feature_source {
+            FeatureSource::Precomputed(data) => fold_feature_stats(data, &self.fold_rows, &models),
+            FeatureSource::Table(table) => table.feature_stats(&models),
+        }
     }
 
     /// THE fold partition this scorer built: `fold_rows[f]` is the rows with
@@ -1200,16 +1177,13 @@ impl<'a, T: FeatureLike + Sync, M: FoldModel> CrossValidatedScorer<'a, T, M> {
     /// row, so it is safe to score that fold with.
     fn fit_fold(&mut self, fold: u8) -> Result<(), M::Error> {
         let split = fold_fit_split(&self.fold_rows, fold as usize);
-        let model = {
-            let dataset = self.dataset();
-            M::fit(
-                &self.config,
-                &dataset,
-                fold as usize,
-                &split.fit,
-                &split.stop,
-            )?
-        };
+        let model = M::fit(
+            &self.config,
+            &self.feature_source,
+            fold as usize,
+            &split.fit,
+            &split.stop,
+        )?;
         self.fold_models[fold as usize] = Some(model);
         Ok(())
     }

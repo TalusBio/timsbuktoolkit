@@ -66,11 +66,11 @@ impl Derived {
     }
 }
 
-/// Mean of the absolute, finite, non-zero errors (NaN if none qualify).
+/// Mean size of the measured errors, NaN if there are none.
 fn mean_abs_error(errs: &[f32]) -> f64 {
     let (sum, n) = errs
         .iter()
-        .filter(|e| e.is_finite() && **e != 0.0)
+        .filter(|e| e.is_finite())
         .fold((0.0f64, 0u32), |(s, n), &e| (s + (e as f64).abs(), n + 1));
     if n > 0 { sum / n as f64 } else { f64::NAN }
 }

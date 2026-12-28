@@ -588,20 +588,22 @@ fn mlp(
         ..config
     };
 
-    // Fold assignment remains positional after the shuffle. There is no raw
-    // candidate matrix on this path: each fold model projects its own rows
-    // through its fitted transform while it trains (see `mlp_fold::FoldMatrix`)
-    // and again for the rows it scores.
+    // Fold assignment remains positional after the shuffle. The features
+    // are projected and scaled once, into a table every fold reads.
     let write_row =
         |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_all_row(candidate, out);
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, MlpFoldModel>::new_from_shuffled_streaming(
+        CrossValidatedScorer::<ScoredCandidate, MlpFoldModel>::new_from_shuffled_table(
             N_MLP_FOLDS,
             data,
             config,
             plan.names().to_vec(),
             &write_row,
-        );
+        )
+        .map_err(|e| RescoreError::Model {
+            model: "MLP",
+            reason: e.to_string(),
+        })?;
     scorer.fit_parallel().map_err(|e| RescoreError::Model {
         model: "MLP",
         reason: e.to_string(),
@@ -616,9 +618,9 @@ fn mlp(
 // Retained lane matrices (GBM, hybrid, dashboard)
 // ---------------------------------------------------------------------------
 //
-// GBM consumers retain a flat row-major `Vec<f64>`; LDA and MLP project the
-// same rows into one-row scratch through `RunPlan::write_linear_row` /
-// `write_all_row` and retain no raw frame. Every value comes from the run
+// GBM consumers retain a flat row-major `Vec<f64>`; LDA projects the same rows
+// into one-row scratch through `RunPlan::write_linear_row`, and the MLP keeps
+// them scaled in a `FeatureTable`. Every value comes from the run
 // plan's selection, so column `j` and `plan` name `j` are the same feature.
 //
 // `ResultMeta` is not walked: it is the model's output, `None` on every row
@@ -859,10 +861,11 @@ mod feature_tests {
     fn only_a_sweep_adds_transmission_to_the_model() {
         let sweep = RunPlan::with_transmission(library(), true);
         let ordinary = plan();
-        assert_eq!(sweep.width(), ordinary.width() + 10);
+        assert_eq!(sweep.width(), ordinary.width() + 11);
         for name in [
             "quad_signed",
             "quad_error",
+            "quad_error_isna",
             "quad_local",
             "quad_compact",
             "quad_spread",
@@ -1531,100 +1534,59 @@ mod feature_tests {
         acc / (t.len() * d.len()) as f64
     }
 
-    struct LabelRow {
-        y: f64,
-        score: f64,
-    }
-
-    impl FeatureLike for LabelRow {
-        fn get_y(&self) -> f64 {
-            self.y
-        }
-
-        fn assign_score(&mut self, score: f64) {
-            self.score = score;
-        }
-
-        fn get_score(&self) -> f64 {
-            self.score
-        }
-    }
-
+    /// A fold's own labels never reach the model that scores it.
     #[test]
     fn mlp_crossfit_scores_are_held_out() {
+        use crate::ml::feature_table::test::{
+            test_names,
+            test_rows,
+            write_test_row,
+        };
         const N: usize = 90;
         let n_folds = N_MLP_FOLDS as usize;
-        let is_target = |i: usize| i.is_multiple_of(2);
-
-        let mut feat = Vec::with_capacity(N * 3);
-        let mut responses = Vec::with_capacity(N);
-        for i in 0..N {
-            let label = if is_target(i) { 1.0 } else { 0.0 };
-            let in_fold0 = i % n_folds == 0;
-            feat.push(if in_fold0 { label } else { 0.0 }); // col0
-            feat.push(if in_fold0 { 0.0 } else { label }); // col1
-            feat.push(((i / (2 * n_folds)) % 5) as f64); // col2
-            responses.push(label);
-        }
-        let names: Vec<Arc<str>> = ["col0", "col1", "col2"].map(Arc::from).to_vec();
-
-        let fold0: Vec<usize> = (0..N).step_by(n_folds).collect();
-        let fold0_is_target: Vec<bool> = fold0.iter().map(|&i| is_target(i)).collect();
-        assert!(fold0_is_target.iter().any(|&b| b) && fold0_is_target.iter().any(|&b| !b));
-
-        for seed in [7u64, 13, 42, 1234] {
-            let rows: Vec<LabelRow> = responses
-                .iter()
-                .map(|&y| LabelRow { y, score: 0.0 })
-                .collect();
-            let mut scorer =
-                CrossValidatedScorer::<LabelRow, MlpFoldModel>::new_from_shuffled_with_precomputed(
+        let labels: Vec<f64> = (0..N).map(|i| f64::from(u8::from(i % 2 == 0))).collect();
+        let feat: Vec<f64> = (0..N)
+            .flat_map(|i| [labels[i] * 3.0 + (i % 7) as f64, (i % 11) as f64])
+            .collect();
+        let with_flipped_fold = |flipped: usize| -> Vec<f64> {
+            (0..N)
+                .map(|i| {
+                    if i % n_folds == flipped {
+                        1.0 - labels[i]
+                    } else {
+                        labels[i]
+                    }
+                })
+                .collect()
+        };
+        for seed in [7u64, 13] {
+            let fold_0_scores = |y: &[f64]| -> Vec<f64> {
+                let mut scorer = CrossValidatedScorer::<_, MlpFoldModel>::new_from_shuffled_table(
                     N_MLP_FOLDS,
-                    rows,
+                    test_rows(&feat, 2, y),
                     mlp_test_cfg(seed),
-                    PrecomputedFeatures::from_row_major(feat.clone(), 3, responses.clone()),
-                    names.clone(),
-                );
-            scorer.fit().expect("cross-fit must succeed");
-            let scores = scorer.get_scores().unwrap();
-
-            let held: Vec<f64> = fold0.iter().map(|&i| scores[i]).collect();
-            let held_auc = pair_auc(&held, &fold0_is_target);
-            assert!(
-                (held_auc - 0.5).abs() < 1e-12,
-                "seed {seed}: held-out fold-0 rows must not separate -- the only \
-                 column that could separate them was culled from the model that \
-                 scores them. AUC={held_auc} scores={held:?}"
+                    test_names(2),
+                    &write_test_row,
+                )
+                .unwrap();
+                scorer.fit().unwrap();
+                scorer
+                    .get_scores()
+                    .unwrap()
+                    .into_iter()
+                    .step_by(n_folds)
+                    .collect()
+            };
+            let original = fold_0_scores(&labels);
+            assert_eq!(
+                fold_0_scores(&with_flipped_fold(0)),
+                original,
+                "seed {seed}"
             );
-
-            let dataset = RowMajorDataset::new(
-                PrecomputedFeatures::from_row_major(feat.clone(), 3, responses.clone()),
-                names.clone(),
-                n_folds,
-            );
-            let all: Vec<usize> = (0..N).collect();
-            let insample = MlpFoldModel::fit(&mlp_test_cfg(seed), &dataset, 0, &all, &[]).unwrap();
-            assert!(
-                insample.transform().culled().is_empty(),
-                "seed {seed}: col0 must survive the cull in sample, or the \
-                 control cannot separate and proves nothing"
-            );
-            let insample_auc = pair_auc(
-                &insample.predict(&dataset, &fold0).unwrap(),
-                &fold0_is_target,
-            );
-            assert!(
-                insample_auc > 0.99,
-                "seed {seed}: in-sample control must separate fold-0 rows \
-                 (AUC={insample_auc}); without it the hold-out assertion is vacuous"
-            );
-
-            let leaky = MlpFoldModel::fit(&mlp_test_cfg(seed), &dataset, 0, &fold0, &[]).unwrap();
-            let leaky_auc = pair_auc(&leaky.predict(&dataset, &fold0).unwrap(), &fold0_is_target);
-            assert!(
-                leaky_auc > 0.99,
-                "seed {seed}: a model trained ON fold 0 must separate fold 0 \
-                 (AUC={leaky_auc}), else (a) would hold even for a leaking scorer"
+            assert_ne!(
+                fold_0_scores(&with_flipped_fold(1)),
+                original,
+                "seed {seed}"
             );
         }
     }

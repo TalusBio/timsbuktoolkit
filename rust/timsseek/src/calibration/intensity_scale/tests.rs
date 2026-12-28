@@ -1,5 +1,8 @@
 use super::*;
 use crate::calibration::measure::tests::TestIndex;
+use timsquery::ResolvedMobility;
+use timsquery::models::FlatIdx;
+use timsquery::models::tolerance::MobilityTolerance;
 
 #[test]
 fn intensity_scale_requires_sixteen_samples_and_uses_positive_upper_median() {
@@ -79,6 +82,14 @@ fn five_second_window(index: &TestIndex, apex_seconds: f32) -> ResolvedRt {
     .unwrap()
 }
 
+fn calibrant(flat: FlatIdx, rt: ResolvedRt) -> CalibrantApex {
+    CalibrantApex {
+        flat,
+        rt,
+        mobility: ResolvedMobility::resolve(1.0, &MobilityTolerance::Unrestricted),
+    }
+}
+
 #[test]
 fn intensity_scale_reads_the_window_centred_on_the_calibrant_apex() {
     let index = spike_index(1000);
@@ -89,7 +100,7 @@ fn intensity_scale_reads_the_window_centred_on_the_calibrant_apex() {
     let rt = five_second_window(&index, 10.0);
     let tolerance = PeakTolerance::default();
 
-    let accepted = vec![(row, rt); 16];
+    let accepted = vec![calibrant(row, rt); 16];
     let scale = measure_ms2_intensity_per_count(&index, &lib, &accepted, &tolerance).unwrap();
     assert_eq!(scale.to_bits(), SPIKE_INTENSITY_PER_COUNT.to_bits());
     // One calibrant short of the minimum: no scale.
@@ -115,7 +126,7 @@ fn intensity_scale_survives_a_slow_cycle() {
     let row = lib.geometry().flats().next().unwrap();
     let tolerance = PeakTolerance::default();
 
-    let accepted = vec![(row, rt); 16];
+    let accepted = vec![calibrant(row, rt); 16];
     let scale = measure_ms2_intensity_per_count(&index, &lib, &accepted, &tolerance).unwrap();
     assert_eq!(scale.to_bits(), SPIKE_INTENSITY_PER_COUNT.to_bits());
 }

@@ -16,7 +16,7 @@ has decoys, raw otherwise.
 | 3. Score | `score_library` -- `timsseek_cli/src/processing.rs`, driving `BatchScorer` -- `timsseek/src/scoring/pipeline.rs` | Full acquisition RT. Retains rows for the scan fit. | Calibrated bounds. Retains rows in a buffer sized to the admitted entries. |
 | 3.5. Scan fit | `BatchScorer::fit_scans` -- `timsseek/src/scoring/pipeline.rs`, algorithm in `scan_fit/` | Before writing rows. | Before competition. |
 | 4. Compete | `scoring::competition::compete` -- `timsseek/src/scoring/competition.rs` | Skipped | Dedups by structure, charge and m/z, keeps the highest-scoring member of each decoy group, and reports duplicates, winners and losers to the precursor trace. |
-| 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Skipped | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP holds each fitting fold's transformed rows (folds fit concurrently) and, during scoring, one fold's at a time; GBM retains its input frame. |
+| 5. Rescore | `ml::rescore_with` -- `timsseek/src/ml/mod.rs` | Skipped | Fits a discriminant over feature projections and assigns q-values. LDA streams raw rows; MLP folds all read one shared table of scaled rows; GBM retains its input frame. |
 | 6. Write | `write_rows` / `write_passing_rows` -- `timsseek_cli/src/processing.rs` | Writes any retained rows. | Writes rows passing `--max-qvalue`, then optional feature-statistics sidecars. |
 
 Both modes write the optional precursor trace after closing Parquet.
@@ -91,23 +91,22 @@ model that neither trained nor early-stopped on it.
 
 Each MLP fold model is a seed ensemble (`MlpConfig::ensemble_size`, default 5):
 nets that differ only in initial weights and shuffle order, trained on the same
-rows through one fold-fitted input transform. A row's score is the members' mean
+rows. A row's score is the members' mean
 logit. Member *m* of fold *f* is seeded from (seed, *f*, *m*); member 0 keeps the
 single-net seed, and the salt moves every member.
 
 Feature projection checks the missing-value contract in
-[`ScoreBlock`](../timsseek_macros/src/lib.rs). The MLP's
-[`ColumnTransform`](src/ml/mlp.rs) handles declared absences, then
-[`transform_row`](src/ml/mlp_fold.rs) asserts every model input is finite
-in both training and prediction, including release builds.
+[`ScoreBlock`](../timsseek_macros/src/lib.rs), including in release builds. For
+the MLP, [`FeatureTable`](src/ml/feature_table.rs) then scales each feature, sets
+missing values to 0 (the mean after scaling), and drops features that never vary.
+0/1 features are not scaled. Whether a value was missing is itself a feature, which
+the blocks declare (`isna`), once for the fields that go missing together.
 
 Features are extracted by a **lane walk**, not a per-result method. GBM retains
 the resulting flat row-major frame; LDA streams the same row projection through
-scratch buffers. The MLP projects each fold model's fit and stopping rows once,
-through that fold's transform, into an `f32` matrix its members share for the
-fold's fit (rows x inputs x 4 bytes per fold; the folds fit concurrently, so
-the costs add), and likewise transforms a fold's scored rows once for all of its
-members.
+scratch buffers. The MLP keeps one `f32` table (rows x columns x 4 bytes) that
+every fold and member reads through row numbers, copying one batch at a time.
+Its means and stds come from all rows, held-out ones included: they use no labels.
 Projection happens over the already-shuffled slice so
 row *i* aligns with candidate *i*, because fold assignment and labels are
 positional. Each row concatenates the contributing blocks' fixed-size lane

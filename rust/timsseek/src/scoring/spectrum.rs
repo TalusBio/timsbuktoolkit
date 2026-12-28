@@ -24,6 +24,7 @@ use timsquery::{
     ExtractionQuery,
     IonLimits,
     MzMobilityStatsCollector,
+    ResolvedMobility,
     ResolvedRt,
     SpectralCollector,
     Target,
@@ -79,10 +80,11 @@ pub fn measure_spectrum<I: ScorerQueriable>(
     bounds: &QueryBounds,
     scratch: &mut SpectrumScratch,
 ) -> SpectralBlocks {
-    scratch.requery(index, query, rt, bounds, |spectrum, peak| {
-        index.add_query(spectrum, peak)
+    let primary = bounds.primary_mobility(query);
+    scratch.requery(index, query, rt, primary, bounds, |spectrum| {
+        index.add_query(spectrum, bounds.peak())
     });
-    scratch.blocks(query)
+    scratch.blocks(query, primary)
 }
 
 impl SpectrumScratch {
@@ -118,56 +120,55 @@ impl SpectrumScratch {
         let profile = profile.get_or_insert_with(Profile::new);
         profile.reset(sweep, query.mono_precursor_mz(), query.fragment_count());
         let apex_cycle = WindowCycleIndex::from(apex);
-        let transmission = self.requery(index, query, rt, bounds, |spectrum, peak| {
+        let primary = bounds.primary_mobility(query);
+        let transmission = self.requery(index, query, rt, primary, bounds, |spectrum| {
             index.add_query(
                 &mut ProfiledSpectrum {
                     spectrum,
                     apex_cycle,
                     profile,
                 },
-                peak,
+                bounds.peak(),
             );
-            profile.measure_grid(sweep, index, apex_cycle, peak, query)
+            profile.measure_grid(sweep, index, apex_cycle, bounds.peak(), query)
         });
-        (self.blocks(query), transmission)
+        (self.blocks(query, primary), transmission)
     }
 
     /// The recenter → refine → isotope chain, into the collectors.
+    /// `extract_primary` fills the spectral pass; its result is returned.
     fn requery<I: ScorerQueriable, R>(
         &mut self,
         index: &I,
         query: &RefQuery<'_>,
         rt: ResolvedRt,
+        primary: ResolvedMobility,
         bounds: &QueryBounds,
-        primary: impl FnOnce(
-            &mut SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
-            &timsquery::PeakTolerance,
-        ) -> R,
+        extract_primary: impl FnOnce(&mut SpectralCollector<IonAnnot, MzMobilityStatsCollector>) -> R,
     ) -> R {
-        let (center, peak) = bounds.primary_peak(query);
-        let spectral_query = ExtractionQuery::new(query, rt).with_mobility(center);
         let Self { refined, isotope } = self;
-        refined.reset_with(&spectral_query);
-        let result = primary(refined, &peak);
-        let mobility = recentering_mobility(refined);
-        let refined_query = ExtractionQuery::new(query, rt).with_mobility(mobility as f32);
+        refined.reset_with(&ExtractionQuery::new(query, rt, primary));
+        let result = extract_primary(refined);
+        let observed = bounds.refined_mobility(recentering_mobility(refined) as f32);
+        let refined_query = ExtractionQuery::new(query, rt, observed);
         refined.reset_with(&refined_query);
-        index.add_query(refined, bounds.refined());
+        index.add_query(refined, bounds.peak());
         if !isotopes_enabled(query) {
             return result;
         }
         isotope.reset_with(&refined_query);
         crate::utils::elution_group_ops::shift_fragment_isotopes(isotope, 1);
-        index.add_query(isotope, bounds.refined());
+        index.add_query(isotope, bounds.peak());
         result
     }
 
-    /// The blocks of the last [`Self::requery`] of `query`. Fragment isotopes
-    /// disabled: the isotope score and log difference are NaN.
-    fn blocks(&self, query: &RefQuery<'_>) -> SpectralBlocks {
+    /// The blocks of the last [`Self::requery`] of `query`, with the `primary` it
+    /// was given: mobility errors are relative to where it searched. With
+    /// fragment isotopes disabled, the isotope score and log difference are NaN.
+    fn blocks(&self, query: &RefQuery<'_>, primary: ResolvedMobility) -> SpectralBlocks {
         let Self { refined, isotope } = self;
         let isotope = isotopes_enabled(query).then_some(isotope);
-        let offsets = MzMobilityOffsets::new(refined, f64::from(query.mobility_ook0()));
+        let offsets = MzMobilityOffsets::new(refined, f64::from(primary.expected()));
         SpectralBlocks {
             mobility: Mobility::compute(&offsets),
             ion_errors: IonErrors::compute(&offsets),
@@ -337,16 +338,17 @@ mod tests {
     }
 
     #[test]
-    fn fitted_primary_window_moves_the_apex_query_without_changing_library_mobility() {
+    fn fitted_mobility_centers_the_apex_query_and_its_errors() {
         let library = library(true);
         let query = library.item_at(library.geometry().flats().next().unwrap());
         let index = index(&query);
         let predicted = MobilityFit::at(DROPPED.0);
         let bounds =
             QueryBounds::whole_run(predicted, &Tolerance::default(), index.ms1_cycle_mapping());
-        let (center, peak) = bounds.primary_peak(&query);
-        assert!((f64::from(center) - DROPPED.0).abs() < 1e-5);
-        assert_eq!(peak.mobility, MobilityTolerance::Absolute((0.001, 0.001)));
+        let primary = bounds.primary_mobility(&query);
+        assert!((f64::from(primary.expected()) - DROPPED.0).abs() < 1e-5);
+        let window = primary.window().unwrap();
+        assert!((window.end() - window.start() - 0.002).abs() < 1e-5);
         let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
         let mut scratch = SpectrumScratch::new(library.ion_limits());
         let blocks = measure_spectrum(&index, &query, rt, &bounds, &mut scratch);
@@ -354,6 +356,10 @@ mod tests {
             blocks.secondary_lazy.ms2_lazyscore,
             single_lazyscore([DROPPED.1; 2])
         );
+        // Errors are from the searched mobility, not 10% off from the library one.
+        for error in &blocks.ion_errors.ms2_mobility_errors[..2] {
+            assert!(error.abs() < 0.1, "{blocks:?}");
+        }
         assert_eq!(query.mobility_ook0(), KEPT.0 as f32);
     }
 

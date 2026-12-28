@@ -1,8 +1,8 @@
 //! Small in-process MLP for rescoring.
 //!
 //! Tensors are flat row-major `f32` buffers. Training consumes batch-sized
-//! chunks of a fold's transformed rows (`mlp_fold::FoldMatrix`), held for that
-//! fold's fit only; scoring transforms the scored fold once and forwards it
+//! chunks of a fold's rows, transformed as they are visited
+//! (`mlp_fold::FoldRows`); scoring transforms the scored fold once and forwards it
 //! through each member on its own thread.
 
 // Index-based loops are deliberate throughout. These are numeric kernels where
@@ -139,14 +139,6 @@ impl Tensor {
     pub fn row_mut(&mut self, i: usize) -> &mut [f32] {
         let c = self.cols;
         &mut self.data[i * c..i * c + c]
-    }
-
-    /// Overwrite with the row-major `rows x cols` matrix `values`.
-    pub fn assign(&mut self, rows: usize, cols: usize, values: &[f32]) {
-        assert_eq!(values.len(), rows * cols, "rows={rows} cols={cols}");
-        self.reshape(rows, cols);
-        self.live_mut().copy_from_slice(values);
-        assert_eq!(self.live().len(), values.len());
     }
 
     #[inline]
@@ -754,8 +746,7 @@ impl Mlp {
     /// column. The closest analogue to LDA's `|coef|` that a net admits --
     /// there is no gain equivalent.
     ///
-    /// Indexed by TRANSFORMED input, so callers map back through
-    /// [`ColumnTransform::lane_of_input`] to get a lane-indexed vector.
+    /// One value per input column.
     pub fn input_importance(&self) -> Vec<f32> {
         self.layers
             .iter()
@@ -764,7 +755,7 @@ impl Mlp {
     }
 }
 
-/// One reusable transformed batch buffer. Production fitting owns exactly two:
+/// One reusable batch buffer. Production fitting owns exactly two:
 /// the producer fills one from candidate rows while forward/backward consumes
 /// the other, then the buffers trade places.
 pub struct MlpBatch {
@@ -804,200 +795,6 @@ pub struct TrainOutcome {
     pub best_val_loss: Option<f32>,
     /// Whether the parameters were rolled back to `best_epoch`.
     pub restored: bool,
-}
-
-// ---------------------------------------------------------------- input transform
-
-/// What the column stats pass decided about one lane column.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ColKind {
-    /// Observed throughout training. No missingness effect could be learned.
-    Clean,
-    /// Sometimes absent: standardize, impute NaN to the train-fold mean (i.e.
-    /// 0 post-standardization), and emit an `_isna` companion.
-    Missable,
-}
-
-struct ColSpec {
-    lane: usize,
-    mean: f64,
-    inv_std: f64,
-    kind: ColKind,
-}
-
-/// Per-column cull / standardize / impute, fitted on training rows only.
-///
-/// Three jobs, one pass, because they all read the same per-column moments:
-///
-///  1. **Cull** columns with no finite value at all or a standard deviation at
-///     or below `MIN_STD`.
-///  2. **Standardize** the survivors, which is what lets the default
-///     architecture skip BatchNorm entirely.
-///  3. **Impute** missing observations (NaN) to the column mean and emit an `_isna`
-///     companion, so missingness survives as signal instead of being laundered
-///     into the mean.
-///
-/// Every statistic here is fitted on the rows it is handed and then applied
-/// unchanged to held-out rows. Fitting across all rows would use held-out
-/// feature values.
-pub struct ColumnTransform {
-    ncols_lane: usize,
-    cols: Vec<ColSpec>,
-    /// Lane indices dropped by the cull, in lane order.
-    culled: Vec<usize>,
-    /// Number of `_isna` companions, appended after the standardized block.
-    n_isna: usize,
-}
-
-/// Below this, a column counts as constant and gets culled.
-const MIN_STD: f64 = 1e-12;
-
-impl ColumnTransform {
-    /// Fit over `rows` of the row-major lane matrix `feat` (`feat[i*ncols + j]`).
-    #[cfg(test)]
-    pub fn fit(feat: &[f64], ncols_lane: usize, rows: &[usize]) -> Self {
-        Self::fit_streaming(ncols_lane, rows.iter().copied(), |i, out| {
-            out.copy_from_slice(&feat[i * ncols_lane..(i + 1) * ncols_lane]);
-        })
-    }
-
-    /// Fit from rows supplied into one reusable scratch buffer. This is
-    /// uses Welford's stable online variance calculation and does not require a
-    /// retained raw lane matrix.
-    pub fn fit_streaming(
-        ncols_lane: usize,
-        rows: impl IntoIterator<Item = usize>,
-        mut write_row: impl FnMut(usize, &mut [f64]),
-    ) -> Self {
-        let mut mean = vec![0.0f64; ncols_lane];
-        let mut m2 = vec![0.0f64; ncols_lane];
-        let mut finite = vec![0u64; ncols_lane];
-        let mut missing = vec![false; ncols_lane];
-        let mut row = vec![0.0f64; ncols_lane];
-
-        for i in rows {
-            write_row(i, &mut row);
-            for (j, &v) in row.iter().enumerate() {
-                if v.is_finite() {
-                    finite[j] += 1;
-                    let n = finite[j] as f64;
-                    let delta = v - mean[j];
-                    mean[j] += delta / n;
-                    m2[j] += delta * (v - mean[j]);
-                } else {
-                    assert!(
-                        v.is_nan(),
-                        "infinite MLP input at training row {i}, lane {j}: {v}"
-                    );
-                    missing[j] = true;
-                }
-            }
-        }
-
-        let mut cols = Vec::with_capacity(ncols_lane);
-        let mut culled = Vec::new();
-        let mut n_isna = 0;
-        for j in 0..ncols_lane {
-            if finite[j] == 0 {
-                culled.push(j);
-                continue;
-            }
-            let var = m2[j] / finite[j] as f64;
-            let std = var.sqrt();
-            assert!(
-                std.is_finite(),
-                "non-finite standard deviation at MLP lane {j}: {std}"
-            );
-            if std <= MIN_STD {
-                culled.push(j);
-                continue;
-            }
-            let kind = if missing[j] {
-                n_isna += 1;
-                ColKind::Missable
-            } else {
-                ColKind::Clean
-            };
-            cols.push(ColSpec {
-                lane: j,
-                mean: mean[j],
-                inv_std: 1.0 / std,
-                kind,
-            });
-        }
-
-        ColumnTransform {
-            ncols_lane,
-            cols,
-            culled,
-            n_isna,
-        }
-    }
-
-    /// Width of the transformed row: surviving columns, then `_isna` companions.
-    pub fn width(&self) -> usize {
-        self.cols.len() + self.n_isna
-    }
-
-    /// Lane indices dropped by the cull. Callers report these -- a culled
-    /// column's `0.0` importance is otherwise indistinguishable from an
-    /// uninformative one's.
-    pub fn culled(&self) -> &[usize] {
-        &self.culled
-    }
-
-    /// Lane column count this transform was fitted against.
-    pub fn ncols_lane(&self) -> usize {
-        self.ncols_lane
-    }
-
-    /// Feature projection has already rejected NaNs outside declared optional
-    /// observations. A held-out ion can be absent even when every training row
-    /// observed it. Its neutral value is still the training mean. A companion
-    /// is learned only if missingness varied in training. Never impute infinity.
-    pub fn apply(&self, row: &[f64], out: &mut [f32]) {
-        assert_eq!(row.len(), self.ncols_lane);
-        assert_eq!(out.len(), self.width());
-        let mut isna_at = self.cols.len();
-        for (k, spec) in self.cols.iter().enumerate() {
-            let v = row[spec.lane];
-            if spec.kind == ColKind::Missable {
-                out[isna_at] = f32::from(v.is_nan());
-                isna_at += 1;
-            }
-            out[k] = if v.is_nan() {
-                0.0
-            } else {
-                ((v - spec.mean) * spec.inv_std) as f32
-            };
-        }
-        assert_eq!(isna_at, out.len());
-    }
-
-    /// Map a transformed-input index back to its lane column, if it is a
-    /// standardized feature rather than an `_isna` companion.
-    pub fn lane_of_input(&self, k: usize) -> Option<usize> {
-        self.cols.get(k).map(|c| c.lane)
-    }
-
-    /// The other half of [`Self::lane_of_input`]: the lane column an `_isna`
-    /// COMPANION belongs to, or `None` when `k` is a standardized feature (or
-    /// past the end).
-    ///
-    /// Companions have no lane of their own -- they are appended after the
-    /// standardized block, in the lane order of the missable columns they
-    /// flag -- so a caller that wants a lane-indexed vector has no way to place
-    /// them without this. It is a lookup rather than a public field so the
-    /// companion LAYOUT stays an internal detail of [`Self::apply`]; the two
-    /// must agree, and this is the only other place that encodes the order.
-    pub fn isna_lane_of_input(&self, k: usize) -> Option<usize> {
-        let nth = k.checked_sub(self.cols.len())?;
-        self.cols
-            .iter()
-            .filter(|c| c.kind == ColKind::Missable)
-            .nth(nth)
-            .map(|c| c.lane)
-    }
 }
 
 // ---------------------------------------------------------------- config
@@ -1190,61 +987,6 @@ mod test {
         adam.step(vec![(p.as_mut_slice(), g.as_mut_slice(), true)]);
         assert_ne!(p, vec![1.0, -1.0]);
         assert_eq!(g, vec![0.0, 0.0]);
-    }
-
-    #[test]
-    fn transform_culls_dead_columns_and_tracks_missingness() {
-        let feat = vec![1.0, 5.0, f64::NAN, 2.0, 5.0, 8.0, 3.0, 5.0, 10.0];
-        let tx = ColumnTransform::fit(&feat, 3, &[0, 1, 2]);
-        assert_eq!(tx.culled(), &[1]);
-        assert_eq!(tx.width(), 3);
-        assert_eq!(tx.lane_of_input(0), Some(0));
-        assert_eq!(tx.lane_of_input(1), Some(2));
-        assert_eq!(tx.isna_lane_of_input(2), Some(2));
-
-        let mut out = vec![0.0; tx.width()];
-        tx.apply(&feat[..3], &mut out);
-        assert_eq!(out[1], 0.0);
-        assert_eq!(out[2], 1.0);
-    }
-
-    #[test]
-    fn transform_culls_large_constant_columns_independent_of_row_count() {
-        for nrows in [2, 8, 16, 30, 101] {
-            let feat = vec![1.0e12; nrows];
-            let rows: Vec<usize> = (0..nrows).collect();
-            let tx = ColumnTransform::fit(&feat, 1, &rows);
-            assert_eq!(tx.culled(), &[0], "failed with {nrows} rows");
-            assert_eq!(tx.width(), 0);
-        }
-    }
-
-    #[test]
-    fn streaming_transform_matches_materialized_fit() {
-        let feat = vec![1.0, 2.0, 3.0, 2.0, f64::NAN, 4.0, 4.0, 8.0, 9.0];
-        let rows = [0, 1, 2];
-        let expected = ColumnTransform::fit(&feat, 3, &rows);
-        let actual = ColumnTransform::fit_streaming(3, rows, |i, out| {
-            out.copy_from_slice(&feat[i * 3..i * 3 + 3]);
-        });
-        assert_eq!(actual.width(), expected.width());
-        assert_eq!(actual.culled(), expected.culled());
-        for row in feat.as_chunks::<3>().0 {
-            let mut a = vec![0.0; actual.width()];
-            let mut b = vec![0.0; expected.width()];
-            actual.apply(row, &mut a);
-            expected.apply(row, &mut b);
-            assert_eq!(a, b);
-        }
-    }
-
-    #[test]
-    fn transform_statistics_are_train_only() {
-        let feat = vec![0.0, 2.0, 1000.0];
-        let tx = ColumnTransform::fit(&feat, 1, &[0, 1]);
-        let mut out = [0.0];
-        tx.apply(&feat[2..], &mut out);
-        assert!(out[0] > 100.0);
     }
 
     #[test]

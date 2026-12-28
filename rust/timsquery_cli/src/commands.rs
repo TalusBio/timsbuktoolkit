@@ -469,6 +469,8 @@ mod tests {
         // The read -> item_at -> collector path builds without error for every row.
         for flat in geom.flats() {
             let q = geom.item_at(flat);
+            let mobility =
+                timsquery::ResolvedMobility::from_library(&q, &Tolerance::default().mobility);
             let point = PointIntensityAggregator::new(&timsquery::ExtractionQuery::new(
                 &q,
                 timsquery::ResolvedRt::resolve(
@@ -481,6 +483,7 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap(),
+                mobility,
             ));
             assert_eq!(point.fragment_mzs.len(), q.fragment_count());
             let _spectrum: SpectralCollector<_, f32> =
@@ -496,6 +499,7 @@ mod tests {
                         .unwrap(),
                     )
                     .unwrap(),
+                    mobility,
                 ));
         }
     }

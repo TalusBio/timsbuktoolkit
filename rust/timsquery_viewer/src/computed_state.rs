@@ -375,7 +375,7 @@ impl ComputedState {
                         "collector id={} rt={} mob={} prec_mz={}",
                         source_id,
                         context.chromatograms.rt.center().map_or(f32::NAN, |r| r.0),
-                        context.chromatograms.mobility_ook0,
+                        context.chromatograms.mobility.expected(),
                         context.chromatograms.precursor_mono_mz,
                     );
                     tracing::warn!(
@@ -577,8 +577,6 @@ impl ComputedState {
             )
         };
 
-        let ook0 = eg.mobility_ook0();
-
         // Build a tolerance with 2x mobility and a narrow 5-second RT window
         let wide_tolerance = tolerance
             .clone()
@@ -592,13 +590,12 @@ impl ComputedState {
         ) else {
             return false;
         };
-        let mut collector: SpectralCollector<IonAnnot, MzMobilityStatsCollector> =
-            SpectralCollector::new(&timsquery::ExtractionQuery::new(&eg, rt));
-        index.add_query(&mut collector, &wide_tolerance.peak_tolerance());
-
         // Compute 1x and 2x mobility ranges for overlays
-        let mob_1x = tolerance.mobility_range(ook0);
-        let mob_2x = wide_tolerance.mobility_range(ook0);
+        let mob_1x = timsquery::ResolvedMobility::from_library(&eg, &tolerance.mobility);
+        let mob_2x = timsquery::ResolvedMobility::from_library(&eg, &wide_tolerance.mobility);
+        let mut collector: SpectralCollector<IonAnnot, MzMobilityStatsCollector> =
+            SpectralCollector::new(&timsquery::ExtractionQuery::new(&eg, rt, mob_2x));
+        index.add_query(&mut collector, &wide_tolerance.peak_tolerance());
 
         let to_range = |r: OptionallyRestricted<TupleRange<f32>>| -> (f64, f64) {
             match r {
@@ -607,8 +604,8 @@ impl ComputedState {
             }
         };
 
-        let mobility_range = to_range(mob_1x);
-        let wide_mobility_range = to_range(mob_2x);
+        let mobility_range = to_range(mob_1x.window());
+        let wide_mobility_range = to_range(mob_2x.window());
 
         // Collect per-ion aggregated stats
         let mut ions = Vec::new();

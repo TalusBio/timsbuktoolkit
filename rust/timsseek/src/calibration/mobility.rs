@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use timsquery::PeakTolerance;
+use timsquery::ResolvedMobility;
 use timsquery::models::tolerance::MobilityTolerance;
 
 use super::error_stats::ErrorStats;
@@ -95,15 +95,9 @@ impl MobilityFit {
         }
     }
 
-    /// The mobility `query` is searched at and the tolerance around it, together
-    /// so that an absolute half-width is never applied around a library
-    /// prediction. `peak` gives the other tolerances. The query keeps its library
-    /// mobility for reports and score features.
-    pub(crate) fn primary(
-        &self,
-        peak: &PeakTolerance,
-        query: &impl timsquery::Target,
-    ) -> (f32, PeakTolerance) {
+    /// Where `query` is searched: around the model's prediction where it has one,
+    /// else around the library's mobility.
+    pub(crate) fn primary(&self, query: &impl timsquery::Target) -> ResolvedMobility {
         let library_mobility = query.mobility_ook0();
         let predicted = match self {
             Self::MzAndCharge { model, window: _ }
@@ -118,15 +112,12 @@ impl MobilityFit {
             | Self::RunWide { window: _ }
             | Self::Configured { window: _ } => None,
         };
-        let (center, mobility) = match predicted {
-            Some((center, half)) => (center, MobilityTolerance::Absolute((half, half))),
-            None => (library_mobility, self.window().clone()),
-        };
-        let peak = PeakTolerance {
-            mobility,
-            ..peak.clone()
-        };
-        (center, peak)
+        match predicted {
+            Some((center, half)) => {
+                ResolvedMobility::resolve(center, &MobilityTolerance::Absolute((half, half)))
+            }
+            None => ResolvedMobility::from_library(query, self.window()),
+        }
     }
 }
 

@@ -7,8 +7,8 @@
 //!
 //! The query pattern follows these steps:
 //!
-//! 1. [`PeakTolerance`] defines m/z, mobility, and quadrupole windows.
-//! 2. RT bounds come from the collector's resolved acquisition window.
+//! 1. [`PeakTolerance`] defines m/z and quadrupole windows.
+//! 2. RT and mobility bounds come from the collector's resolved windows.
 //! 3. **Peak Filtering**: Query the indexed data structure for peaks within all ranges
 //! 4. **Aggregation**: Accumulate filtered peaks into the aggregator (sum intensities,
 //!    build profiles, compute statistics, etc.)
@@ -171,7 +171,7 @@ fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
     rt_ms_to_cycle: F,
 ) -> QueryRanges<impl Iterator<Item = TupleRange<f32>> + Clone + use<FH, Q, F>> {
     let im_range = if im_axis_filterable(run_mobility, &query.mobility_kind()) {
-        tolerance.mobility_range_f16(query.mobility_ook0())
+        query.mobility().window_f16()
     } else {
         Unrestricted
     };
@@ -649,8 +649,9 @@ mod mobility_gate_tests {
                 .unwrap(),
             )
             .unwrap(),
+            crate::ResolvedMobility::from_library(&eg, &crate::Tolerance::default().mobility),
         ));
-        let tol = PeakTolerance::default(); // mobility = Pct((3,3)) => Restricted for a finite value
+        let tol = PeakTolerance::default();
 
         // Ook0 run against the default Ook0 library => mobility filter is applied.
         let r = query_ranges(&agg, &tol, &MobilityKind::Ook0, |_| MS1CycleIndex::new(0));
@@ -695,7 +696,14 @@ mod mobility_gate_tests {
             .try_build()
             .unwrap();
         let collector: SpectralCollector<usize, f32> =
-            SpectralCollector::new(&ExtractionQuery::new(&source, rt));
+            SpectralCollector::new(&ExtractionQuery::new(
+                &source,
+                rt,
+                crate::ResolvedMobility::from_library(
+                    &source,
+                    &crate::Tolerance::default().mobility,
+                ),
+            ));
         let ranges = query_ranges(
             &collector,
             &PeakTolerance::default(),
@@ -722,10 +730,15 @@ mod mz_tolerance_tests {
     use crate::{
         ExtractionQuery,
         OwnedTarget,
+        ResolvedMobility,
         ResolvedRt,
         RtSelection,
     };
     use timscentroid::rt_mapping::CycleToRTMapping;
+
+    fn within_default(source: &OwnedTarget<usize>) -> ResolvedMobility {
+        ResolvedMobility::from_library(source, &crate::Tolerance::default().mobility)
+    }
 
     fn peak<T: RTIndex>(mz: f32, intensity: f32) -> IndexedPeak<T> {
         IndexedPeak {
@@ -768,7 +781,7 @@ mod mz_tolerance_tests {
         // Cycles 1 and 2 share an RT. Mapping the left edge back through
         // time would silently discard cycle 1.
         let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(2));
-        let query = ExtractionQuery::new(&source, rt);
+        let query = ExtractionQuery::new(&source, rt, within_default(&source));
         let tolerance = PeakTolerance::default();
         let mut trace =
             ChromatogramCollector::<usize, f32>::new(&query, index.ms1_cycle_mapping()).unwrap();
@@ -844,7 +857,7 @@ mod mz_tolerance_tests {
             index.ms1_cycle_mapping(),
         )
         .unwrap();
-        let query = ExtractionQuery::new(&source, rt);
+        let query = ExtractionQuery::new(&source, rt, within_default(&source));
         let tolerance = PeakTolerance::default();
         let mut original = SpectralCollector::<usize, MzMobilityStatsCollector>::new(&query);
         index.add_query(&mut original, &tolerance);
@@ -933,7 +946,7 @@ mod mz_tolerance_tests {
             index.ms1_cycle_mapping(),
         )
         .unwrap();
-        let query = ExtractionQuery::new(&source, rt);
+        let query = ExtractionQuery::new(&source, rt, within_default(&source));
         let tolerance = PeakTolerance::default();
         let mut chrom =
             ChromatogramCollector::<usize, f32>::new(&query, index.ms1_cycle_mapping()).unwrap();
@@ -1006,7 +1019,7 @@ mod mz_tolerance_tests {
                 index.ms1_cycle_mapping(),
             )
             .unwrap();
-            let query = ExtractionQuery::new(&source, rt);
+            let query = ExtractionQuery::new(&source, rt, within_default(&source));
             let mut spectrum = SpectralCollector::<usize, f32>::new(&query);
             index.add_query(&mut spectrum, &PeakTolerance::default());
             let (_, height) = spectrum.iter_fragments().next().unwrap();
@@ -1071,7 +1084,7 @@ mod mz_tolerance_tests {
             built.ms1_cycle_mapping(),
         )
         .unwrap();
-        let query = ExtractionQuery::new(&source, rt);
+        let query = ExtractionQuery::new(&source, rt, within_default(&source));
         let tolerance = PeakTolerance {
             ms1: MzTolerance::Absolute((0.01, 0.01)),
             ms2: MzTolerance::Absolute((0.05, 0.05)),

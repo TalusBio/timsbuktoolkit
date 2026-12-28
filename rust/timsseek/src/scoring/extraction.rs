@@ -206,11 +206,14 @@ mod tests {
         CycleToRTMapping,
         MS1CycleIndex,
     };
-    use timsquery::Tolerance;
     use timsquery::models::capabilities::TargetCapabilities;
     use timsquery::models::{
         Row,
         TargetColumnsBuilder,
+    };
+    use timsquery::{
+        ResolvedMobility,
+        Tolerance,
     };
 
     /// The reference the reusing path is checked against: a fresh collector
@@ -266,7 +269,11 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let query = ExtractionQuery::new(&source, rt);
+        let query = ExtractionQuery::new(
+            &source,
+            rt,
+            ResolvedMobility::from_library(&source, &Tolerance::default().mobility),
+        );
         assert_eq!(
             query.rt().range_millis(),
             TupleRange::try_new(90_000, 150_000).unwrap()
@@ -354,8 +361,9 @@ mod tests {
                     &index.0,
                 )
                 .unwrap();
-                let direct_query = ExtractionQuery::new(&query, rt);
-                let owned_query = ExtractionQuery::new(&materialized, rt);
+                let mobility = ResolvedMobility::from_library(&query, &tolerance.mobility);
+                let direct_query = ExtractionQuery::new(&query, rt, mobility);
+                let owned_query = ExtractionQuery::new(&materialized, rt, mobility);
                 let mut shifted_direct = timsquery::SpectralCollector::new(&direct_query);
                 let mut shifted_owned = timsquery::SpectralCollector::new(&owned_query);
                 crate::utils::elution_group_ops::shift_fragment_isotopes(&mut shifted_direct, 1);
@@ -411,6 +419,7 @@ mod tests {
                         &index.0,
                     )
                     .unwrap(),
+                    ResolvedMobility::from_library(&query, &tolerance.mobility),
                 ),
                 &index,
                 &tolerance.peak_tolerance(),

@@ -1,4 +1,5 @@
 pub mod cv;
+mod feature_table;
 pub mod lda;
 mod mlp;
 mod mlp_fold;

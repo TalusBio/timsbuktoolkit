@@ -1,5 +1,6 @@
 use crate::{
     ExtractionQuery,
+    ResolvedMobility,
     ResolvedRt,
 };
 use serde::Serialize;
@@ -12,6 +13,7 @@ use crate::models::base::{
     Chromatogram,
     MzMajorIntensityArray,
 };
+use crate::models::extraction_query::serialize_expected_mobility;
 use crate::traits::Target;
 use crate::traits::queriable_data::HasQueryData;
 use crate::{
@@ -26,13 +28,17 @@ use timscentroid::rt_mapping::{
 use timscentroid::utils::TupleRange;
 
 // TODO: rename to `ChromatogramAccumulator` -- struct carries query scalars
-// (id, mobility_ook0, etc.) alongside the accumulated chromatograms, but the
+// (id, mobility, etc.) alongside the accumulated chromatograms, but the
 // "Collector" name dates from when it owned a full Target. The query
 // and accumulator roles are now structurally separated; a rename would match.
 #[derive(Debug, Clone, Serialize)]
 pub struct ChromatogramCollector<T: KeyLike, V: ArrayElement + ValueLike> {
     // Query scalars carried from the eg at reset time.
-    pub mobility_ook0: f32,
+    #[serde(
+        rename = "mobility_ook0",
+        serialize_with = "serialize_expected_mobility"
+    )]
+    pub mobility: ResolvedMobility,
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
@@ -69,7 +75,7 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
     /// `max_cycles` cycles.
     pub fn with_capacity(limits: IonLimits, max_cycles: usize) -> Self {
         Self {
-            mobility_ook0: 0.0,
+            mobility: ResolvedMobility::unset(),
             rt: ResolvedRt::unset(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
@@ -127,7 +133,7 @@ impl<T: KeyLike, V: ValueLike + ArrayElement> ChromatogramCollector<T, V> {
             return Err(DataProcessingError::ExpectedNonEmptyData);
         }
 
-        self.mobility_ook0 = query.mobility_center();
+        self.mobility = query.mobility();
         self.rt = query.rt();
         self.precursor_mono_mz = eg.mono_precursor_mz();
         self.precursor_charge = eg.precursor_charge();
@@ -222,8 +228,8 @@ impl<T: KeyLike, V: ArrayElement + ValueLike> HasQueryData<T> for ChromatogramCo
         self.precursor_mono_mz
     }
 
-    fn mobility_ook0(&self) -> f32 {
-        self.mobility_ook0
+    fn mobility(&self) -> ResolvedMobility {
+        self.mobility
     }
 
     fn rt(&self) -> ResolvedRt {
@@ -275,6 +281,7 @@ mod tests {
                     .unwrap(),
                 )
                 .unwrap(),
+                ResolvedMobility::unset(),
             ),
             &rt_ms,
         )

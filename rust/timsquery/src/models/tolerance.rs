@@ -263,43 +263,6 @@ impl Tolerance {
     }
 
     // ============================================================================
-    // Ion Mobility Tolerance Methods
-    // ============================================================================
-    //
-    // Note: Mobility methods return OptionallyRestricted because mobility can be
-    // Unrestricted (match all mobilities).
-
-    /// Calculate ion mobility tolerance range (primary method, returns f32).
-    ///
-    /// This is the canonical mobility range method.
-    ///
-    /// # Arguments
-    ///
-    /// * `mobility` - Target ion mobility value (1/K0 in V*s/cm^2)
-    ///
-    /// # Returns
-    ///
-    /// - `Restricted(range)` - Mobility tolerance window
-    /// - `Unrestricted` - No mobility filtering
-    ///
-    /// # Tolerance Types
-    ///
-    /// - `MobilityTolerance::Absolute((low, high))`: Fixed mobility range
-    /// - `MobilityTolerance::Pct((low, high))`: Percentage of mobility value
-    /// - `MobilityTolerance::Unrestricted`: No mobility bounds
-    pub fn mobility_range(&self, mobility: f32) -> OptionallyRestricted<TupleRange<f32>> {
-        self.peak_tolerance().mobility_range(mobility)
-    }
-
-    /// Calculate ion mobility tolerance range (convenience method, returns f16).
-    ///
-    /// Same as [`mobility_range`](Self::mobility_range) but returns half-precision floats.
-    /// Useful for memory-efficient storage of mobility ranges.
-    pub fn mobility_range_f16(&self, mobility: f32) -> OptionallyRestricted<TupleRange<f16>> {
-        self.peak_tolerance().mobility_range_f16(mobility)
-    }
-
-    // ============================================================================
     // Quadrupole Isolation Tolerance Methods
     // ============================================================================
     //
@@ -374,7 +337,7 @@ impl Tolerance {
     /// # Example
     ///
     /// ```
-    /// use timsquery::Tolerance;
+    /// use timsquery::{ResolvedMobility, Tolerance};
     /// use timsquery::models::tolerance::MobilityTolerance;
     /// use timscentroid::utils::OptionallyRestricted;
     ///
@@ -382,8 +345,7 @@ impl Tolerance {
     ///     .with_mobility_tolerance(MobilityTolerance::Absolute((0.05, 0.05)));
     ///
     /// // Verify mobility tolerance is applied
-    /// let mob_range = tol.mobility_range(1.0);
-    /// match mob_range {
+    /// match ResolvedMobility::resolve(1.0, &tol.mobility).window() {
     ///     OptionallyRestricted::Restricted(range) => {
     ///         assert_eq!(range.start(), 0.95);
     ///         assert_eq!(range.end(), 1.05);
@@ -423,12 +385,12 @@ pub fn isolation_mzs(mono_mz: f64) -> impl Iterator<Item = f64> + Clone {
     std::iter::once(mono_mz)
 }
 
-/// Peak-domain tolerances. RT is already resolved on the extraction query.
+/// Tolerances around each ion's and precursor's m/z, the same for every query of
+/// a run. RT and mobility are resolved on the extraction query.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeakTolerance {
     pub ms1: MzTolerance,
     pub ms2: MzTolerance,
-    pub mobility: MobilityTolerance,
     pub quad: QuadTolerance,
 }
 impl Tolerance {
@@ -436,7 +398,6 @@ impl Tolerance {
         PeakTolerance {
             ms1: self.ms1,
             ms2: self.ms2,
-            mobility: self.mobility.clone(),
             quad: self.quad.clone(),
         }
     }
@@ -469,36 +430,6 @@ impl MzTolerance {
 }
 
 impl PeakTolerance {
-    /// Starts at zero at the lowest: a window can be wider than its center.
-    pub fn mobility_range(&self, mobility: f32) -> OptionallyRestricted<TupleRange<f32>> {
-        let window = |low: f32, high: f32| {
-            Restricted(
-                ((mobility - low).max(0.0), mobility + high)
-                    .try_into()
-                    .unwrap(),
-            )
-        };
-        match self.mobility {
-            MobilityTolerance::Absolute((low, high)) => window(low, high),
-            MobilityTolerance::Pct((low, high)) => {
-                window(mobility * (low / 100.0), mobility * (high / 100.0))
-            }
-            MobilityTolerance::Unrestricted => Unrestricted,
-        }
-    }
-
-    pub fn mobility_range_f16(&self, mobility: f32) -> OptionallyRestricted<TupleRange<f16>> {
-        let tmp = self.mobility_range(mobility);
-        match tmp {
-            Restricted(x) => Restricted(
-                (f16::from_f32(x.start()), f16::from_f32(x.end()))
-                    .try_into()
-                    .unwrap(),
-            ),
-            Unrestricted => Unrestricted,
-        }
-    }
-
     /// Each of `mzs` widened by the quadrupole tolerance.
     pub fn isolation_ranges<M: Iterator<Item = f64> + Clone>(
         &self,
@@ -527,31 +458,6 @@ impl PeakTolerance {
                 );
                 (mz_low, mz_high).try_into().unwrap()
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mobility_window_wider_than_its_center_starts_at_zero() {
-        for mobility in [
-            MobilityTolerance::Absolute((1.2, 1.2)),
-            MobilityTolerance::Pct((150.0, 150.0)),
-        ] {
-            let tolerance = PeakTolerance {
-                ms1: MzTolerance::Ppm((10.0, 10.0)),
-                ms2: MzTolerance::Ppm((10.0, 10.0)),
-                mobility,
-                quad: QuadTolerance::Absolute((0.1, 0.1)),
-            };
-            let Restricted(range) = tolerance.mobility_range_f16(0.8) else {
-                panic!("the window is restricted");
-            };
-            assert_eq!(range.start(), f16::ZERO);
-            assert!(range.end() > f16::from_f32(1.9));
         }
     }
 }
