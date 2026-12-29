@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 alloc_track = { path = "../alloc_track" }
-geo = {version="0.31", features = ["serde"]}
+geo = {version="0.33", features = ["serde"]}
 geo-types = { version = "0.7", features = ["serde"] }
 
 # Workspace

@@ -1409,7 +1409,8 @@ impl eframe::App for ViewerApp {
         std::time::Duration::from_secs(5)
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.handle_vim_keys(ctx);
 
         // Handle screenshot state machine
@@ -1438,7 +1439,7 @@ impl eframe::App for ViewerApp {
             calibration: &mut self.calibration,
         };
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             DockArea::new(&mut self.dock_state)
                 .style(Style::from_egui(ui.style().as_ref()))
                 .show_inside(ui, &mut tab_viewer);

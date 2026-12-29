@@ -119,10 +119,10 @@ impl SimApp {
 }
 
 impl eframe::App for SimApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::SidePanel::left("controls")
-            .default_width(320.0)
-            .show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::left("controls")
+            .default_size(320.0)
+            .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.dirty |= controls(ui, &mut self.params, &mut self.dist_controls);
                     ui.separator();
@@ -131,11 +131,11 @@ impl eframe::App for SimApp {
             });
 
         if self.dirty {
-            self.recompute(ctx);
+            self.recompute(ui.ctx());
         }
-        self.resample_if_stale(ctx);
+        self.resample_if_stale(ui.ctx());
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             // Every section is collapsible (a collapsed one is not laid out at
             // all, so hiding a plot also skips its rendering cost), and the
             // stack still exceeds most window heights when all are open.

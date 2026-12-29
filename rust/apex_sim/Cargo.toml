@@ -15,18 +15,17 @@ required-features = ["gui"]
 default = ["gui"]
 # GUI feature: pulls the egui/eframe stack. Disable (--no-default-features) to
 # build just the simulation + scoring + bench, e.g. in CI, without egui/winit.
-gui = ["dep:egui", "dep:eframe", "dep:egui_plot"]
+gui = ["dep:egui", "dep:eframe", "dep:egui_plot", "dep:winit"]
 
 [dependencies]
 timsseek = { path = "../timsseek" }
 timsquery = { path = "../timsquery" }
 
 # GUI (optional, gated behind the `gui` feature)
-egui = { version = "0.33", features = ["rayon"], optional = true }
-eframe = { version = "0.33", default-features = true, features = [
-  "default_fonts",
-], optional = true }
-egui_plot = { version = "0.34", optional = true }
+egui = { workspace = true, optional = true }
+eframe = { workspace = true, optional = true }
+egui_plot = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
 
 # Deterministic synthetic-data RNG
 rand = "0.9"
