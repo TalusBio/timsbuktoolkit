@@ -210,6 +210,8 @@ pub struct PipelineReport {
     pub targets_at_1pct_qval: usize,
     pub targets_at_5pct_qval: usize,
     pub targets_at_10pct_qval: usize,
+    /// Of the library written from this run; `None` when none was.
+    pub empirical_library_entries: Option<usize>,
 
     // Skip breakdown per phase (peptides that entered the phase but did not
     // produce a result, grouped by reason).

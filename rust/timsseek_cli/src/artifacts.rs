@@ -31,6 +31,8 @@ pub(crate) const SUMMARY_JSON: &str = "summary.json";
 const LEGACY_PERFORMANCE_REPORT: &str = "performance_report.json";
 pub(crate) const FEATURE_STATS_TSV: &str = "results.feature_stats.tsv";
 pub(crate) const FEATURE_IMPORTANCE_TSV: &str = "results.feature_importance.tsv";
+/// The confident peptides as this run measured them.
+pub(crate) const EMPIRICAL_LIBRARY: &str = "empirical.mzspeclib.txt.gz";
 pub(crate) const RUN_REPORT: &str = "run_report.json";
 pub(crate) const CONFIG_USED: &str = "config_used.json";
 
@@ -53,6 +55,7 @@ pub(crate) const PER_SAMPLE_ARTIFACTS: &[&str] = &[
     LEGACY_PERFORMANCE_REPORT,
     FEATURE_STATS_TSV,
     FEATURE_IMPORTANCE_TSV,
+    EMPIRICAL_LIBRARY,
 ];
 
 /// The suffix a library predicted by a search is written under: mzSpecLib text,

@@ -225,6 +225,8 @@ struct RescoredCounts {
     targets_at_1pct_qval: usize,
     targets_at_5pct_qval: usize,
     targets_at_10pct_qval: usize,
+    /// Null when no library was written.
+    empirical_library_entries: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -272,6 +274,7 @@ impl<'a> Outcome<'a> {
             targets_at_1pct_qval,
             targets_at_5pct_qval,
             targets_at_10pct_qval,
+            empirical_library_entries,
             phase3_skips,
             dropped_cycles: _,
             rejected_peaks: _,
@@ -282,6 +285,7 @@ impl<'a> Outcome<'a> {
         if *raw_scores {
             assert_eq!(written, scored);
             assert_eq!(*competed, TargetDecoyCounts::default());
+            assert_eq!(*empirical_library_entries, None);
             return Self::Raw {
                 counts: RawCounts {
                     targets_scored: scored.targets,
@@ -319,6 +323,7 @@ impl<'a> Outcome<'a> {
                 targets_at_1pct_qval: *targets_at_1pct_qval,
                 targets_at_5pct_qval: *targets_at_5pct_qval,
                 targets_at_10pct_qval: *targets_at_10pct_qval,
+                empirical_library_entries: *empirical_library_entries,
             },
             skips: RescoredSkips {
                 phase1: &phase1_detail.skips,
@@ -555,6 +560,7 @@ mod tests {
             targets_at_1pct_qval: 1,
             targets_at_5pct_qval: 2,
             targets_at_10pct_qval: 3,
+            empirical_library_entries: Some(6),
             phase3_skips: SkipCounts {
                 precursor_out_of_fragmented_range: 3,
                 ..SkipCounts::default()
@@ -589,7 +595,8 @@ mod tests {
                     "targets_scored": 5, "decoys_scored": 4,
                     "targets_after_competition": 3, "decoys_after_competition": 2,
                     "targets_written": 2, "decoys_written": 1,
-                    "targets_at_1pct_qval": 1, "targets_at_5pct_qval": 2, "targets_at_10pct_qval": 3
+                    "targets_at_1pct_qval": 1, "targets_at_5pct_qval": 2, "targets_at_10pct_qval": 3,
+                    "empirical_library_entries": 6
                 },
                 "skips": {"phase1": expected_skips(0, 2), "phase3": expected_skips(3, 0)},
                 "timings_ms": {
@@ -614,6 +621,7 @@ mod tests {
             total_after_competition: 0,
             competed: TargetDecoyCounts::default(),
             written: report.scored,
+            empirical_library_entries: None,
             ..report
         };
         assert_summary(

@@ -57,12 +57,12 @@ use crate::scoring::query_bounds::QueryBounds;
 use crate::traits::Ms2WindowAccess;
 use crate::utils::maybe_par;
 
-const WATER: f64 = 18.010_565;
+pub(crate) const WATER: f64 = 18.010_565;
 const C13_STEP: f64 = 1.003_354_835;
 /// Cycles read on each side of the apex.
 const APEX_RADIUS: usize = 2;
 /// Ions outside are not looked for. Neither are 3+ and higher fragments.
-const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
+pub(crate) const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
 /// Largest gap between a library precursor and its sequence mass, in Da: above
 /// any measurement error, below any modification.
 const PRECURSOR_MASS_TOLERANCE: f64 = 0.1;
@@ -132,6 +132,18 @@ impl ByIons {
     }
 }
 
+/// One peptide's residue masses, modifications included.
+pub(crate) struct PeptideMasses {
+    pub(crate) residues: SmallVec<[f64; 32]>,
+    /// Of the whole peptide, uncharged.
+    pub(crate) neutral: f64,
+}
+
+/// The fragment charges looked for in a precursor of `charge`.
+pub(crate) fn fragment_charges(charge: u8) -> std::ops::RangeInclusive<u8> {
+    1..=charge.saturating_sub(1).clamp(1, 2)
+}
+
 /// Monoisotopic masses of the residues and of every modification the library
 /// names. Unresolved ones stay out, and peptides carrying them go unmeasured.
 pub(crate) struct ResidueMasses {
@@ -171,6 +183,19 @@ impl ResidueMasses {
             residues,
             modifications,
         }
+    }
+
+    /// The masses of `query`'s peptide; `None` when one is unknown, or when they
+    /// do not add up to the precursor the library lists.
+    pub(crate) fn of_query(&self, query: &RefQuery<'_>) -> Option<PeptideMasses> {
+        let residues = self.peptide(query.analyte().peptide.known()?)?;
+        // Fragment masses come from the sequence: a library's measured precursor
+        // m/z would carry its error into every y ion.
+        let neutral = residues.iter().sum::<f64>() + WATER;
+        let charge = f64::from(query.precursor_charge());
+        let listed_neutral = (query.mono_precursor_mz() - PROTON_MASS) * charge;
+        ((neutral - listed_neutral).abs() <= PRECURSOR_MASS_TOLERANCE)
+            .then_some(PeptideMasses { residues, neutral })
     }
 
     /// Residue masses with each modification added at its site.
@@ -288,23 +313,11 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         apex: usize,
         mobility: ResolvedMobility,
     ) -> ByIons {
-        let Some(masses) = query
-            .analyte()
-            .peptide
-            .known()
-            .and_then(|peptide| self.masses.peptide(peptide))
-        else {
+        let Some(PeptideMasses { residues, neutral }) = self.masses.of_query(query) else {
             return ByIons::MISSING;
         };
         let parent = query.mono_precursor_mz();
         let charge = query.precursor_charge();
-        // Fragment masses come from the sequence: a library's measured precursor
-        // m/z would carry its error into every y ion.
-        let neutral = masses.iter().sum::<f64>() + WATER;
-        let listed_neutral = (parent - PROTON_MASS) * f64::from(charge);
-        if (neutral - listed_neutral).abs() > PRECURSOR_MASS_TOLERANCE {
-            return ByIons::MISSING;
-        }
         let last_cycle = self.index.ms1_cycle_mapping().len() - 1;
         assert!(apex <= last_cycle, "apex={apex} last_cycle={last_cycle}");
         // The windows and mobilities the normal extraction reads for this query.
@@ -345,7 +358,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             hint: CycleHint::default(),
         };
         let listed: SmallVec<[f64; 32]> = query.iter_fragments_refs().map(|(_, mz)| mz).collect();
-        self.ladder(&masses, neutral, parent, charge, &listed, &mut apex)
+        self.ladder(&residues, neutral, parent, charge, &listed, &mut apex)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -366,7 +379,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             let mut site = [0.0_f64; 2];
             let mut site_total = 0.0;
             for (s, base) in [prefix, neutral - prefix].into_iter().enumerate() {
-                for z in 1..=charge.saturating_sub(1).clamp(1, 2) {
+                for z in fragment_charges(charge) {
                     let mz = base / f64::from(z) + PROTON_MASS;
                     if !FRAGMENT_MZ.contains(&mz) {
                         continue;

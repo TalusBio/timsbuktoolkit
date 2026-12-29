@@ -45,7 +45,8 @@ its row assembly, and batch scorers; `competition`: structural dedup and
 one winner per competition group, reporting each outcome to the caller;
 `blocks::by_ions`: every theoretical b/y ion at the apex, measured after
 competition on the winners only and left NaN in raw output and when decoys are
-derived; `ms2_background`: the chance of a peak where each ion is searched;
+derived; `empirical`: the b/y ions of the confident targets as the run measured
+them, read after rescoring; `ms2_background`: the chance of a peak where each ion is searched;
 `params`: `ScoringParams`, the
 `[scoring]` section (main smoothing and apex-profile knobs, validated as they
 are deserialized); `plan`: the library's `ScoringPlan` (geometry decisions);
@@ -155,6 +156,17 @@ coverage, precursor-isotope method/reasons, fragment-isotope availability, and
 `decoys` (requested policy, resolved strategy, reason, stored-decoy count).
 Per-file `pipeline.raw_scores` records whether raw scoring was used.
 
+Each rescored run with an RT curve also writes `empirical.mzspeclib.txt.gz`, a
+library of its confident targets that a later search can use
+(`--no-empirical-library` turns it off). An entry has the strongest b and y ions of
+its sequence, with water and ammonia losses, at their measured intensities; the
+observed mobility; and the observed RT mapped back to the searched library's axis,
+so libraries from several runs of one search library share an axis. It has no
+decoys, so a search of it derives them. The peaks stay in memory through rescoring,
+because only its q-values tell which targets are confident. Limits and the reasons
+to leave a target out are in
+[`empirical.rs`](../rust/timsseek/src/scoring/empirical.rs).
+
 Each sample directory holds a `summary.json` describing that one run, against
 the library it was actually searched with:
 
@@ -170,7 +182,8 @@ the library it was actually searched with:
 - `score_kind` (`raw` or `rescored`), and per kind `counts`, `skips` and
   `timings_ms`. Counts are split by label: `targets_scored`/`decoys_scored`,
   `targets_written`/`decoys_written`, and for rescored runs
-  `targets_after_competition`/`decoys_after_competition`. Raw scores carry no
+  `targets_after_competition`/`decoys_after_competition` and
+  `empirical_library_entries` (null when no library was written). Raw scores carry no
   fields for the stages they skip.
 
 `input_checksum` is the SHA-256 of the raw files the reader reads (manifest

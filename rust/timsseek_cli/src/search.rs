@@ -253,6 +253,7 @@ pub(super) struct SearchSetup<'a> {
     overwrite: bool,
     pub(super) max_qvalue: f32,
     pub(super) no_feature_stats: bool,
+    pub(super) no_empirical_library: bool,
 }
 
 impl SearchSetup<'_> {
@@ -810,6 +811,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
             overwrite: validated.overwrite,
             max_qvalue: args.max_qvalue,
             no_feature_stats: args.no_feature_stats,
+            no_empirical_library: args.no_empirical_library,
         };
 
         let sample_name = match sample_name_from_uri(raw_uri) {
@@ -867,6 +869,9 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                         "{sample_dest}/{}",
                         artifacts::FEATURE_IMPORTANCE_TSV
                     ));
+                }
+                if report.empirical_library_entries.is_some() {
+                    outputs.push(format!("{sample_dest}/{}", artifacts::EMPIRICAL_LIBRARY));
                 }
                 run_report.files.push(timsseek::scoring::FileReport {
                     file_name: raw_uri.clone(),

@@ -273,6 +273,7 @@ fn assert_rescored_counts(summary: &Value, targets_written: u32) {
             "targets_after_competition": 8, "decoys_after_competition": 8,
             "targets_written": targets_written, "decoys_written": 0,
             "targets_at_1pct_qval": 0, "targets_at_5pct_qval": 0, "targets_at_10pct_qval": 0,
+            "empirical_library_entries": null,
         })
     );
 }

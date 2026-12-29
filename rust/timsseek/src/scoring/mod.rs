@@ -4,6 +4,7 @@ pub mod apex_finding;
 pub mod blocks;
 pub mod competition;
 mod denoise;
+pub mod empirical;
 pub mod extraction;
 mod ms2_background;
 pub mod offsets;
