@@ -384,14 +384,18 @@ pub(crate) trait FoldDataset: Sync {
     /// The row partition.
     fn get_fold(&self, i: usize) -> usize;
     fn is_decoy(&self, i: usize) -> bool;
-    /// Per fold, the feature means and missing shares over `fold_rows[fold]`,
-    /// beside `importance[fold]` ([`FoldModel::importance`]; `None` for a fold
-    /// without a model).
-    fn feature_stats(
-        &self,
-        fold_rows: &[Vec<usize>],
-        importance: &[Option<Vec<f32>>],
-    ) -> RescoreFeatureStats;
+    /// Mean and missing share of each feature over all rows.
+    fn feature_stats(&self) -> Vec<FeatureStat>;
+    /// Names a model's [`FoldModel::importance`], one entry per feature.
+    fn importance_by_feature(&self, by_column: &[f32]) -> Vec<(Arc<str>, f32)> {
+        let names = self.column_names();
+        assert_eq!(by_column.len(), names.len());
+        names
+            .iter()
+            .cloned()
+            .zip(by_column.iter().copied())
+            .collect()
+    }
 }
 
 /// A dataset whose rows are read as `f64`, with missing values as NaN.
@@ -447,12 +451,8 @@ impl<T: FeatureLike + Sync> FoldDataset for StreamingDataset<'_, T> {
         self.data[i].get_y() <= 0.5
     }
 
-    fn feature_stats(
-        &self,
-        fold_rows: &[Vec<usize>],
-        importance: &[Option<Vec<f32>>],
-    ) -> RescoreFeatureStats {
-        raw_feature_stats(self, fold_rows, importance)
+    fn feature_stats(&self) -> Vec<FeatureStat> {
+        raw_feature_stats(self)
     }
 }
 
@@ -564,12 +564,8 @@ impl FoldDataset for RowMajorDataset {
         self.features.responses[i] <= 0.5
     }
 
-    fn feature_stats(
-        &self,
-        fold_rows: &[Vec<usize>],
-        importance: &[Option<Vec<f32>>],
-    ) -> RescoreFeatureStats {
-        raw_feature_stats(self, fold_rows, importance)
+    fn feature_stats(&self) -> Vec<FeatureStat> {
+        raw_feature_stats(self)
     }
 }
 
@@ -776,9 +772,8 @@ impl PrecomputedFeatures {
     }
 }
 
-/// Per-feature summary within a fold. `mean` is computed over finite
-/// values only (NaN/+-Inf skipped). `nan_ratio` is the fraction of
-/// non-finite values seen for this feature in the fold (0.0..=1.0).
+/// One feature over all rows. `mean` covers the finite values; `nan_ratio` is
+/// the share of the others (0.0..=1.0).
 #[derive(Debug)]
 pub struct FeatureStat {
     pub name: Arc<str>,
@@ -786,95 +781,76 @@ pub struct FeatureStat {
     pub nan_ratio: f32,
 }
 
-/// Per-fold feature statistics in dataset column order. Feature importance is
-/// sorted descending and includes only finite reported values.
+/// What one fold's model used, sorted descending. Only finite reported values.
 #[derive(Debug)]
-pub struct FoldStats {
+pub struct FoldImportance {
     pub fold: u8,
-    pub feature_stats: Vec<FeatureStat>,
     pub feature_importance: Vec<(Arc<str>, f32)>,
 }
 
-pub type RescoreFeatureStats = Vec<FoldStats>;
-
-/// Pairs each finite value with its name, largest first. Zero is a value; NaN
-/// means unreported. Equal values keep column order.
-pub(crate) fn ranked_importance(names: &[Arc<str>], values: &[f32]) -> Vec<(Arc<str>, f32)> {
-    assert_eq!(values.len(), names.len());
-    let mut pairs: Vec<(Arc<str>, f32)> = names
-        .iter()
-        .cloned()
-        .zip(values.iter().copied())
-        .filter(|(_, value)| value.is_finite())
-        .collect();
-    pairs.sort_by(|a, b| b.1.total_cmp(&a.1));
-    pairs
+/// The features are the same for every fold; each fold has its own model.
+#[derive(Debug)]
+pub struct RescoreFeatureStats {
+    pub features: Vec<FeatureStat>,
+    pub folds: Vec<FoldImportance>,
 }
 
-/// [`FoldDataset::feature_stats`] computed from the rows' own values. The
-/// callers pass the rows each fold's model SCORED.
-fn raw_feature_stats<D: RawRows>(
-    data: &D,
-    fold_rows: &[Vec<usize>],
-    importance: &[Option<Vec<f32>>],
-) -> RescoreFeatureStats {
-    assert_eq!(fold_rows.len(), importance.len());
-    let names = data.column_names();
-    let mut out: RescoreFeatureStats = Vec::with_capacity(fold_rows.len());
-    let mut row_buf = vec![0.0f64; names.len()];
-    for (fold, (rows, importance)) in fold_rows.iter().zip(importance).enumerate() {
-        // Keep finite importances, including zero; NaN means unreported.
-        let importance: Vec<(Arc<str>, f32)> = importance
-            .as_ref()
-            .map_or_else(Vec::new, |weights| ranked_importance(names, weights));
-
-        // --- Per-feature finite-only means + NaN ratio ---
-        let mut sums: Vec<f64> = vec![0.0; names.len()];
-        let mut finite_counts: Vec<u32> = vec![0; names.len()];
-        let mut nan_counts: Vec<u32> = vec![0; names.len()];
-        let mut n: usize = 0;
-        for &i in rows.iter() {
-            // Read from the dataset (the exact columns the model trained
-            // on) rather than re-walking a per-record feature fn, so the
-            // stats align with `names` by construction even when features
-            // are supplied externally.
-            data.get_values(i, &mut row_buf);
-            for (j, &v) in row_buf.iter().enumerate() {
-                if v.is_finite() {
-                    sums[j] += v;
-                    finite_counts[j] += 1;
-                } else {
-                    nan_counts[j] += 1;
-                }
-            }
-            n += 1;
+impl RescoreFeatureStats {
+    /// `models[f]` is fold `f`'s model.
+    pub(crate) fn new<'a, D: FoldDataset, M: FoldModel<D> + 'a>(
+        data: &D,
+        models: impl IntoIterator<Item = &'a M>,
+    ) -> Self {
+        let folds = models
+            .into_iter()
+            .enumerate()
+            .map(|(fold, model)| FoldImportance {
+                fold: fold as u8,
+                feature_importance: ranked(data.importance_by_feature(&model.importance())),
+            })
+            .collect();
+        Self {
+            features: data.feature_stats(),
+            folds,
         }
-        let feature_stats: Vec<FeatureStat> = if n > 0 {
-            names
-                .iter()
-                .zip(sums.iter())
-                .zip(finite_counts.iter())
-                .zip(nan_counts.iter())
-                .map(|(((name, s), fc), nc)| {
-                    let mean = if *fc > 0 { *s / *fc as f64 } else { f64::NAN };
-                    FeatureStat {
-                        name: Arc::clone(name),
-                        mean: mean as f32,
-                        nan_ratio: *nc as f32 / n as f32,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        out.push(FoldStats {
-            fold: fold as u8,
-            feature_stats,
-            feature_importance: importance,
-        });
     }
-    out
+}
+
+/// Finite values, largest first. Zero is a value; NaN means unreported. Equal
+/// values keep their order.
+fn ranked(mut importance: Vec<(Arc<str>, f32)>) -> Vec<(Arc<str>, f32)> {
+    importance.retain(|(_, value)| value.is_finite());
+    importance.sort_by(|a, b| b.1.total_cmp(&a.1));
+    importance
+}
+
+/// [`FoldDataset::feature_stats`] computed from the rows' own values.
+fn raw_feature_stats<D: RawRows>(data: &D) -> Vec<FeatureStat> {
+    let names = data.column_names();
+    let nrows = data.nrows();
+    let mut row = vec![0.0f64; names.len()];
+    let mut sums = vec![0.0f64; names.len()];
+    let mut finite = vec![0usize; names.len()];
+    for i in 0..nrows {
+        data.get_values(i, &mut row);
+        for ((sum, finite), &value) in sums.iter_mut().zip(&mut finite).zip(&row) {
+            if value.is_finite() {
+                *sum += value;
+                *finite += 1;
+            }
+        }
+    }
+    names
+        .iter()
+        .zip(sums)
+        .zip(finite)
+        .map(|((name, sum), finite)| FeatureStat {
+            name: name.clone(),
+            // NaN when no row has a value.
+            mean: (sum / finite as f64) as f32,
+            nan_ratio: (nrows - finite) as f32 / nrows as f32,
+        })
+        .collect()
 }
 
 /// Cross-fits one model per fold: model `f` fits on the rows outside fold `f`
@@ -1136,19 +1112,16 @@ impl<T: FeatureLike + Sync, D: FoldDataset, M: FoldModel<D>> CrossValidatedScore
         &self.data
     }
 
-    /// Compute per-fold feature means + per-fold model importance.
-    ///
-    /// The stats for fold `f` summarize `fold_rows[f]`: the rows fold `f`'s
-    /// model SCORED, not the rows it trained on (the same convention as the LDA
-    /// cross-fit). Folds with no fitted
-    /// model (shouldn't happen post-fit) produce empty maps.
+    /// # Panics
+    /// If a fold has no fitted model.
     pub(crate) fn feature_stats(&self) -> RescoreFeatureStats {
-        let importance: Vec<Option<Vec<f32>>> = self
-            .fold_models
-            .iter()
-            .map(|model| model.as_ref().map(M::importance))
-            .collect();
-        self.features.feature_stats(&self.fold_rows, &importance)
+        assert_eq!(self.fold_models.len(), self.fold_rows.len());
+        RescoreFeatureStats::new(
+            &self.features,
+            self.fold_models
+                .iter()
+                .map(|model| model.as_ref().expect("the fold was fitted")),
+        )
     }
 
     /// THE fold partition this scorer built: `fold_rows[f]` is the rows with
@@ -1504,9 +1477,8 @@ mod test {
             vec![Arc::from("unreported"), Arc::from("zero"), Arc::from("big")],
             1,
         );
-        let stats = dataset.feature_stats(&[vec![0, 1]], &[Some(vec![f32::NAN, 0.0, 2.5])]);
+        let imp = ranked(dataset.importance_by_feature(&[f32::NAN, 0.0, 2.5]));
 
-        let imp = &stats[0].feature_importance;
         // Gain-descending, and the genuine zero SURVIVES.
         assert_eq!(
             imp.iter().map(|(n, v)| (&**n, *v)).collect::<Vec<_>>(),
@@ -1518,9 +1490,6 @@ mod test {
             !imp.iter().any(|(n, _)| &**n == "unreported"),
             "a NAN importance means 'not reported' and must be absent: {imp:?}"
         );
-
-        // The stats half is unaffected by the sentinel: it is always full width.
-        assert_eq!(stats[0].feature_stats.len(), 3);
     }
 
     /// Forust reports only columns it split on; other columns are NaN.
@@ -1542,7 +1511,7 @@ mod test {
         );
         scorer.fit().unwrap();
 
-        for fold in scorer.feature_stats() {
+        for fold in scorer.feature_stats().folds {
             let names: Vec<&str> = fold
                 .feature_importance
                 .iter()

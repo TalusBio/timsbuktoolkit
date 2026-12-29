@@ -16,10 +16,7 @@ use crate::ml::cv::{
     FeatureLike,
     FeatureStat,
     FoldDataset,
-    FoldStats,
-    RescoreFeatureStats,
     fold_index,
-    ranked_importance,
 };
 use crate::utils::maybe_par;
 use std::sync::Arc;
@@ -77,44 +74,82 @@ impl Moments {
         self.not_binary = not_binary;
     }
 
-    fn rows(&self) -> u64 {
-        self.observed + self.missing
-    }
-
-    /// `None` for a feature that was never observed or never varied.
-    fn usable_std(&self) -> Option<f64> {
+    /// A 0/1 feature is not standardized: a flag that is set in few rows would
+    /// become an outlier in each of them.
+    fn scaling(&self) -> Scaling {
         if self.observed == 0 {
-            return None;
+            return Scaling::NeverObserved;
         }
         let std = (self.m2 / self.observed as f64).sqrt();
         assert!(std.is_finite(), "feature spread is not finite: {self:?}");
-        (std > MIN_STD).then_some(std)
-    }
-
-    /// `None` for a feature with no [`Self::usable_std`]. A 0/1 feature keeps its
-    /// values: scaling a flag that is set in few rows would make it an outlier
-    /// in each of them.
-    fn scale(&self, feature: usize) -> Option<Scale> {
-        let std = self.usable_std()?;
-        let (mean, inv_std) = if self.not_binary == 0 {
-            (0.0, 1.0)
+        if std <= MIN_STD {
+            Scaling::Constant
+        } else if self.not_binary == 0 {
+            Scaling::Flag
         } else {
-            (self.mean, 1.0 / std)
-        };
-        Some(Scale {
-            feature,
-            mean,
-            inv_std,
-        })
+            Scaling::Standardize {
+                mean: self.mean,
+                inv_std: 1.0 / std,
+            }
+        }
     }
 }
 
-/// How one kept feature becomes a column of the table.
-struct Scale {
-    /// Position in [`FeatureTable::features`].
-    feature: usize,
-    mean: f64,
-    inv_std: f64,
+/// What the table does with one feature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Scaling {
+    /// Missing in every row: gets no column.
+    NeverObserved,
+    /// The same value in every row that has one: gets no column.
+    Constant,
+    /// Only 0 and 1: stored as it is.
+    Flag,
+    /// Stored as `(value - mean) * inv_std`.
+    Standardize { mean: f64, inv_std: f64 },
+}
+
+impl Scaling {
+    fn has_column(self) -> bool {
+        match self {
+            Self::NeverObserved | Self::Constant => false,
+            Self::Flag | Self::Standardize { .. } => true,
+        }
+    }
+}
+
+/// Where each candidate's row sits in the table: the rows of a fold are adjacent.
+///
+/// 8 candidates in 3 folds. The folds are the slots `0..3`, `3..6` and `6..8`:
+///
+/// ```text
+/// fold        0       1       2
+/// slot        0 1 2 | 3 4 5 | 6 7
+/// candidate   0 3 6 | 1 4 7 | 2 5
+/// ```
+#[derive(Debug, Clone, Copy)]
+struct FoldLayout {
+    candidates: usize,
+    n_folds: usize,
+}
+
+impl FoldLayout {
+    /// First slot of `fold`. When the split is uneven, the first folds hold one
+    /// extra candidate each.
+    fn start(self, fold: usize) -> usize {
+        fold * (self.candidates / self.n_folds) + fold.min(self.candidates % self.n_folds)
+    }
+
+    fn slot(self, candidate: usize) -> usize {
+        self.start(fold_index(candidate, self.n_folds)) + candidate / self.n_folds
+    }
+
+    /// The inverse of [`Self::slot`].
+    fn candidate(self, slot: usize) -> usize {
+        let fold = (1..self.n_folds)
+            .take_while(|&fold| self.start(fold) <= slot)
+            .count();
+        fold + (slot - self.start(fold)) * self.n_folds
+    }
 }
 
 /// No feature varied across the rows, so there is nothing to train on.
@@ -134,21 +169,22 @@ impl std::fmt::Display for NoUsableFeatures {
     }
 }
 
+/// Features `a`, `b`, `c` where `b` is constant: `features`, `moments` and
+/// `scalings` have 3 entries, `columns` is `[a, c]`, and every slot holds 2 values.
+///
+/// ```text
+/// values   a c | a c | a c | ...
+/// slot      0     1     2
+/// ```
 pub(crate) struct FeatureTable {
-    /// Every feature offered, dropped ones included.
     features: Vec<Arc<str>>,
-    /// The kept ones, by column.
+    moments: Vec<Moments>,
+    scalings: Vec<Scaling>,
     columns: Vec<Arc<str>>,
-    /// By column.
-    scales: Vec<Scale>,
-    /// `[fold][feature]`, before scaling.
-    moments: Vec<Vec<Moments>>,
-    /// Row-major. Row `i` sits in slot [`Self::slot`].
+    layout: FoldLayout,
     values: Vec<f32>,
-    /// By slot, so that training does not have to read the candidates.
+    /// By slot.
     decoys: Vec<bool>,
-    /// First slot of each fold, then the row count.
-    fold_starts: Vec<usize>,
 }
 
 impl FeatureTable {
@@ -164,59 +200,36 @@ impl FeatureTable {
         write_row: &(dyn Fn(&T, &mut [f64]) + Sync),
     ) -> Result<Self, NoUsableFeatures> {
         assert!(n_folds > 0, "n_folds must be positive");
-        let moments = scan(data, &features, n_folds, write_row);
-        let mut scales = Vec::with_capacity(features.len());
-        let mut dropped = Vec::with_capacity(features.len());
-        for (feature, name) in features.iter().enumerate() {
-            let mut all = Moments::default();
-            for fold in &moments {
-                all.merge(&fold[feature]);
-            }
-            match all.scale(feature) {
-                Some(scale) => scales.push(scale),
-                None => dropped.push(&**name),
-            }
-        }
-        if !dropped.is_empty() {
-            tracing::warn!(
-                "Rescoring dropped {}/{} features (missing or constant in all {} rows): {:?}",
-                dropped.len(),
-                features.len(),
-                data.len(),
-                dropped,
-            );
-        }
-        if scales.is_empty() {
+        let moments = scan(data, &features, write_row);
+        let scalings: Vec<Scaling> = moments.iter().map(Moments::scaling).collect();
+        warn_dropped(&features, &scalings, data.len());
+        let columns: Vec<Arc<str>> = features
+            .iter()
+            .zip(&scalings)
+            .filter(|(_, scaling)| scaling.has_column())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if columns.is_empty() {
             return Err(NoUsableFeatures {
                 features: features.len(),
                 rows: data.len(),
             });
         }
 
-        let columns = scales
-            .iter()
-            .map(|scale| features[scale.feature].clone())
-            .collect();
-
-        let mut fold_starts = Vec::with_capacity(n_folds + 1);
-        fold_starts.push(0);
-        for fold in 0..n_folds {
-            let rows = data.len().saturating_sub(fold).div_ceil(n_folds);
-            fold_starts.push(fold_starts[fold] + rows);
-        }
-        assert_eq!(fold_starts[n_folds], data.len());
-
+        let layout = FoldLayout {
+            candidates: data.len(),
+            n_folds,
+        };
         let mut table = Self {
-            values: Vec::new(),
-            decoys: (0..n_folds)
-                .flat_map(|fold| data.iter().skip(fold).step_by(n_folds))
-                .map(|row| row.get_y() <= 0.5)
-                .collect(),
             features,
-            columns,
-            scales,
             moments,
-            fold_starts,
+            scalings,
+            columns,
+            layout,
+            values: Vec::new(),
+            decoys: (0..data.len())
+                .map(|slot| data[layout.candidate(slot)].get_y() <= 0.5)
+                .collect(),
         };
         table.values = table.fill(data, write_row);
         Ok(table)
@@ -224,7 +237,6 @@ impl FeatureTable {
 
     fn fill<T: Sync>(&self, data: &[T], write_row: &(dyn Fn(&T, &mut [f64]) + Sync)) -> Vec<f32> {
         let width = self.columns.len();
-        let n_folds = self.moments.len();
         let len = data
             .len()
             .checked_mul(width)
@@ -238,9 +250,7 @@ impl FeatureTable {
         maybe_par::for_each_mut(&mut jobs, |(first_slot, rows)| {
             let mut raw = vec![0.0f64; self.features.len()];
             for (slot, out) in (*first_slot..).zip(rows.chunks_exact_mut(width)) {
-                let fold = self.fold_starts.partition_point(|&start| start <= slot) - 1;
-                let row = fold + (slot - self.fold_starts[fold]) * n_folds;
-                write_row(&data[row], &mut raw);
+                write_row(&data[self.layout.candidate(slot)], &mut raw);
                 self.scale_row(&raw, out);
             }
         });
@@ -250,64 +260,71 @@ impl FeatureTable {
 
     /// A missing value becomes 0, which is the feature's mean after scaling.
     fn scale_row(&self, raw: &[f64], out: &mut [f32]) {
-        for (out, scale) in out.iter_mut().zip(&self.scales) {
-            let value = raw[scale.feature];
-            *out = if value.is_nan() {
-                0.0
-            } else {
-                #[allow(clippy::cast_possible_truncation)]
-                let z = ((value - scale.mean) * scale.inv_std) as f32;
-                z
+        let mut out = out.iter_mut();
+        for (&value, scaling) in raw.iter().zip(&self.scalings) {
+            let scaled = match scaling {
+                Scaling::NeverObserved | Scaling::Constant => continue,
+                Scaling::Flag => value,
+                Scaling::Standardize { mean, inv_std } => (value - mean) * inv_std,
             };
+            #[allow(clippy::cast_possible_truncation)]
+            let stored = if scaled.is_nan() { 0.0 } else { scaled as f32 };
+            *out.next().expect("one column per kept feature") = stored;
         }
-    }
-
-    fn slot(&self, row: usize) -> usize {
-        let n_folds = self.moments.len();
-        self.fold_starts[fold_index(row, n_folds)] + row / n_folds
     }
 
     pub(crate) fn row(&self, row: usize) -> &[f32] {
         let width = self.columns.len();
-        let start = self.slot(row) * width;
+        let start = self.layout.slot(row) * width;
         &self.values[start..start + width]
-    }
-
-    fn by_feature(&self, by_column: &[f32]) -> Vec<f32> {
-        assert_eq!(by_column.len(), self.columns.len());
-        let mut out = vec![0.0f32; self.features.len()];
-        for (scale, &value) in self.scales.iter().zip(by_column) {
-            out[scale.feature] = value;
-        }
-        out
     }
 }
 
-/// `[fold][feature]`. The partition and merge order depend only on the row
-/// count, so the result does not depend on the thread count.
+fn warn_dropped(features: &[Arc<str>], scalings: &[Scaling], rows: usize) {
+    let named = |dropped: Scaling| -> Vec<&str> {
+        features
+            .iter()
+            .zip(scalings)
+            .filter(|&(_, &scaling)| scaling == dropped)
+            .map(|(name, _)| &**name)
+            .collect()
+    };
+    let missing = named(Scaling::NeverObserved);
+    let constant = named(Scaling::Constant);
+    if missing.is_empty() && constant.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        "Rescoring dropped {}/{} features over {rows} rows. Missing in every row: {missing:?}. \
+         Constant: {constant:?}",
+        missing.len() + constant.len(),
+        features.len(),
+    );
+}
+
+/// By feature. The partition and merge order depend only on the row count, so
+/// the result does not depend on the thread count.
 fn scan<T: Sync>(
     data: &[T],
     features: &[Arc<str>],
-    n_folds: usize,
     write_row: &(dyn Fn(&T, &mut [f64]) + Sync),
-) -> Vec<Vec<Moments>> {
+) -> Vec<Moments> {
     maybe_par::chunked_fold_reduce(
         data,
         SCAN_ROWS,
-        || vec![vec![Moments::default(); features.len()]; n_folds],
+        || vec![Moments::default(); features.len()],
         |moments, chunk, rows| {
             let mut raw = vec![0.0f64; features.len()];
             for (row, item) in (chunk * SCAN_ROWS..).zip(rows) {
                 write_row(item, &mut raw);
-                let fold = &mut moments[fold_index(row, n_folds)];
-                for ((moments, &value), name) in fold.iter_mut().zip(&raw).zip(features) {
+                for ((moments, &value), name) in moments.iter_mut().zip(&raw).zip(features) {
                     assert!(!value.is_infinite(), "{name} is infinite at row {row}");
                     moments.push(value);
                 }
             }
         },
         |total, part| {
-            for (total, part) in total.iter_mut().flatten().zip(part.iter().flatten()) {
+            for (total, part) in total.iter_mut().zip(&part) {
                 total.merge(part);
             }
         },
@@ -324,52 +341,44 @@ impl FoldDataset for FeatureTable {
     }
 
     fn get_fold(&self, i: usize) -> usize {
-        fold_index(i, self.moments.len())
+        fold_index(i, self.layout.n_folds)
     }
 
     fn is_decoy(&self, i: usize) -> bool {
-        self.decoys[self.slot(i)]
+        self.decoys[self.layout.slot(i)]
     }
 
-    /// The means are the ones before scaling. A dropped feature weighs 0.
-    fn feature_stats(
-        &self,
-        fold_rows: &[Vec<usize>],
-        importance: &[Option<Vec<f32>>],
-    ) -> RescoreFeatureStats {
-        assert_eq!(fold_rows.len(), self.moments.len());
-        assert_eq!(importance.len(), self.moments.len());
-        self.moments
+    /// The means are the ones before scaling.
+    fn feature_stats(&self) -> Vec<FeatureStat> {
+        self.features
             .iter()
-            .zip(fold_rows)
-            .zip(importance)
-            .enumerate()
-            .map(|(fold, ((moments, rows), importance))| {
-                let feature_stats = self
-                    .features
-                    .iter()
-                    .zip(moments)
-                    .filter(|_| !rows.is_empty())
-                    .map(|(name, moments)| {
-                        assert_eq!(moments.rows(), rows.len() as u64, "fold {fold}");
-                        FeatureStat {
-                            name: name.clone(),
-                            mean: if moments.observed > 0 {
-                                moments.mean as f32
-                            } else {
-                                f32::NAN
-                            },
-                            nan_ratio: moments.missing as f32 / moments.rows() as f32,
-                        }
-                    })
-                    .collect();
-                FoldStats {
-                    fold: fold as u8,
-                    feature_stats,
-                    feature_importance: importance.as_ref().map_or_else(Vec::new, |weights| {
-                        ranked_importance(&self.features, &self.by_feature(weights))
-                    }),
-                }
+            .zip(&self.moments)
+            .map(|(name, moments)| FeatureStat {
+                name: name.clone(),
+                mean: if moments.observed > 0 {
+                    moments.mean as f32
+                } else {
+                    f32::NAN
+                },
+                nan_ratio: moments.missing as f32 / self.nrows() as f32,
+            })
+            .collect()
+    }
+
+    /// A dropped feature weighs 0.
+    fn importance_by_feature(&self, by_column: &[f32]) -> Vec<(Arc<str>, f32)> {
+        assert_eq!(by_column.len(), self.columns.len());
+        let mut weights = by_column.iter();
+        self.features
+            .iter()
+            .zip(&self.scalings)
+            .map(|(name, scaling)| {
+                let weight = if scaling.has_column() {
+                    *weights.next().expect("one weight per column")
+                } else {
+                    0.0
+                };
+                (name.clone(), weight)
             })
             .collect()
     }
@@ -425,7 +434,7 @@ pub(crate) mod test {
         let mut table = FeatureTable::build(&rows, test_names(ncols), 2, &write_test_row).unwrap();
         assert_eq!(table.columns.len(), ncols, "a feature was dropped");
         for (row, raw) in feat.chunks_exact(ncols).enumerate() {
-            let start = table.slot(row) * ncols;
+            let start = table.layout.slot(row) * ncols;
             for (out, &value) in table.values[start..start + ncols].iter_mut().zip(raw) {
                 *out = value as f32;
             }
@@ -439,6 +448,18 @@ pub(crate) mod test {
             .collect();
         let rows = test_rows(feat, ncols, &y);
         FeatureTable::build(&rows, test_names(ncols), n_folds, &write_test_row).unwrap()
+    }
+
+    /// The example on [`FoldLayout`].
+    #[test]
+    fn folds_are_adjacent_slots() {
+        let layout = FoldLayout {
+            candidates: 8,
+            n_folds: 3,
+        };
+        assert_eq!([0, 1, 2, 3].map(|fold| layout.start(fold)), [0, 3, 6, 8]);
+        let candidates: Vec<usize> = (0..8).map(|slot| layout.candidate(slot)).collect();
+        assert_eq!(candidates, [0, 3, 6, 1, 4, 7, 2, 5]);
     }
 
     /// Slots are grouped by fold, but row `i` still reads as row `i`.
@@ -464,7 +485,9 @@ pub(crate) mod test {
         let columns: Vec<&str> = table.column_names().iter().map(|name| &**name).collect();
         assert_eq!(columns, ["feature_0", "feature_2"]);
         assert_eq!([0, 1, 2].map(|row| table.row(row)[1]), [0.0, -1.0, 1.0]);
-        assert_eq!(table.by_feature(&[1.0, 2.0]), [1.0, 0.0, 2.0]);
+        let weights = table.importance_by_feature(&[1.0, 2.0]);
+        let weights: Vec<f32> = weights.iter().map(|&(_, weight)| weight).collect();
+        assert_eq!(weights, [1.0, 0.0, 2.0]);
     }
 
     #[test]
@@ -495,30 +518,19 @@ pub(crate) mod test {
         table(&[0.0, f64::NEG_INFINITY, 1.0], 1, 1);
     }
 
-    /// The scan merges partial means; the reported ones are per fold and raw.
+    /// The scan merges partial means.
     #[test]
-    fn reported_means_are_the_raw_ones_of_each_fold() {
+    fn reported_means_are_the_ones_before_scaling() {
         let nrows = 2 * SCAN_ROWS + 11;
         let value = |i: usize| (i % 97) as f64 + 1000.0 * (i % 5) as f64;
         let feat: Vec<f64> = (0..nrows)
             .map(|i| if i % 7 == 0 { f64::NAN } else { value(i) })
             .collect();
-        let table = table(&feat, 1, 5);
-        let fold_rows: Vec<Vec<usize>> = (0..5)
-            .map(|fold| (fold..nrows).step_by(5).collect())
-            .collect();
-        let stats = table.feature_stats(&fold_rows, &[const { None }; 5]);
-        for (fold, (stats, rows)) in stats.iter().zip(&fold_rows).enumerate() {
-            let seen: Vec<f64> = rows
-                .iter()
-                .map(|&i| feat[i])
-                .filter(|v| !v.is_nan())
-                .collect();
-            let mean = seen.iter().sum::<f64>() / seen.len() as f64;
-            let missing = 1.0 - seen.len() as f64 / rows.len() as f64;
-            let stat = &stats.feature_stats[0];
-            assert!((f64::from(stat.mean) - mean).abs() < 1e-3, "fold {fold}");
-            assert!((f64::from(stat.nan_ratio) - missing).abs() < 1e-6);
-        }
+        let seen: Vec<f64> = feat.iter().copied().filter(|v| !v.is_nan()).collect();
+        let mean = seen.iter().sum::<f64>() / seen.len() as f64;
+        let missing = 1.0 - seen.len() as f64 / nrows as f64;
+        let stat = &table(&feat, 1, 5).feature_stats()[0];
+        assert!((f64::from(stat.mean) - mean).abs() < 1e-3);
+        assert!((f64::from(stat.nan_ratio) - missing).abs() < 1e-6);
     }
 }

@@ -640,6 +640,7 @@ fn score_member(net: &mut Mlp, data: &FeatureTable, rows: &[usize], batch_size: 
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::ml::cv::RescoreFeatureStats;
     use crate::ml::feature_table::test::{
         test_names,
         test_rows,
@@ -940,10 +941,8 @@ mod test {
         let model = MlpFoldModel::fit(&cfg(7), &data, 0, &train, &[]).unwrap();
         assert_eq!(model.importance().len(), 3);
 
-        let (even, odd) = split(300);
-        let stats = data.feature_stats(&[even, odd], &[Some(model.importance()), None]);
-        assert!(stats[1].feature_importance.is_empty());
-        let ranked = &stats[0].feature_importance;
+        let stats = RescoreFeatureStats::new(&data, [&model]);
+        let ranked = &stats.folds[0].feature_importance;
         assert_eq!(ranked.len(), 5);
         assert!(
             ranked[..3].iter().all(|(_, weight)| *weight > 0.0),
