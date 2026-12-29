@@ -57,11 +57,11 @@ use crate::utils::maybe_par::BlockWorkers;
 
 const AMMONIA: f64 = 17.026_549;
 /// Targets at or below this q-value become entries.
-const MAX_QVALUE: f32 = 0.01;
+pub const MAX_QVALUE: f32 = 0.01;
 /// The strongest ions of an entry are kept, up to this many.
-const MAX_FRAGMENTS: usize = 12;
+pub const MAX_FRAGMENTS: usize = 12;
 /// A peptide with fewer measured ions makes no entry.
-const MIN_FRAGMENTS: usize = 3;
+pub const MIN_FRAGMENTS: usize = 3;
 /// b and y, each intact and with two losses, at up to two charges.
 const IONS_PER_SITE: usize = 2 * 3 * 2;
 
@@ -70,6 +70,7 @@ const IONS_PER_SITE: usize = 2 * 3 * 2;
 pub struct EmpiricalSpectrum {
     /// The searched library's entry: its name, peptide and charge.
     pub row: RowIdx,
+    /// From the sequence: the searched library may list a measured one.
     pub precursor_mz: f64,
     /// The observed apex on the library's RT axis.
     pub library_rt: LibraryRT<f32>,
@@ -168,7 +169,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                     let observed = ObservedRTSeconds(row.scoring.rt.obs_rt_seconds);
                     measured.spectra.push(EmpiricalSpectrum {
                         row: row.scoring.identity.row,
-                        precursor_mz: query.mono_precursor_mz(),
+                        precursor_mz: peptide.precursor_mz(query.precursor_charge()),
                         library_rt: bounds.library_rt_at(observed).expect("checked for a curve"),
                         mobility_ook0,
                         fragments,
@@ -411,11 +412,11 @@ mod tests {
     const Y5_WATER: f64 = 587.303_52;
     const Y5_AMMONIA: f64 = 588.287_53;
 
-    fn library() -> ReferenceLibrary {
+    fn library(precursor_mz: f64) -> ReferenceLibrary {
         let mut builder =
             TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
         builder.push_row(Row {
-            precursor_mz: PRECURSOR,
+            precursor_mz,
             charge: 2,
             mobility: Some(1.0),
             frags: &[(IonAnnot::try_from("y5").unwrap(), Y5)],
@@ -457,8 +458,17 @@ mod tests {
             .with_mobility_axis(MobilityAxis::Absent)
     }
 
+    #[test]
+    fn a_measured_library_mz_stays_out_of_the_entry() {
+        let library = library(PRECURSOR + 0.004);
+        let query = library.item_at(library.geometry().flats().next().unwrap());
+        let peptide = ResidueMasses::of(&library).of_query(&query).unwrap();
+        let mz = peptide.precursor_mz(query.precursor_charge());
+        assert!((mz - PRECURSOR).abs() < 1e-4, "{mz}");
+    }
+
     fn fragments(peaks: &[(f64, f32)]) -> Option<Vec<(String, f32)>> {
-        let library = library();
+        let library = library(PRECURSOR);
         let query = library.item_at(library.geometry().flats().next().unwrap());
         let peptide = ResidueMasses::of(&library).of_query(&query).unwrap();
         let apex = Apex {

@@ -5,10 +5,12 @@ use crate::artifacts::{
     RESULTS_PARQUET,
 };
 use crate::config::AnalysisConfig;
+use crate::empirical_library::Search;
 use crate::mem_log::{
     self,
     Candidates,
 };
+use crate::run_summary::RunInput;
 use crate::search::SearchSetup;
 use indicatif::ProgressIterator;
 use std::path::Path;
@@ -69,6 +71,7 @@ impl SearchSetup<'_> {
     pub(super) fn search_sample<I>(
         &self,
         scorer: Scorer<I>,
+        input: &RunInput<'_>,
         output_dir: &Path,
     ) -> Result<PipelineReport, TimsSeekError>
     where
@@ -203,7 +206,12 @@ impl SearchSetup<'_> {
             if let Some(spectra) = empirical {
                 let path = output_dir.join(EMPIRICAL_LIBRARY);
                 // The search results stand without it.
-                match crate::empirical_library::write(&path, library, &spectra) {
+                let search = Search {
+                    input,
+                    config: self.config,
+                    library,
+                };
+                match crate::empirical_library::write(&path, &search, &spectra) {
                     Ok(()) => report.empirical_library_entries = Some(spectra.len()),
                     Err(e) => {
                         warn!("Failed to write the empirical library: {e}");

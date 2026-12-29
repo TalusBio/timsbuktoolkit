@@ -352,18 +352,18 @@ impl SearchSetup<'_> {
             input_checksum: &input_checksum,
             library_provenance: self.library_provenance,
             config_hash: self.config_hash,
+            // Read off the index now: the search consumes it.
+            acquisition: Acquisition::of(&scorer.index),
         };
-        // Keep only the acquisition metadata needed by the summary after extraction.
-        let acquisition = Acquisition::of(&scorer.index);
         let dropped_cycles = scorer.index.dropped_cycles().to_vec();
         let rejected_peaks = scorer.index.rejected_peaks();
         let report = self
-            .search_sample(scorer, &file_output_dir)
+            .search_sample(scorer, &input, &file_output_dir)
             .and_then(|mut report| {
                 report.load_index_ms = load_index_ms;
                 report.dropped_cycles = dropped_cycles;
                 report.rejected_peaks = rejected_peaks;
-                input.write(acquisition, &report, &file_output_dir)?;
+                input.write(&report, &file_output_dir)?;
                 Ok(report)
             })
             .map_err(|error| errors::CliError::DataReading {

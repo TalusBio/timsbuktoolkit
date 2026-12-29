@@ -2,6 +2,7 @@
 //! library as searched, the build and config), what came out (counts and
 //! skips), and how long each stage took.
 
+use std::fmt::Display;
 use std::path::Path;
 
 use serde::Serialize;
@@ -81,6 +82,7 @@ pub(crate) struct RunInput<'a> {
     pub input_checksum: &'a InputChecksum,
     pub library_provenance: &'a LibraryProvenance,
     pub config_hash: &'a str,
+    pub acquisition: Acquisition,
 }
 
 /// SHA-256 (hex) of the resolved config and the q-value cut, the two
@@ -97,20 +99,78 @@ pub(crate) fn config_hash(
 }
 
 impl RunInput<'_> {
+    fn checksum(&self) -> (&str, ChecksumKind) {
+        match self.input_checksum {
+            InputChecksum::Raw(digest) => (digest, ChecksumKind::Raw),
+            InputChecksum::Index(digest) => (digest, ChecksumKind::Index),
+        }
+    }
+
+    /// What a file made from this run says about it once it leaves the run's
+    /// folder. The names are those of `summary.json` where it has them.
+    pub(crate) fn origin(&self) -> Vec<Fact> {
+        let (checksum, checksum_kind) = self.checksum();
+        let Acquisition {
+            kind,
+            faims_present: _,
+            cycle_count,
+            rt_range_seconds,
+            isolation_mz_range,
+            isolation_ook0_range,
+        } = &self.acquisition;
+        let LibraryProvenance {
+            library_uri,
+            load_policy: _,
+            precursor_mz_range: _,
+            fingerprint,
+        } = self.library_provenance;
+        let mut origin = vec![
+            Fact::new("input_checksum", checksum),
+            Fact::new("input_checksum_kind", checksum_kind.name()),
+            Fact::new("acquisition_kind", kind.name()),
+            Fact::new("cycle_count", cycle_count),
+            Fact::range("rt_range_seconds", *rt_range_seconds),
+            Fact::range("isolation_mz_range", *isolation_mz_range),
+        ];
+        if let Some(range) = isolation_ook0_range {
+            origin.push(Fact::range("isolation_ook0_range", *range));
+        }
+        // None for a library predicted in memory: the config says from what.
+        if let Some(uri) = library_uri {
+            origin.push(Fact::new("parent_library_uri", uri));
+        }
+        origin.push(Fact::new(
+            "parent_library_fingerprint",
+            fingerprint.content(),
+        ));
+        if let Some(sha) = option_env!("TIMSSEEK_GIT_SHA") {
+            origin.push(Fact::new("timsseek_git_sha", sha));
+        }
+        origin.push(Fact::new("config_hash", self.config_hash));
+        origin
+    }
+
+    /// The run's name with the start of the digests of the file, the library
+    /// and the config, which tells apart searches of one run.
+    pub(crate) fn identifier(&self) -> String {
+        let (checksum, _) = self.checksum();
+        let library = self.library_provenance.fingerprint.content();
+        let [file, library, config] =
+            [checksum, library, self.config_hash].map(|digest| digest.get(..8).unwrap_or(digest));
+        format!("{}-{file}-{library}-{config}", self.run_name)
+    }
+
     /// Write `summary.json` into `output_dir`.
     ///
     /// # Errors
     /// A failed serialization or write.
     pub(crate) fn write(
         &self,
-        acquisition: Acquisition,
         report: &PipelineReport,
         output_dir: &Path,
     ) -> Result<(), TimsSeekError> {
-        let (input_checksum, input_checksum_kind) = match self.input_checksum {
-            InputChecksum::Raw(digest) => (digest.as_str(), ChecksumKind::Raw),
-            InputChecksum::Index(digest) => (digest.as_str(), ChecksumKind::Index),
-        };
+        let (input_checksum, input_checksum_kind) = self.checksum();
+        let acquisition = &self.acquisition;
         let summary = RunSummary {
             run_name: self.run_name,
             input_uri: self.input_uri,
@@ -140,6 +200,26 @@ impl RunInput<'_> {
     }
 }
 
+/// One thing a file says about how it was made.
+pub(crate) struct Fact {
+    pub name: &'static str,
+    pub value: String,
+}
+
+impl Fact {
+    pub(crate) fn new(name: &'static str, value: impl Display) -> Self {
+        Self {
+            name,
+            value: value.to_string(),
+        }
+    }
+
+    /// As `low:high`.
+    pub(crate) fn range<T: Display>(name: &'static str, [low, high]: [T; 2]) -> Self {
+        Self::new(name, format_args!("{low}:{high}"))
+    }
+}
+
 #[derive(Serialize)]
 struct RunSummary<'a> {
     run_name: &'a str,
@@ -165,11 +245,25 @@ struct RunSummary<'a> {
 }
 
 /// What [`InputChecksum`] the run's `input_checksum` is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChecksumKind {
     Raw,
     Index,
+}
+
+impl ChecksumKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Index => "index",
+        }
+    }
+}
+
+impl Serialize for ChecksumKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 /// The counts, skips and stage timings, shaped by how the run scored: raw
@@ -357,6 +451,10 @@ pub(crate) struct Acquisition {
     faims_present: bool,
     cycle_count: u32,
     rt_range_seconds: [f64; 2],
+    /// The precursor m/z the quadrupole passed at any time.
+    isolation_mz_range: [f64; 2],
+    /// The 1/K0 the isolation windows span; `None` when they have no such bounds.
+    isolation_ook0_range: Option<[f64; 2]>,
 }
 
 impl Acquisition {
@@ -383,6 +481,9 @@ impl Acquisition {
             rt_start_ms <= rt_end_ms,
             "start={rt_start_ms} end={rt_end_ms}"
         );
+        let fragmented = index
+            .fragmented_range()
+            .expect("loading refuses an index without isolation windows");
         Self {
             kind,
             faims_present: matches!(
@@ -394,21 +495,43 @@ impl Acquisition {
                 f64::from(rt_start_ms) / 1000.0,
                 f64::from(rt_end_ms) / 1000.0,
             ],
+            isolation_mz_range: [fragmented.start(), fragmented.end()],
+            isolation_ook0_range: match kind {
+                AcquisitionKind::DiaPasef => index
+                    .ms2_window_groups()
+                    .iter()
+                    .flat_map(|(scheme, _)| scheme.shapes())
+                    .map(RingShape::ook0_range)
+                    .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    .map(|(low, high)| [low, high]),
+                AcquisitionKind::Dia | AcquisitionKind::StaggeredDia => None,
+            },
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcquisitionKind {
-    #[serde(rename = "diaPASEF")]
     DiaPasef,
-    #[serde(rename = "DIA")]
     Dia,
-    #[serde(rename = "staggered DIA")]
     StaggeredDia,
 }
 
+impl Serialize for AcquisitionKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
 impl AcquisitionKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::DiaPasef => "diaPASEF",
+            Self::Dia => "DIA",
+            Self::StaggeredDia => "staggered DIA",
+        }
+    }
+
     fn of(index: &IndexedTimstofPeaks) -> Self {
         // mzML uses the same placeholder isolation mobility bounds even when
         // the scan declares 1/K0. Bruker windows carry calibrated bounds.
@@ -508,7 +631,7 @@ fn mz_hull(scheme: &QuadrupoleIsolationScheme) -> (f64, f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use serde_json::json;
@@ -660,10 +783,10 @@ mod tests {
             input_checksum: &InputChecksum::Index("index-digest".into()),
             config_hash: "config-digest",
             library_provenance: &library_provenance,
+            acquisition: Acquisition::of(&overlapping_dia([[true; 4]; 2])),
         };
-        let acquisition = Acquisition::of(&overlapping_dia([[true; 4]; 2]));
         let dir = tempfile::tempdir().unwrap();
-        input.write(acquisition, report, dir.path()).unwrap();
+        input.write(report, dir.path()).unwrap();
         let actual: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("summary.json")).unwrap())
                 .unwrap();
@@ -720,7 +843,7 @@ mod tests {
 
     /// A DIA run without mobility: one MS2 window group per row of `presence`,
     /// present in the cycles marked `true`.
-    fn overlapping_dia<const CYCLES: usize, const WINDOWS: usize>(
+    pub(crate) fn overlapping_dia<const CYCLES: usize, const WINDOWS: usize>(
         presence: [[bool; CYCLES]; WINDOWS],
     ) -> IndexedTimstofPeaks {
         let cycle_count = u32::try_from(CYCLES).unwrap();
@@ -764,6 +887,8 @@ mod tests {
         assert_eq!(acquisition.cycle_count, 4);
         assert_eq!(acquisition.rt_range_seconds, [0.1, 0.4]);
         assert!(!acquisition.faims_present);
+        assert_eq!(acquisition.isolation_mz_range, [490.0, 508.0]);
+        assert_eq!(acquisition.isolation_ook0_range, None);
     }
 
     #[test]

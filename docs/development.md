@@ -162,7 +162,9 @@ library of its confident targets that a later search can use
 its sequence, with water and ammonia losses, at their measured intensities; the
 observed mobility; and the observed RT mapped back to the searched library's axis,
 so libraries from several runs of one search library share an axis. It has no
-decoys, so a search of it derives them. The peaks stay in memory through rescoring,
+decoys, so a search of it derives them. Its header says where it comes from and how
+it was made: the run and its limits, the parent library, the timsseek build, the
+command line and the resolved config, paths included. The peaks stay in memory through rescoring,
 because only its q-values tell which targets are confident. Limits and the reasons
 to leave a target out are in
 [`empirical.rs`](../rust/timsseek/src/scoring/empirical.rs).

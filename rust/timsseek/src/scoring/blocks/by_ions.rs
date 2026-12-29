@@ -139,6 +139,13 @@ pub(crate) struct PeptideMasses {
     pub(crate) neutral: f64,
 }
 
+impl PeptideMasses {
+    /// The m/z of the intact peptide at `charge`.
+    pub(crate) fn precursor_mz(&self, charge: u8) -> f64 {
+        self.neutral / f64::from(charge) + PROTON_MASS
+    }
+}
+
 /// The fragment charges looked for in a precursor of `charge`.
 pub(crate) fn fragment_charges(charge: u8) -> std::ops::RangeInclusive<u8> {
     1..=charge.saturating_sub(1).clamp(1, 2)
