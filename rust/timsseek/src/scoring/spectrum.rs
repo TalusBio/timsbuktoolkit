@@ -180,12 +180,12 @@ impl SpectrumScratch {
     ) -> SpectralBlocks {
         let Self { refined, isotope } = self;
         let isotope = isotopes_enabled(query).then_some(isotope);
-        let offsets = MzMobilityOffsets::new(refined, primary.expected());
+        let offsets = MzMobilityOffsets::new(refined);
         SpectralBlocks {
             mobility: index
                 .mobility_kind()
                 .is_scoreable()
-                .then(|| MobilityScores::compute(query, &offsets)),
+                .then(|| MobilityScores::compute(query, &offsets, primary.expected())),
             ion_errors: IonErrors::compute(&offsets),
             rel_intensities: RelativeIntensities::measure(refined),
             secondary_lazy: SecondaryLazyScores::measure(refined, isotope),

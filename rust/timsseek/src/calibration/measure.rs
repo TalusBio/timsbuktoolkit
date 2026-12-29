@@ -275,9 +275,9 @@ where
             tolerance,
         );
         samples.finish_calibrant();
-        let offsets = MzMobilityOffsets::new(&spectrum, apex.mobility.expected());
-        table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_ppm;
-        table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_ppm;
+        let offsets = MzMobilityOffsets::new(&spectrum);
+        table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_error_ppm;
+        table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_error_ppm;
     }
     samples
 }
@@ -311,13 +311,13 @@ where
             },
             tolerance,
         );
-        let ms1_error_pct = MzMobilityOffsets::new(&spectrum, library_mobility)
-            .mean_ms1()
-            .mobility_pct;
-        ms1_errors_pct.extend(ms1_error_pct);
-        table.ms1_mobility[row] = ms1_error_pct
-            .zip(library_mobility)
-            .map(|(pct, library)| f64::from(library) * (1. + f64::from(pct) / 100.));
+        let ms1_mobility = MzMobilityOffsets::new(&spectrum).mean_ms1().mobility;
+        ms1_errors_pct.extend(
+            ms1_mobility
+                .zip(library_mobility)
+                .map(|(observed, library)| (observed - library) / library * 100.),
+        );
+        table.ms1_mobility[row] = ms1_mobility.map(f64::from);
         // MS2 is measured independently of precursor visibility.
         table.ms2_mobility[row] = fragments.consensus(
             spectrum

@@ -5,7 +5,10 @@ use timsquery::Target;
 use timsseek_macros::ScoreBlock;
 
 use crate::data_sources::reference_library::RefQuery;
-use crate::scoring::offsets::MzMobilityOffsets;
+use crate::scoring::offsets::{
+    MzMobilityOffsets,
+    ObservedMobility,
+};
 use crate::scoring::{
     NUM_MS1_IONS,
     NUM_MS2_IONS,
@@ -23,7 +26,7 @@ pub struct MobilityScores {
     pub delta_ms1_ms2_mobility: f32,
     #[feat(raw, optional)]
     pub sq_delta_ms1_ms2_mobility: f32,
-    /// In percent of where the ions were searched, most intense ion first.
+    /// In percent of where the ions were expected, most intense ion first.
     #[feat(raw, optional)]
     pub ms2_mobility_errors: [f32; NUM_MS2_IONS],
     #[feat(raw, optional)]
@@ -31,23 +34,21 @@ pub struct MobilityScores {
 }
 
 impl MobilityScores {
-    pub fn compute(query: &RefQuery<'_>, offsets: &MzMobilityOffsets) -> Self {
-        let (ms1_err, ms2_err) = offsets.avg_delta_mobs();
-        let cum_err = ms1_err + ms2_err;
-        let obs_mobility = (offsets.ref_mobility.map_or(f64::NAN, f64::from)
-            + cum_err.mean_mobility().unwrap_or(f64::NAN)) as f32;
-        let d_err = match (ms1_err.mean_mobility(), ms2_err.mean_mobility()) {
-            (Ok(ms1_mob), Ok(ms2_mob)) => ms1_mob - ms2_mob,
-            _ => f64::NAN,
-        };
-        let delta = d_err as f32;
+    /// Mobility errors are relative to `expected`.
+    pub fn compute(
+        query: &RefQuery<'_>,
+        offsets: &MzMobilityOffsets,
+        expected: Option<f32>,
+    ) -> Self {
+        let ObservedMobility { ms1, ms2, all } = offsets.mobility();
+        let delta = (ms1 - ms2) as f32;
         Self {
             precursor_mobility: query.mobility_ook0().unwrap_or(f32::NAN),
-            obs_mobility,
+            obs_mobility: all as f32,
             delta_ms1_ms2_mobility: delta,
             sq_delta_ms1_ms2_mobility: delta * delta,
-            ms2_mobility_errors: offsets.ms2_mobility_errors(),
-            ms1_mobility_errors: offsets.ms1_mobility_errors(),
+            ms2_mobility_errors: offsets.ms2_mobility_errors(expected),
+            ms1_mobility_errors: offsets.ms1_mobility_errors(expected),
         }
     }
 }
