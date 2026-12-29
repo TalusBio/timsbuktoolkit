@@ -63,7 +63,7 @@ fn carafe_target_payload_loads_through_the_public_reader() {
     assert_eq!(geom.precursor_mz(row), 650.32);
     assert_eq!(geom.charge(row), 2);
     assert_eq!(geom.library_rt(row).map(|rt| rt.0).unwrap(), 1234.5);
-    assert_eq!(geom.mobility(row), 0.95);
+    assert_eq!(geom.mobility(row), Some(0.95));
 
     // Positionally paired with the m/z values; the `^N` suffix survives.
     assert_eq!(geom.frag_mzs(row), [175.1, 288.2]);

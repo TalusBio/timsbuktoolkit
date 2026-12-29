@@ -1,18 +1,37 @@
 //! Cross-field / cross-block ML features. These reference more than one field,
 //! so they are NOT `#[feat]` attrs (which are strictly unary) -- instead a
-//! hand-written [`Derived::compute`] reads a view of the finalized
-//! [`ScoringFields`] and fills a normal `#[derive(ScoreBlock)]` struct. The
-//! block emits ML features/names through the same lane walks as every other
+//! hand-written `compute` reads the finalized row and fills a normal
+//! `#[derive(ScoreBlock)]` struct: [`Derived`], and [`DerivedMobility`] in a run
+//! with mobility. A block emits ML features/names through the same lane walks as every other
 //! block (so value and name can't desync), but is NOT one of
-//! [`ScoringFields`]'s `#[block]` fields, so `columns()` is never called and
+//! [`ScoringFields`]' `#[block]` fields, so `columns()` is never called and
 //! these stay ML-only (no parquet column). Emitted after the per-block
 //! features, before the sequence block.
 
-mod mobility_pairs;
-use mobility_pairs::MobilityPairs;
+mod mobility;
+pub use mobility::DerivedMobility;
 use timsseek_macros::ScoreBlock;
 
-use crate::scoring::results::ScoringFields;
+use crate::scoring::results::{
+    ScoredCandidate,
+    ScoringFields,
+};
+
+/// The derived values of one row, read by both lanes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DerivedRow {
+    pub(crate) scoring: Derived,
+    pub(crate) mobility: Option<DerivedMobility>,
+}
+
+impl DerivedRow {
+    pub(crate) fn of(candidate: &ScoredCandidate) -> Self {
+        Self {
+            scoring: Derived::compute(&candidate.scoring),
+            mobility: candidate.mobility.as_ref().map(DerivedMobility::compute),
+        }
+    }
+}
 
 /// Cross-field interaction features (ML-only). Field names ARE the feature
 /// names; order is the emission order.
@@ -30,13 +49,7 @@ pub struct Derived {
     #[feat(raw, optional)]
     pub ms2_mz_mean_abs_error: f64,
     #[feat(raw, optional)]
-    pub ms2_mob_mean_abs_error: f64,
-    #[feat(raw, optional)]
     pub ms1_mz_mean_abs_error: f64,
-    #[feat(raw, optional)]
-    pub ms1_mob_mean_abs_error: f64,
-    #[block]
-    pub mobility_pairs: MobilityPairs,
 }
 
 impl Derived {
@@ -58,10 +71,7 @@ impl Derived {
             apex_evidence_x_coverage: f64::from(s.evidence.apex_evidence)
                 * f64::from(s.features.fragment_coverage),
             ms2_mz_mean_abs_error: mean_abs_error(&s.ion_errors.ms2_mz_errors),
-            ms2_mob_mean_abs_error: mean_abs_error(&s.ion_errors.ms2_mobility_errors),
             ms1_mz_mean_abs_error: mean_abs_error(&s.ion_errors.ms1_mz_errors),
-            ms1_mob_mean_abs_error: mean_abs_error(&s.ion_errors.ms1_mobility_errors),
-            mobility_pairs: MobilityPairs::compute(&s.ion_errors),
         }
     }
 }

@@ -23,7 +23,7 @@ impl PyTarget {
     ///     precursor_mz: Monoisotopic precursor m/z.
     ///     precursor_charge: Charge state.
     ///     rt_seconds: Expected retention time on the queried acquisition, in seconds.
-    ///     mobility: Expected ion mobility (1/K0).
+    ///     mobility: Expected ion mobility (1/K0), or None to search every mobility.
     ///     fragment_mzs: List of fragment m/z values.
     ///     fragment_labels: List of integer labels (one per fragment, same length as fragment_mzs).
     ///     precursor_labels: Isotope offset labels (e.g. [0, 1, -1] for M0, M+1, M-1).
@@ -36,7 +36,7 @@ impl PyTarget {
         precursor_mz: f64,
         precursor_charge: u8,
         rt_seconds: f32,
-        mobility: f32,
+        mobility: Option<f32>,
         fragment_mzs: Vec<f64>,
         fragment_labels: Vec<usize>,
         precursor_labels: Option<Vec<i8>>,
@@ -50,7 +50,7 @@ impl PyTarget {
         let target = OwnedTarget::builder()
             .id(id)
             .precursor(precursor_mz, precursor_charge)
-            .mobility_ook0(mobility)
+            .maybe_mobility_ook0(mobility)
             .rt_value(rt_seconds)
             .fragment_mzs(fragment_mzs)
             .fragment_labels(fragment_labels_tv)
@@ -100,7 +100,7 @@ impl PyTarget {
     }
 
     #[getter]
-    fn mobility(&self) -> f32 {
+    fn mobility(&self) -> Option<f32> {
         self.inner.mobility_ook0()
     }
 
@@ -116,7 +116,7 @@ impl PyTarget {
 
     fn __repr__(&self) -> String {
         format!(
-            "Target(id={}, mz={:.4}, charge={}, rt={:?} ({}), mob={:.3}, frags={}, precs={})",
+            "Target(id={}, mz={:.4}, charge={}, rt={:?} ({}), mob={:?}, frags={}, precs={})",
             self.inner.id(),
             self.inner.precursor_mz(),
             self.inner.precursor_charge(),

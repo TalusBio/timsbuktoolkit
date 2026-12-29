@@ -11,7 +11,10 @@ use timsquery::models::aggregators::spectrum_agg::{
     MsLevel,
     ObservedSpectrum,
 };
-use timsquery::models::tolerance::RtTolerance;
+use timsquery::models::tolerance::{
+    MobilityTolerance,
+    RtTolerance,
+};
 use timsquery::{
     ExtractionQuery,
     MzMobilityStatsCollector,
@@ -135,6 +138,12 @@ where
         fit,
         timings: _,
     } = calibrants;
+    let has_mobility = index.mobility_kind().is_scoreable();
+    let searched_mobility = if has_mobility {
+        searched.mobility.clone()
+    } else {
+        MobilityTolerance::Unrestricted
+    };
     let mut table = CalibrantTable::new(library, picks, fit.as_ref().ok());
     let half_width = config.calibration_query_rt_window_minutes;
     let around_apex = RtTolerance::Minutes((half_width, half_width));
@@ -148,7 +157,7 @@ where
                     .expect("calibrant apex inside acquisition"),
                 mobility: ResolvedMobility::from_library(
                     &library.item_at(pick.flat),
-                    &searched.mobility,
+                    &searched_mobility,
                 ),
             }
         })
@@ -168,11 +177,15 @@ where
     let real: Vec<usize> = (0..table.len())
         .filter(|&row| table.in_rt_window[row] && (fit.is_err() || table.likely_real[row]))
         .collect();
-    let ms1_mobility_pct = read_mobility(index, library, &apexes, &real, &peak, &mut table);
+    let ms1_mobility_pct = if has_mobility {
+        read_mobility(index, library, &apexes, &real, &peak, &mut table)
+    } else {
+        Vec::new()
+    };
     let mobility = MobilityCalibration::from_calibrants(
         &table,
         &ms1_mobility_pct,
-        &searched.mobility,
+        &searched_mobility,
         config.mobility_sigma,
     );
     let real_apexes: Vec<CalibrantApex> = real.iter().map(|&row| apexes[row]).collect();
@@ -262,15 +275,15 @@ where
             tolerance,
         );
         samples.finish_calibrant();
-        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(apex.mobility.expected()));
-        table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_ppm;
-        table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_ppm;
+        let offsets = MzMobilityOffsets::new(&spectrum);
+        table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_error_ppm;
+        table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_error_ppm;
     }
     samples
 }
 
 /// The mobility of the calibrants in `rows`, into `table`. Returns the MS1 errors
-/// relative to the library, in percent. Nothing without a mobility axis.
+/// relative to the library, in percent: none when it has no mobility.
 fn read_mobility<I>(
     index: &I,
     library: &ReferenceLibrary,
@@ -283,15 +296,10 @@ where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
     let mut ms1_errors_pct = Vec::with_capacity(rows.len());
-    if !index.mobility_kind().is_scoreable() {
-        return ms1_errors_pct;
-    }
     let mut fragments = FragmentConsensus::new();
     let mut spectrum = ApexSpectrum::with_capacity(library.ion_limits());
     for &row in rows {
-        let Some(library_mobility) = table.library_mobility[row].map(f64::from) else {
-            continue;
-        };
+        let library_mobility = table.library_mobility[row];
         let apex = &apexes[row];
         let item = library.item_at(apex.flat);
         let query = ExtractionQuery::new(&item, apex.rt, apex.mobility);
@@ -303,12 +311,13 @@ where
             },
             tolerance,
         );
-        let ms1_error_pct = MzMobilityOffsets::new(&spectrum, library_mobility)
-            .mean_ms1()
-            .mobility_pct;
-        ms1_errors_pct.extend(ms1_error_pct);
-        table.ms1_mobility[row] =
-            ms1_error_pct.map(|pct| library_mobility * (1. + f64::from(pct) / 100.));
+        let ms1_mobility = MzMobilityOffsets::new(&spectrum).mean_ms1().mobility;
+        ms1_errors_pct.extend(
+            ms1_mobility
+                .zip(library_mobility)
+                .map(|(observed, library)| (observed - library) / library * 100.),
+        );
+        table.ms1_mobility[row] = ms1_mobility.map(f64::from);
         // MS2 is measured independently of precursor visibility.
         table.ms2_mobility[row] = fragments.consensus(
             spectrum

@@ -113,7 +113,7 @@ pub(super) struct ScanFitRun<'a> {
 struct Total {
     peptide: FlatIdx,
     apex: u32,
-    mobility: f32,
+    mobility: Option<f32>,
     scans: u32,
     kept: u32,
     /// In the order of [`Total::add`].
@@ -587,7 +587,7 @@ impl ScanFitRun<'_> {
     fn ms1_trace(
         &self,
         query: &RefQuery<'_>,
-        mobility: f32,
+        mobility: Option<f32>,
         trace: &[(u32, f64)],
     ) -> SmallVec<[f64; MAX_TRACE]> {
         let mut signal = SmallVec::from_elem(0.0, trace.len());
@@ -603,15 +603,15 @@ impl ScanFitRun<'_> {
             MS1CycleIndex::new(trace[trace.len() - 1].0),
         )
         .expect("the trace is sorted by cycle");
-        let mobility = match self.windows.mobility {
-            true => Restricted(
+        let mobility = match mobility {
+            Some(observed) => Restricted(
                 TupleRange::try_new(
-                    f16::from_f32(mobility * (1.0 - MS1_MOBILITY_FRACTION)),
-                    f16::from_f32(mobility * (1.0 + MS1_MOBILITY_FRACTION)),
+                    f16::from_f32(observed * (1.0 - MS1_MOBILITY_FRACTION)),
+                    f16::from_f32(observed * (1.0 + MS1_MOBILITY_FRACTION)),
                 )
-                .expect("pooled peptides have a finite mobility"),
+                .expect("an observed mobility is positive"),
             ),
-            false => Unrestricted,
+            None => Unrestricted,
         };
         self.ms1
             .for_each_peak(mz, Restricted(cycles), mobility, |peak| {
@@ -729,6 +729,7 @@ fn correlation(trace: &[(u32, f64)], signal: &[f64]) -> f32 {
 mod tests {
     use super::*;
     use crate::models::DecoyPolicy;
+    use crate::scoring::blocks::mobility::MobilityScores;
     use crate::scoring::results::ScoringFields;
     use timscentroid::geometry::QuadrupoleIsolationScheme;
     use timscentroid::indexing::IndexedPeak;
@@ -791,7 +792,7 @@ mod tests {
             builder.push_row(Row {
                 precursor_mz: 500.0,
                 charge: 2,
-                mobility,
+                mobility: Some(mobility),
                 frags: &fragments,
                 ..Default::default()
             });
@@ -1115,7 +1116,7 @@ mod tests {
             builder.push_row(Row {
                 precursor_mz,
                 charge: 2,
-                mobility: 1.0,
+                mobility: Some(1.0),
                 frags,
                 ..Default::default()
             });
@@ -1276,7 +1277,10 @@ mod tests {
                 .map(|((flat, mobility), main_score)| {
                     let mut candidate = ScoredCandidate::new(ScoringFields::sample_default());
                     candidate.scoring.primary.main_score = main_score;
-                    candidate.scoring.mobility.obs_mobility = mobility;
+                    candidate.mobility = Some(MobilityScores {
+                        obs_mobility: mobility,
+                        ..MobilityScores::sample_default()
+                    });
                     candidate.scan_context = run.context(&library.item_at(flat), flat, 0, 1, 1.0);
                     candidate
                 })

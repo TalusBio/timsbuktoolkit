@@ -117,7 +117,7 @@ impl<Lib: Deref<Target = TargetColumns<L>>, L: KeyLike + DecoyShift> Target for 
         self.geom().rt(self.row())
     }
 
-    fn mobility_ook0(&self) -> f32 {
+    fn mobility_ook0(&self) -> Option<f32> {
         self.geom().mobility(self.row())
     }
 
@@ -192,7 +192,7 @@ mod tests {
             precursor_mz: 654.855,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[
                 (IonAnnot::try_from("y1").unwrap(), 200.0), // ordinal 1 -> NOT shifted
                 (IonAnnot::try_from("y8").unwrap(), 896.5), // ordinal 8 -> shifted
@@ -281,7 +281,7 @@ mod tests {
             precursor_mz: 500.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[(Arc::<str>::from("f"), 300.0)],
 
             analyte: analyte::Analyte::from_sequence("PEP").as_input(),

@@ -330,7 +330,7 @@ mod tests {
             geom.push_row(Row {
                 precursor_mz: 500.0 + i as f64,
                 charge: 2,
-                mobility: 1.0,
+                mobility: Some(1.0),
                 frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
                 ..Default::default()
             });

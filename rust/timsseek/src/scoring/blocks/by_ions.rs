@@ -485,7 +485,10 @@ impl Sums {
 mod tests {
     use super::*;
     use crate::models::DecoyPolicy;
-    use crate::scoring::RunPlan;
+    use crate::scoring::{
+        RunMeasures,
+        RunPlan,
+    };
     use timscentroid::geometry::QuadrupoleIsolationScheme;
     use timscentroid::indexing::IndexedPeak;
     use timscentroid::rt_mapping::{
@@ -540,7 +543,7 @@ mod tests {
             precursor_mz,
             charge,
             rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[(IonAnnot::try_from("y5").unwrap(), Y5)],
             analyte: timsquery::chemistry::analyte::Analyte::from_sequence(sequence).as_input(),
             ..Default::default()
@@ -589,7 +592,7 @@ mod tests {
         let peak = Tolerance::default().peak_tolerance();
         let run = ByIonRun::new(&index, library, &peak).expect("the index has MS2 peaks");
         let flat = library.geometry().flats().next().unwrap();
-        let anywhere = ResolvedMobility::resolve(f32::NAN, &Tolerance::default().mobility);
+        let anywhere = ResolvedMobility::resolve(None, &Tolerance::default().mobility);
         run.measure(&library.item_at(flat), APEX, anywhere)
     }
 
@@ -615,7 +618,7 @@ mod tests {
         let peak = Tolerance::default().peak_tolerance();
         assert!(ByIonRun::new(&index, &library, &peak).is_none());
         let lanes = |library: &ReferenceLibrary| {
-            let plan = RunPlan::new(library);
+            let plan = RunPlan::new(library, RunMeasures::default());
             let by = plan.names().iter().filter(|name| name.starts_with("by_"));
             by.count()
         };

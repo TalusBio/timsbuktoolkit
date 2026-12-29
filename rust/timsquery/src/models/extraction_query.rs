@@ -176,29 +176,36 @@ impl ResolvedRt {
 /// Where a query is searched in mobility, in 1/K0 of the run.
 #[derive(Debug, Clone, Copy)]
 pub struct ResolvedMobility {
-    expected: f32,
+    expected: Option<f32>,
     window: OptionallyRestricted<TupleRange<f32>>,
 }
 
 impl ResolvedMobility {
     /// `tolerance` around `expected`. The window starts at zero at the lowest: a
-    /// tolerance can be wider than its center. An `expected` that is
-    /// not a mobility (NaN, negative) gives nothing to center on, and every
+    /// tolerance can be wider than its center. Without an `expected` every
     /// mobility is searched.
-    pub fn resolve(expected: f32, tolerance: &MobilityTolerance) -> Self {
-        let around = |low: f32, high: f32| {
+    ///
+    /// # Panics
+    /// If `expected` is not a mobility (NaN, infinite, negative).
+    pub fn resolve(expected: Option<f32>, tolerance: &MobilityTolerance) -> Self {
+        assert!(
+            expected.is_none_or(|ook0| ook0.is_finite() && ook0 >= 0.0),
+            "expected mobility {expected:?}"
+        );
+        let around = |ook0: f32, low: f32, high: f32| {
             OptionallyRestricted::Restricted(
-                TupleRange::try_new((expected - low).max(0.0), expected + high)
+                TupleRange::try_new((ook0 - low).max(0.0), ook0 + high)
                     .expect("mobility tolerances are positive"),
             )
         };
-        let window = match *tolerance {
-            _ if !expected.is_finite() || expected < 0.0 => OptionallyRestricted::Unrestricted,
-            MobilityTolerance::Absolute((low, high)) => around(low, high),
-            MobilityTolerance::Pct((low, high)) => {
-                around(expected * (low / 100.0), expected * (high / 100.0))
+        let window = match (expected, tolerance) {
+            (None, _) | (Some(_), MobilityTolerance::Unrestricted) => {
+                OptionallyRestricted::Unrestricted
             }
-            MobilityTolerance::Unrestricted => OptionallyRestricted::Unrestricted,
+            (Some(ook0), &MobilityTolerance::Absolute((low, high))) => around(ook0, low, high),
+            (Some(ook0), &MobilityTolerance::Pct((low, high))) => {
+                around(ook0, ook0 * (low / 100.0), ook0 * (high / 100.0))
+            }
         };
         Self { expected, window }
     }
@@ -211,11 +218,12 @@ impl ResolvedMobility {
 
     /// The position of a collector before its first query.
     pub(crate) fn unset() -> Self {
-        Self::resolve(0.0, &MobilityTolerance::Unrestricted)
+        Self::resolve(None, &MobilityTolerance::Unrestricted)
     }
 
-    /// Where the ions are expected. Mobility errors are relative to it.
-    pub fn expected(&self) -> f32 {
+    /// Where the ions are expected, if anything says so. Mobility errors are
+    /// relative to it.
+    pub fn expected(&self) -> Option<f32> {
         self.expected
     }
 
@@ -370,7 +378,7 @@ mod tests {
             MobilityTolerance::Absolute((1.2, 1.2)),
             MobilityTolerance::Pct((150.0, 150.0)),
         ] {
-            let mobility = ResolvedMobility::resolve(0.8, &tolerance);
+            let mobility = ResolvedMobility::resolve(Some(0.8), &tolerance);
             let window = mobility.window_f16().to_option().expect("restricted");
             assert_eq!(window.start(), f16::ZERO);
             assert!(window.end() > f16::from_f32(1.9));
@@ -379,9 +387,21 @@ mod tests {
 
     #[test]
     fn a_library_without_mobility_does_not_restrict_it() {
+        use crate::OwnedTarget;
         let tolerance = MobilityTolerance::Pct((3.0, 3.0));
-        for placeholder in [f32::NAN, -1.0] {
-            let mobility = ResolvedMobility::resolve(placeholder, &tolerance);
+        for placeholder in [f32::NAN, -1.0, 0.0] {
+            let target = OwnedTarget::<usize>::builder()
+                .id(1)
+                .mobility_ook0(placeholder)
+                .rt_value(1.0)
+                .precursor(400.0, 2)
+                .precursor_labels(tinyvec::tiny_vec!(0))
+                .fragment_mzs(vec![600.0])
+                .fragment_labels(tinyvec::tiny_vec!(0usize))
+                .try_build()
+                .unwrap();
+            let mobility = ResolvedMobility::from_library(&target, &tolerance);
+            assert_eq!(mobility.expected(), None);
             assert!(mobility.window().to_option().is_none());
         }
     }
@@ -413,9 +433,9 @@ mod tests {
             acquisition(),
         )
         .unwrap();
-        let mobility = ResolvedMobility::resolve(0.8, &MobilityTolerance::Pct((3.0, 3.0)));
+        let mobility = ResolvedMobility::resolve(Some(0.8), &MobilityTolerance::Pct((3.0, 3.0)));
         collector.reset_with(&ExtractionQuery::new(&source, rt, mobility));
-        assert_eq!(collector.mobility.expected(), 0.8);
+        assert_eq!(collector.mobility.expected(), Some(0.8));
         assert_eq!(collector.rt.center(), Some(ObservedRTSeconds(100.0)));
         assert_eq!(
             collector.rt.range_millis(),

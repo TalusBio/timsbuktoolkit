@@ -713,6 +713,50 @@ mod tests {
         assert_eq!(arena_ids(&fixture("sample_lib.txt")), ["0", "1"]);
     }
 
+    /// A blank or NaN cell must not split a precursor into one entry per fragment.
+    #[test]
+    fn a_library_without_mobility_keeps_its_precursors() {
+        for name in [
+            "diann_io_files/sample_lib.txt",
+            "spectronaut_io_files/sample_lib.tsv",
+        ] {
+            let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join(name);
+            let text = std::fs::read_to_string(&source).unwrap();
+            let column = text
+                .lines()
+                .next()
+                .unwrap()
+                .split('\t')
+                .position(|header| header == "IonMobility")
+                .unwrap();
+            let ids = arena_ids(&source);
+            for cell in [Some(""), Some("NaN"), None] {
+                let lines = text.lines().enumerate().map(|(row, line)| {
+                    let mut cells: Vec<_> = line.split('\t').collect();
+                    match cell {
+                        Some(cell) if row > 0 => cells[column] = cell,
+                        Some(_) => {}
+                        None => {
+                            cells.remove(column);
+                        }
+                    }
+                    cells.join("\t") + "\n"
+                });
+                let file = tempfile::Builder::new().suffix(".tsv").tempfile().unwrap();
+                std::fs::write(file.path(), lines.collect::<String>()).unwrap();
+                assert_eq!(arena_ids(file.path()), ids, "{name} {cell:?}");
+                let super::TargetTable::Mzpaf { geom, .. } =
+                    super::read_targets(file.path()).unwrap()
+                else {
+                    panic!("annotated fragments");
+                };
+                assert!(geom.rows().all(|row| geom.mobility(row).is_none()));
+            }
+        }
+    }
+
     /// Same, for the parquet variant, where DIA-NN 2.2 spells it
     /// `Precursor.Id`. The Carafe-written fixture has no such column.
     #[test]

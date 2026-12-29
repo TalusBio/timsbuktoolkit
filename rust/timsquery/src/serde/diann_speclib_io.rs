@@ -261,13 +261,9 @@ impl<'a> Peptide<'a> {
         }
     }
 
-    /// Ion mobility (1/K0). Absent (returns 0.0) before version -2.
-    fn i_im(&self) -> f32 {
-        if self.version <= -2 {
-            le_f32(self.buf, 28)
-        } else {
-            0.0
-        }
+    /// Ion mobility (1/K0). Absent before version -2.
+    fn i_im(&self) -> Option<f32> {
+        (self.version <= -2).then(|| le_f32(self.buf, 28))
     }
 
     fn fragments(&self) -> impl Iterator<Item = Fragment<'a>> {

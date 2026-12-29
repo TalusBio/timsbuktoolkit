@@ -50,7 +50,7 @@ pub struct ChromatogramLines {
     precursor_lines: Vec<ChromatogramLine>,
     fragment_lines: Vec<ChromatogramLine>,
     pub reference_id: timsquery::models::OwnedSourceId,
-    pub reference_ook0: f64,
+    pub reference_ook0: Option<f32>,
     pub reference_rt_seconds: f64,
     intensity_max: f64,
     pub rt_seconds_range: (f64, f64),
@@ -359,7 +359,7 @@ impl ChromatogramLines {
             precursor_lines,
             fragment_lines,
             reference_id: chromatogram.id.clone(),
-            reference_ook0: chromatogram.mobility_ook0 as f64,
+            reference_ook0: chromatogram.mobility_ook0,
             reference_rt_seconds: chromatogram.rt_seconds as f64,
             intensity_max: global_max_intensity as f64,
             rt_seconds_range,
@@ -454,8 +454,11 @@ pub(crate) fn render_chromatogram_plot(
     if show_header {
         ui.label(format!("Elution Group ID: {}", chromatogram.reference_id));
         ui.label(format!(
-            "RT: {:.2} s, Mobility: {:.4}",
-            chromatogram.reference_rt_seconds, chromatogram.reference_ook0
+            "RT: {:.2} s, Mobility: {}",
+            chromatogram.reference_rt_seconds,
+            chromatogram
+                .reference_ook0
+                .map_or("none".into(), |ook0| format!("{ook0:.4}")),
         ));
     }
     let (scroll_delta, _shift_pressed) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));

@@ -382,7 +382,7 @@ impl<'a> Target for RefQuery<'a> {
         self.geom.rt()
     }
 
-    fn mobility_ook0(&self) -> f32 {
+    fn mobility_ook0(&self) -> Option<f32> {
         self.geom.mobility_ook0()
     }
 
@@ -663,7 +663,7 @@ mod tests {
             precursor_mz: 900.4,
             charge: 2,
             rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[
                 (IonAnnot::try_from("y3").unwrap(), 300.0),
                 (IonAnnot::try_from("y8").unwrap(), 800.0),
@@ -804,7 +804,7 @@ mod tests {
             precursor_mz: 900.4,
             charge: 2,
             rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[(timsquery::IonAnnot::try_from("y3").unwrap(), 300.0)],
             analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
             ..Default::default()
@@ -1010,7 +1010,7 @@ mod tests {
                 precursor_mz: 900.4,
                 charge: 2,
                 rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-                mobility: 1.0,
+                mobility: Some(1.0),
                 frags: &frags,
                 analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEPTIDEK")
                     .as_input(),
@@ -1474,7 +1474,7 @@ mod load_tests {
                 precursor_mz: 500.0 + 100.0 * i as f64,
                 charge: 2,
                 rt: Some(timsquery::models::RtCoordinate::seconds(120.0)),
-                mobility: 0.75,
+                mobility: Some(0.75),
                 frags: &frags,
                 analyte: timsquery::chemistry::analyte::Analyte::from_sequence(spec.sequence)
                     .as_input(),
@@ -1875,7 +1875,7 @@ mod load_tests {
             precursor_mz: 900.4,
             charge: 2,
             rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
             analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
             ..Default::default()

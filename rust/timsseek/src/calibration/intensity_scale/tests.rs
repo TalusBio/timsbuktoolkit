@@ -86,7 +86,7 @@ fn calibrant(flat: FlatIdx, rt: ResolvedRt) -> CalibrantApex {
     CalibrantApex {
         flat,
         rt,
-        mobility: ResolvedMobility::resolve(1.0, &MobilityTolerance::Unrestricted),
+        mobility: ResolvedMobility::resolve(Some(1.0), &MobilityTolerance::Unrestricted),
     }
 }
 
@@ -177,7 +177,7 @@ fn single_fragment_library() -> ReferenceLibrary {
     builder.push_row(Row {
         precursor_mz: 500.0,
         charge: 2,
-        mobility: 1.0,
+        mobility: Some(1.0),
         frags: &fragments,
         ..Default::default()
     });

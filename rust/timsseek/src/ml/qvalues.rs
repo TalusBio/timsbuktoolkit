@@ -33,7 +33,7 @@ use super::{
     TargetDecoy,
 };
 use crate::data_sources::reference_library::ReferenceLibrary;
-use crate::scoring::blocks::derived::Derived;
+use crate::scoring::blocks::derived::DerivedRow;
 use crate::scoring::blocks::result_meta::ResultMeta;
 use crate::scoring::results::ScoredCandidate;
 use crate::scoring::run_plan::RunPlan;
@@ -609,7 +609,7 @@ const _: () = assert!(ResultMeta::NONLINEAR_LEN == 0);
 fn build_linear_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
     let mut out = Vec::with_capacity(data.len() * plan.linear_width());
     for c in data {
-        plan.push_linear(&c.scoring, &Derived::compute(&c.scoring), &mut out);
+        plan.push_linear(c, &DerivedRow::of(c), &mut out);
     }
     out
 }
@@ -618,7 +618,7 @@ fn build_linear_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64>
 fn build_nonlinear_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
     let mut out = Vec::with_capacity(data.len() * plan.nonlinear_width());
     for c in data {
-        plan.push_nonlinear(&c.scoring, &Derived::compute(&c.scoring), &mut out);
+        plan.push_nonlinear(c, &DerivedRow::of(c), &mut out);
     }
     out
 }
@@ -628,9 +628,9 @@ fn build_nonlinear_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f
 fn build_all_matrix(plan: &RunPlan<'_>, data: &[ScoredCandidate]) -> Vec<f64> {
     let mut out = Vec::with_capacity(data.len() * plan.width());
     for c in data {
-        let derived = Derived::compute(&c.scoring);
-        plan.push_linear(&c.scoring, &derived, &mut out);
-        plan.push_nonlinear(&c.scoring, &derived, &mut out);
+        let derived = DerivedRow::of(c);
+        plan.push_linear(c, &derived, &mut out);
+        plan.push_nonlinear(c, &derived, &mut out);
     }
     out
 }
@@ -826,16 +826,22 @@ mod feature_tests {
     }
     fn plan() -> &'static RunPlan<'static> {
         static PLAN: std::sync::LazyLock<RunPlan<'static>> =
-            std::sync::LazyLock::new(|| RunPlan::new(library()));
+            std::sync::LazyLock::new(|| RunPlan::new(library(), RunMeasures::default()));
         &PLAN
     }
     fn plan_of(library: &ReferenceLibrary) -> RunPlan<'_> {
-        RunPlan::new(library)
+        RunPlan::new(library, RunMeasures::default())
     }
 
     #[test]
     fn only_a_sweep_adds_transmission_to_the_model() {
-        let sweep = RunPlan::with_transmission(library(), true);
+        let sweep = RunPlan::new(
+            library(),
+            RunMeasures {
+                transmission: true,
+                mobility: false,
+            },
+        );
         let ordinary = plan();
         assert_eq!(sweep.width(), ordinary.width() + 11);
         for name in [
@@ -899,6 +905,9 @@ mod feature_tests {
 
     use super::*;
     use crate::ml::lda::DEFAULT_SHRINKAGE;
+    use crate::scoring::RunMeasures;
+    use crate::scoring::blocks::derived::Derived;
+    use crate::scoring::blocks::mobility::MobilityScores;
     use crate::scoring::blocks::sequence_counts;
     use crate::scoring::results::{
         ScoredCandidate,
@@ -1940,72 +1949,38 @@ mod feature_tests {
         );
     }
 
+    /// Without mobility the model gets the features of a run with it, less those
+    /// about mobility.
     #[test]
-    fn neutralize_mobility_nans_every_mobility_feature() {
-        // For a run with no searchable mobility axis (mzML/FAIMS), every
-        // mobility-derived GBM feature must become NaN (`forust` missing), so it
-        // cannot bias the score with sentinel-derived constants. Walked over the
-        // LIVE lane path (`build_all_matrix` == linear ++ nonlinear), not a
-        // hand-listed field set, so a new mobility field that forgets to
-        // neutralize fails here.
-        //
-        // Two things are pinned, and both matter:
-        //   (a) every mobility feature is NaN (or, for the `_isna` companions,
-        //       flipped to 1.0 == "missing" -- an isna column is BY CONSTRUCTION
-        //       never NaN, so demanding NaN there would be wrong);
-        //   (b) every non-mobility feature is bit-for-bit unchanged. Without (b)
-        //       an impl that NaN'd the whole record would pass (a).
-        let before = build_all_matrix(plan(), &[sample_competed_candidate()]);
-
-        let mut cand = sample_competed_candidate();
-        cand.scoring.neutralize_mobility();
-        let after = build_all_matrix(plan(), &[cand]);
-
-        let names = plan().names().to_vec();
-        assert_eq!(names.len(), ALL_NCOLS);
-        assert_eq!(before.len(), ALL_NCOLS);
-        assert_eq!(after.len(), ALL_NCOLS);
-
-        let is_mobility = |n: &str| n.contains("mob");
-        let mut nan_mob: Vec<&str> = Vec::new();
-        let mut isna_mob: Vec<&str> = Vec::new();
-        let mut finite_non_mob = 0usize;
-
-        for (j, name) in names.iter().enumerate() {
-            let (b, a) = (before[j], after[j]);
-            if !is_mobility(name) {
-                assert!(
-                    a == b || (a.is_nan() && b.is_nan()),
-                    "non-mobility feature {name} changed: {b} -> {a}"
-                );
-                if a.is_finite() {
-                    finite_non_mob += 1;
-                }
-            } else if name.ends_with("_isna") {
-                assert_eq!(a, 1.0, "mobility isna companion {name} should be 1.0");
-                isna_mob.push(name);
-            } else {
-                assert!(a.is_nan(), "mobility feature {name} should be NaN, got {a}");
-                nan_mob.push(name);
-            }
-        }
-
-        // No exact counts: adding a mobility-derived feature must not break
-        // this test, since the assertions above are already per-feature. The
-        // only thing worth pinning is that the `mob` name filter still matches
-        // something -- otherwise the loop above would pass vacuously.
-        assert!(
-            !nan_mob.is_empty(),
-            "no mobility features matched the name filter"
+    fn only_a_run_with_mobility_gives_the_model_mobility() {
+        let with = RunPlan::new(
+            library(),
+            RunMeasures {
+                transmission: false,
+                mobility: true,
+            },
         );
-        assert!(
-            !isna_mob.is_empty(),
-            "no mobility _isna companions matched the name filter"
-        );
-        assert!(
-            finite_non_mob > 20,
-            "non-mobility features must stay finite, got {finite_non_mob}"
-        );
+        let mut row = sample_competed_candidate();
+        let without_values = build_all_matrix(plan(), std::slice::from_ref(&row));
+        row.mobility = Some(MobilityScores::sample_default());
+        let with_values = build_all_matrix(&with, &[row]);
+        assert_eq!(with_values.len(), with.width());
+
+        let others: Vec<_> = with
+            .names()
+            .iter()
+            .zip(with_values)
+            .filter(|(name, _)| !name.contains("mob"))
+            .map(|(name, value)| (name.clone(), value.to_bits()))
+            .collect();
+        let without: Vec<_> = plan()
+            .names()
+            .iter()
+            .cloned()
+            .zip(without_values.into_iter().map(f64::to_bits))
+            .collect();
+        assert_eq!(without, others);
+        assert!(with.width() > without.len());
     }
 
     /// Row-major layout: value `j` of row `i` lives at `matrix[i * nf + j]`.

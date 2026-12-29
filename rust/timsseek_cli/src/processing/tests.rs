@@ -31,6 +31,7 @@ use timsquery::{
 };
 use timsseek::data_sources::reference_library::ReferenceLibrary;
 use timsseek::models::DecoyPolicy;
+use timsseek::scoring::RunMeasures;
 
 pub(super) fn scorer_with_window(
     window: QuadrupoleIsolationScheme,
@@ -108,7 +109,7 @@ fn run_wide_passes_retain_rows_across_batches() {
 
     for mode in [ResultMode::Raw, ResultMode::Rescored] {
         let library = library(mode);
-        assert_eq!(RunPlan::new(&library).mode(), mode);
+        assert_eq!(RunPlan::new(&library, RunMeasures::default()).mode(), mode);
         let mut report = PipelineReport {
             raw_scores: mode == ResultMode::Raw,
             ..Default::default()
@@ -125,7 +126,7 @@ fn run_wide_passes_retain_rows_across_batches() {
         batches.fit_scans(&mut rows).unwrap();
         assert!(rows[1].scoring.shadow.shadow_retained < 0.01);
         if mode == ResultMode::Raw {
-            let plan = RunPlan::new(&library);
+            let plan = RunPlan::new(&library, RunMeasures::default());
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join(RESULTS_PARQUET);
             let mut writer = ResultParquetWriter::new(&path, 1, &plan).unwrap();

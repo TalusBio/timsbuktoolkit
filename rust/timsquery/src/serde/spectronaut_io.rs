@@ -115,8 +115,12 @@ struct SpectronautLibraryRow {
     precursor_charge: i32,
     #[serde(rename = "iRT")]
     irt: f64,
-    #[serde(rename = "IonMobility")]
-    ion_mobility: f64,
+    #[serde(
+        rename = "IonMobility",
+        default,
+        deserialize_with = "crate::models::target::deserialize_mobility"
+    )]
+    ion_mobility: Option<f32>,
     #[serde(rename = "ProteinGroups")]
     protein_groups: String,
     #[serde(rename = "FragmentMz")]
@@ -187,7 +191,6 @@ pub fn sniff_spectronaut_library_file<T: AsRef<Path>>(file: T) -> Result<(), Lib
         "PrecursorMz",
         "PrecursorCharge",
         "iRT", // Spectronaut-specific (DIA-NN uses Tr_recalibrated)
-        "IonMobility",
         "ProteinGroups",
         "FragmentMz",
         "FragmentType",
@@ -314,7 +317,7 @@ fn parse_precursor_group(
     }
 
     let first_row = &rows[0];
-    let mobility = first_row.ion_mobility as f32;
+    let mobility = first_row.ion_mobility;
 
     let rt_seconds = first_row.library_rt().value.0;
     let precursor_mz = first_row.precursor_mz;
@@ -400,7 +403,7 @@ fn parse_precursor_group(
 
     let eg = OwnedTarget::builder()
         .id(id)
-        .mobility_ook0(mobility)
+        .maybe_mobility_ook0(mobility)
         .rt_value(rt_seconds)
         .rt_axis(crate::models::RtAxis::NormalizedIndex { scale: None })
         .fragment_labels(buffers.fragment_labels.as_slice().into())

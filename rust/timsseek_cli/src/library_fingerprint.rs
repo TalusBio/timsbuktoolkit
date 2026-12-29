@@ -83,7 +83,7 @@ impl LibraryFingerprint {
                     geom.precursor_mz(row).to_bits(),
                     geom.charge(row),
                     geom.library_rt(row).map(|rt| rt.0.to_bits()),
-                    geom.mobility(row).to_bits(),
+                    geom.mobility(row).map_or(0, f32::to_bits),
                     geom.is_decoy(row),
                     &peaks,
                 ),

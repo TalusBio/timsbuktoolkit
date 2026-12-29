@@ -33,7 +33,7 @@ use timsquery::{
 use super::apex_finding::Located;
 use super::blocks::ion_errors::IonErrors;
 use super::blocks::lazy::SecondaryLazyScores;
-use super::blocks::mobility::Mobility;
+use super::blocks::mobility::MobilityScores;
 use super::blocks::relative_intensities::RelativeIntensities;
 use super::blocks::transmission::{
     Profile,
@@ -43,7 +43,10 @@ use super::blocks::transmission::{
 use super::offsets::MzMobilityOffsets;
 use super::query_bounds::QueryBounds;
 use crate::data_sources::reference_library::RefQuery;
-use crate::traits::BatchIndex;
+use crate::traits::{
+    BatchIndex,
+    MappableRTCycles,
+};
 use crate::{
     IonAnnot,
     ScorerQueriable,
@@ -52,7 +55,8 @@ use crate::{
 /// The score blocks of the spectrum at the apex.
 #[derive(Debug, Clone, Copy)]
 pub struct SpectralBlocks {
-    pub mobility: Mobility,
+    /// `None` when the run does not measure it.
+    pub mobility: Option<MobilityScores>,
     pub ion_errors: IonErrors,
     pub rel_intensities: RelativeIntensities,
     pub secondary_lazy: SecondaryLazyScores,
@@ -84,7 +88,7 @@ pub fn measure_spectrum<I: ScorerQueriable>(
     scratch.requery(index, query, rt, primary, bounds, |spectrum| {
         index.add_query(spectrum, bounds.peak())
     });
-    scratch.blocks(query, primary)
+    scratch.blocks(index, query, primary)
 }
 
 impl SpectrumScratch {
@@ -132,7 +136,7 @@ impl SpectrumScratch {
             );
             profile.measure_grid(sweep, index, apex_cycle, bounds.peak(), query)
         });
-        (self.blocks(query, primary), transmission)
+        (self.blocks(index, query, primary), transmission)
     }
 
     /// The recenter → refine → isotope chain, into the collectors.
@@ -149,7 +153,10 @@ impl SpectrumScratch {
         let Self { refined, isotope } = self;
         refined.reset_with(&ExtractionQuery::new(query, rt, primary));
         let result = extract_primary(refined);
-        let observed = bounds.refined_mobility(recentering_mobility(refined) as f32);
+        let observed = match recentering_mobility(refined) {
+            Some(ook0) => bounds.refined_mobility(Some(ook0 as f32)),
+            None => primary,
+        };
         let refined_query = ExtractionQuery::new(query, rt, observed);
         refined.reset_with(&refined_query);
         index.add_query(refined, bounds.peak());
@@ -165,12 +172,20 @@ impl SpectrumScratch {
     /// The blocks of the last [`Self::requery`] of `query`, with the `primary` it
     /// was given: mobility errors are relative to where it searched. With
     /// fragment isotopes disabled, the isotope score and log difference are NaN.
-    fn blocks(&self, query: &RefQuery<'_>, primary: ResolvedMobility) -> SpectralBlocks {
+    fn blocks(
+        &self,
+        index: &impl MappableRTCycles,
+        query: &RefQuery<'_>,
+        primary: ResolvedMobility,
+    ) -> SpectralBlocks {
         let Self { refined, isotope } = self;
         let isotope = isotopes_enabled(query).then_some(isotope);
-        let offsets = MzMobilityOffsets::new(refined, f64::from(primary.expected()));
+        let offsets = MzMobilityOffsets::new(refined);
         SpectralBlocks {
-            mobility: Mobility::compute(&offsets),
+            mobility: index
+                .mobility_kind()
+                .is_scoreable()
+                .then(|| MobilityScores::compute(query, &offsets, primary.expected())),
             ion_errors: IonErrors::compute(&offsets),
             rel_intensities: RelativeIntensities::measure(refined),
             secondary_lazy: SecondaryLazyScores::measure(refined, isotope),
@@ -183,8 +198,10 @@ fn isotopes_enabled(query: &RefQuery<'_>) -> bool {
 }
 
 /// The weighted mean ion mobility across fragments and precursors, weights
-/// `log2(intensity)`; 0.0 without any mobility measurement.
-fn recentering_mobility(item: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>) -> f64 {
+/// `log2(intensity)`.
+fn recentering_mobility(
+    item: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
+) -> Option<f64> {
     let (sum_weights, sum_mobilities) = item
         .iter_fragments()
         .filter_map(|((_k, _mz), v)| {
@@ -210,15 +227,14 @@ fn recentering_mobility(item: &SpectralCollector<IonAnnot, MzMobilityStatsCollec
         });
 
     let total_weight = sum_weights + p_sum_weights;
-    let out = if total_weight == 0.0 {
-        0.0
-    } else {
-        (sum_mobilities + p_sum_mobilities) / total_weight
-    };
+    if total_weight == 0.0 {
+        return None;
+    }
+    let out = (sum_mobilities + p_sum_mobilities) / total_weight;
 
     assert!(out >= 0.0);
     assert!(out <= 2.0, "Mobility {} outside expected range [0, 2]", out);
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -268,7 +284,7 @@ mod tests {
         geom.push_row(Row {
             precursor_mz: 900.4,
             charge: 2,
-            mobility: KEPT.0 as f32,
+            mobility: Some(KEPT.0 as f32),
             frags: &[(first, 300.0), (label("y8"), 800.0)],
             analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEPTIDEK").as_input(),
             ..Default::default()
@@ -346,7 +362,7 @@ mod tests {
         let bounds =
             QueryBounds::whole_run(predicted, &Tolerance::default(), index.ms1_cycle_mapping());
         let primary = bounds.primary_mobility(&query);
-        assert!((f64::from(primary.expected()) - DROPPED.0).abs() < 1e-5);
+        assert!((f64::from(primary.expected().unwrap()) - DROPPED.0).abs() < 1e-5);
         let window = primary.window().unwrap();
         assert!((window.end() - window.start() - 0.002).abs() < 1e-5);
         let rt = ResolvedRt::apex_triplet(index.ms1_cycle_mapping(), MS1CycleIndex::new(0));
@@ -357,10 +373,10 @@ mod tests {
             single_lazyscore([DROPPED.1; 2])
         );
         // Errors are from the searched mobility, not 10% off from the library one.
-        for error in &blocks.ion_errors.ms2_mobility_errors[..2] {
+        for error in &blocks.mobility.unwrap().ms2_mobility_errors[..2] {
             assert!(error.abs() < 0.1, "{blocks:?}");
         }
-        assert_eq!(query.mobility_ook0(), KEPT.0 as f32);
+        assert_eq!(query.mobility_ook0(), Some(KEPT.0 as f32));
     }
 
     #[test]
@@ -370,7 +386,7 @@ mod tests {
 
         // Offsets: only the kept ions, at the reference mobility.
         assert!(
-            (blocks.mobility.obs_mobility - 1.0).abs() < 1e-4,
+            (blocks.mobility.unwrap().obs_mobility - 1.0).abs() < 1e-4,
             "{blocks:?}"
         );
         // Relative intensities: two equal fragments of the kept intensity.
@@ -401,8 +417,8 @@ mod tests {
             enabled.secondary_lazy.ms2_lazyscore
         );
         assert_eq!(
-            disabled.mobility.obs_mobility,
-            enabled.mobility.obs_mobility
+            disabled.mobility.unwrap().obs_mobility,
+            enabled.mobility.unwrap().obs_mobility
         );
         assert_eq!(
             disabled.rel_intensities.ms2_intensity_ratios,

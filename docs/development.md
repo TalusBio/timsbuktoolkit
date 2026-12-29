@@ -91,13 +91,16 @@ when decoys are available. RT, m/z and mobility calibrate independently. Without
 an RT fit, score-selected apexes still supply m/z and mobility measurements,
 all of them, since nothing says which are real. RT-free prescoring retains
 bounded candidates across observed RT bands. Mobility calibration requires a searchable run axis; FAIMS and
-absent mobility do not contribute sentinel measurements. Without measurements,
+absent mobility leave it out of the calibration, the search, the scores, the model
+and the result columns. A library without mobility is first searched at every
+mobility, then where the calibrants say. Without measurements,
 mobility keeps its configured tolerance in primary and secondary extraction. A
 failed RT fit never reinterprets an index
 as seconds; initial extraction searches unrestricted RT. Secondary queries still
 center on detected apex RT and observed mobility.
 
-Results format 6 removes the unused competition-group margin columns. Format 5
+Results format 7 leaves out the mobility columns of a run without mobility.
+Format 6 removed the unused competition-group margin columns. Format 5
 added `library_rt_axis` Parquet metadata. Unavailable library
 RT, calibrated RT and RT residuals are NaN; observed apex RT remains seconds.
 

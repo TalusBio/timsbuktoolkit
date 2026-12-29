@@ -22,7 +22,7 @@ pub trait Target {
     fn library_rt(&self) -> Option<rt_calibration::LibraryRT<f32>> {
         self.rt().map(|r| r.value)
     }
-    fn mobility_ook0(&self) -> f32;
+    fn mobility_ook0(&self) -> Option<f32>;
     fn precursor_count(&self) -> usize;
     fn fragment_count(&self) -> usize;
     fn iter_precursors(&self) -> impl Iterator<Item = (i8, f64)>;
@@ -54,7 +54,7 @@ impl<T: KeyLike> Target for OwnedTarget<T> {
         self.rt()
     }
 
-    fn mobility_ook0(&self) -> f32 {
+    fn mobility_ook0(&self) -> Option<f32> {
         self.mobility_ook0()
     }
 

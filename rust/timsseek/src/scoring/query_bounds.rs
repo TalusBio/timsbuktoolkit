@@ -99,7 +99,7 @@ impl QueryBounds {
     }
 
     /// Where the at-apex re-queries are, once the primary one saw `observed`.
-    pub(crate) fn refined_mobility(&self, observed: f32) -> ResolvedMobility {
+    pub(crate) fn refined_mobility(&self, observed: Option<f32>) -> ResolvedMobility {
         ResolvedMobility::resolve(observed, &self.refined_mobility)
     }
 

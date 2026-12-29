@@ -241,7 +241,9 @@ def main() -> None:
     print(f"loaded {raw.height} rows, {passing.height} pass q<={args.qvalue}")
 
     plot_mass_errors(passing, out)
-    plot_mobility_error(passing, out)
+    # A run without mobility has no such column.
+    if "ms1_mobility_errors_0" in passing.columns:
+        plot_mobility_error(passing, out)
     plot_rt_calibration(passing, out)
     plot_rt_vs_mass_error(passing, out)
     plot_ids_by_charge(passing, out)

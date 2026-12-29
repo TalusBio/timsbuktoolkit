@@ -90,8 +90,8 @@ pub trait MappableRTCycles {
         &self,
     ) -> &timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex>;
 
-    /// The run's mobility-axis kind. Gates the mobility score features: a
-    /// non-`Ook0` run neutralizes them (see `ScoringFields::neutralize_mobility`).
+    /// The run's mobility-axis kind. Only an `Ook0` run is calibrated, searched
+    /// and scored on mobility.
     fn mobility_kind(&self) -> &timscentroid::MobilityKind;
 }
 
