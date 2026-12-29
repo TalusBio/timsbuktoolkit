@@ -2,6 +2,7 @@
 //! intensity per count.
 
 use serde::Serialize;
+use timscentroid::MobilityAxis;
 use timscentroid::rt_mapping::{
     CycleToRTMapping,
     MS1CycleIndex,
@@ -11,10 +12,7 @@ use timsquery::models::aggregators::spectrum_agg::{
     MsLevel,
     ObservedSpectrum,
 };
-use timsquery::models::tolerance::{
-    MobilityTolerance,
-    RtTolerance,
-};
+use timsquery::models::tolerance::RtTolerance;
 use timsquery::{
     ExtractionQuery,
     MzMobilityStatsCollector,
@@ -98,9 +96,13 @@ pub struct ScoringCalibration {
 
 impl ScoringCalibration {
     /// Without a calibration: the whole run within `tolerance`.
-    pub fn broad(tolerance: &Tolerance, cycles: &CycleToRTMapping<MS1CycleIndex>) -> Self {
+    pub fn broad(
+        tolerance: &Tolerance,
+        run_mobility: MobilityAxis,
+        cycles: &CycleToRTMapping<MS1CycleIndex>,
+    ) -> Self {
         Self {
-            bounds: QueryBounds::broad(tolerance, cycles),
+            bounds: QueryBounds::broad(tolerance, run_mobility, cycles),
             ms2_intensity_per_count: None,
         }
     }
@@ -116,7 +118,7 @@ impl ScoringCalibration {
 
 /// Reads the spectrum at each calibrant's apex, twice:
 ///
-/// 1. Every calibrant in its RT window, within the `searched` tolerance. Their
+/// 1. Every calibrant in its RT window, where the search looked. Their
 ///    m/z errors set the m/z windows. Chance matches are needed here: they show
 ///    where the real ones stop.
 /// 2. The likely real ones, within those m/z windows, for mobility and MS2
@@ -127,7 +129,7 @@ pub fn measure_calibrants<I>(
     index: &I,
     library: &ReferenceLibrary,
     calibrants: &Calibrants,
-    searched: &Tolerance,
+    searched: &QueryBounds,
     config: &CalibrationConfig,
 ) -> Calibration
 where
@@ -138,12 +140,6 @@ where
         fit,
         timings: _,
     } = calibrants;
-    let has_mobility = index.mobility_kind().is_scoreable();
-    let searched_mobility = if has_mobility {
-        searched.mobility.clone()
-    } else {
-        MobilityTolerance::Unrestricted
-    };
     let mut table = CalibrantTable::new(library, picks, fit.as_ref().ok());
     let half_width = config.calibration_query_rt_window_minutes;
     let around_apex = RtTolerance::Minutes((half_width, half_width));
@@ -155,29 +151,27 @@ where
                 flat: pick.flat,
                 rt: ResolvedRt::from_mapping(apex, &around_apex, index.ms1_cycle_mapping())
                     .expect("calibrant apex inside acquisition"),
-                mobility: ResolvedMobility::from_library(
-                    &library.item_at(pick.flat),
-                    &searched_mobility,
-                ),
+                mobility: searched.primary_mobility(&library.item_at(pick.flat)),
             }
         })
         .collect();
 
-    let mut peak = searched.peak_tolerance();
+    let searched_peak = searched.peak();
+    let mut peak = searched_peak.clone();
     let samples = read_mz_errors(index, library, &apexes, &peak, &mut table);
     let [ms1_ppm, ms2_ppm] = samples.samples();
     let mz = |level, ppm, searched| {
         MzCalibration::from_errors(level, ppm, searched, config.fallback_mz_ppm)
     };
-    let ms1_mz = mz(MsLevel::Ms1, ms1_ppm, searched.ms1);
-    let ms2_mz = mz(MsLevel::Ms2, ms2_ppm, searched.ms2);
+    let ms1_mz = mz(MsLevel::Ms1, ms1_ppm, searched_peak.ms1);
+    let ms2_mz = mz(MsLevel::Ms2, ms2_ppm, searched_peak.ms2);
 
     peak.ms1 = ms1_mz.fit.window();
     peak.ms2 = ms2_mz.fit.window();
     let real: Vec<usize> = (0..table.len())
         .filter(|&row| table.in_rt_window[row] && (fit.is_err() || table.likely_real[row]))
         .collect();
-    let ms1_mobility_pct = if has_mobility {
+    let ms1_mobility_pct = if searched.mobility().run_has_mobility() {
         read_mobility(index, library, &apexes, &real, &peak, &mut table)
     } else {
         Vec::new()
@@ -185,7 +179,7 @@ where
     let mobility = MobilityCalibration::from_calibrants(
         &table,
         &ms1_mobility_pct,
-        &searched_mobility,
+        searched.mobility(),
         config.mobility_sigma,
     );
     let real_apexes: Vec<CalibrantApex> = real.iter().map(|&row| apexes[row]).collect();
@@ -205,6 +199,7 @@ where
         real.len(),
     );
     match &mobility.fit {
+        MobilityFit::Absent => {}
         MobilityFit::MzAndCharge { model, window: _ } => {
             info!(?model, "Mobility is predicted from m/z and charge");
         }

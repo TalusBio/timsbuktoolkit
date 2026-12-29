@@ -687,6 +687,11 @@ impl<L: KeyLike> TargetColumns<L> {
         self.rt(tgt).map(|r| r.value)
     }
 
+    /// Whether any row has a mobility.
+    pub fn has_mobility(&self) -> bool {
+        self.mobility.iter().any(|ook0| !ook0.is_nan())
+    }
+
     pub fn mobility(&self, tgt: RowIdx) -> Option<f32> {
         let ook0 = self.mobility[tgt.get()];
         (!ook0.is_nan()).then_some(ook0)

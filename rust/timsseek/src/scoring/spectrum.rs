@@ -43,10 +43,7 @@ use super::blocks::transmission::{
 use super::offsets::MzMobilityOffsets;
 use super::query_bounds::QueryBounds;
 use crate::data_sources::reference_library::RefQuery;
-use crate::traits::{
-    BatchIndex,
-    MappableRTCycles,
-};
+use crate::traits::BatchIndex;
 use crate::{
     IonAnnot,
     ScorerQueriable,
@@ -88,7 +85,7 @@ pub fn measure_spectrum<I: ScorerQueriable>(
     scratch.requery(index, query, rt, primary, bounds, |spectrum| {
         index.add_query(spectrum, bounds.peak())
     });
-    scratch.blocks(index, query, primary)
+    scratch.blocks(query, primary, bounds)
 }
 
 impl SpectrumScratch {
@@ -136,7 +133,7 @@ impl SpectrumScratch {
             );
             profile.measure_grid(sweep, index, apex_cycle, bounds.peak(), query)
         });
-        (self.blocks(index, query, primary), transmission)
+        (self.blocks(query, primary, bounds), transmission)
     }
 
     /// The recenter → refine → isotope chain, into the collectors.
@@ -174,17 +171,17 @@ impl SpectrumScratch {
     /// fragment isotopes disabled, the isotope score and log difference are NaN.
     fn blocks(
         &self,
-        index: &impl MappableRTCycles,
         query: &RefQuery<'_>,
         primary: ResolvedMobility,
+        bounds: &QueryBounds,
     ) -> SpectralBlocks {
         let Self { refined, isotope } = self;
         let isotope = isotopes_enabled(query).then_some(isotope);
         let offsets = MzMobilityOffsets::new(refined);
         SpectralBlocks {
-            mobility: index
-                .mobility_kind()
-                .is_scoreable()
+            mobility: bounds
+                .mobility()
+                .run_has_mobility()
                 .then(|| MobilityScores::compute(query, &offsets, primary.expected())),
             ion_errors: IonErrors::compute(&offsets),
             rel_intensities: RelativeIntensities::measure(refined),

@@ -1,6 +1,7 @@
 //! Stable index group IDs with an m/z lookup and exact mobility projections.
 
 use super::scan_fit::bounds;
+use crate::calibration::MobilityFit;
 use crate::errors::TimsSeekError;
 use crate::traits::Ms2WindowAccess;
 use smallvec::SmallVec;
@@ -42,7 +43,10 @@ pub(super) struct WindowMap<'a> {
 }
 
 impl<'a> WindowMap<'a> {
-    pub(super) fn new(index: &'a impl Ms2WindowAccess) -> Result<Self, TimsSeekError> {
+    pub(super) fn new(
+        index: &'a impl Ms2WindowAccess,
+        searched: &MobilityFit,
+    ) -> Result<Self, TimsSeekError> {
         let groups = index.ms2_window_groups();
         if groups.is_empty() {
             return Err(bounds("no MS2 window groups"));
@@ -50,7 +54,7 @@ impl<'a> WindowMap<'a> {
         if groups.len() > usize::from(u16::MAX) {
             return Err(bounds("too many MS2 groups"));
         }
-        let mobility = index.mobility_kind().is_filterable();
+        let mobility = searched.run_has_mobility();
         let mut by_mz = Vec::with_capacity(groups.len());
         for (id, (geometry, _)) in groups.iter().enumerate() {
             let shapes = geometry.shapes();

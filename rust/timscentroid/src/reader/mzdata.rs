@@ -1,7 +1,7 @@
 //! mzML / mzdata ingest → `IndexedTimstofPeaks`.
 //!
 //! No mobility is read per peak, so the built index carries a non-`Ook0`
-//! [`MobilityKind`] (`Absent`, or `Unsupported` when the file declares an axis) and the query
+//! [`MobilityAxis`] (`Absent`, or `Unread` when the file declares an axis) and the query
 //! engine takes the mobility-less path. See `.plans/mzml-support-design.md` §3.
 //!
 //! A metadata pass, then one decode pass per peak group (see [`from_mzml_file`]).
@@ -30,7 +30,10 @@ use super::{
     path_ends_with,
 };
 use crate::centroiding::IndexingCentroidingConfig;
-use crate::dimension::MobilityKind;
+use crate::dimension::{
+    MobilityAxis,
+    UnreadAxis,
+};
 use crate::geometry::{
     QuadrupoleIsolationScheme,
     fragmented_range_of,
@@ -41,6 +44,7 @@ use crate::indexing::{
     MobilityLayout,
     PeakColumns,
 };
+use crate::rejected_peaks::RejectedPeaks;
 use crate::rt_mapping::{
     CycleToRTMapping,
     MAX_CYCLE_COUNT,
@@ -124,18 +128,13 @@ impl RawReader for MzdataReader {
 ///
 /// Returns `None` if the spectrum carries no scan yet (defer to a later
 /// spectrum); `Some(Absent)` when a scan exists but declares no IM-type param.
-fn detect_mobility_kind(spec: &impl SpectrumLike) -> Option<MobilityKind> {
+fn detect_mobility_axis(spec: &impl SpectrumLike) -> Option<MobilityAxis> {
     let scan = spec.acquisition().first_scan()?;
     Some(match scan.ion_mobility_type().and_then(|p| p.accession) {
-        // Searchable only once the peaks carry it.
-        Some(ACC_INVERSE_REDUCED_IM) => {
-            MobilityKind::Unsupported("1/K0, which is not read from mzML".to_string())
-        }
-        Some(ACC_FAIMS_CV) => {
-            MobilityKind::Unsupported(crate::dimension::FAIMS_CV_LABEL.to_string())
-        }
-        Some(ACC_DRIFT_TIME) => MobilityKind::Unsupported("drift time".to_string()),
-        _ => MobilityKind::Absent,
+        Some(ACC_INVERSE_REDUCED_IM) => MobilityAxis::Unread(UnreadAxis::Ook0),
+        Some(ACC_FAIMS_CV) => MobilityAxis::Unread(UnreadAxis::FaimsVoltage),
+        Some(ACC_DRIFT_TIME) => MobilityAxis::Unread(UnreadAxis::DriftTime),
+        _ => MobilityAxis::Absent,
     })
 }
 
@@ -177,7 +176,7 @@ struct WindowLayout {
 /// Everything the metadata pass learns about a run before any peak is decoded.
 struct MzmlLayout {
     /// `None` when no spectrum carried a scan.
-    mobility_kind: Option<MobilityKind>,
+    mobility_axis: Option<MobilityAxis>,
     cycle_rts_ms: Vec<u32>,
     ms1_spectra: Vec<SpectrumRef>,
     windows: Vec<WindowLayout>,
@@ -198,18 +197,13 @@ pub fn from_mzml_file(
     _cfg: &IndexingCentroidingConfig,
 ) -> Result<IndexedTimstofPeaks, ReadError> {
     let MzmlLayout {
-        mobility_kind,
+        mobility_axis,
         cycle_rts_ms,
         ms1_spectra,
         windows,
     } = scan_layout(path)?;
 
-    let mobility_kind = mobility_kind.unwrap_or(MobilityKind::Absent);
-    warn!(
-        "mzML is read without mobility ({mobility_kind:?}); \
-         the mobility filter and scores are disabled for this run"
-    );
-
+    let mobility_axis = mobility_axis.unwrap_or(MobilityAxis::Absent);
     if cycle_rts_ms.is_empty() {
         return Err(ReadError::Build(format!(
             "{path:?} yielded no MS1 cycles/peaks; nothing to index"
@@ -229,9 +223,16 @@ pub fn from_mzml_file(
     // The spectrum index comes from the `indexedmzML` footer, or mzdata scans
     // the file for it when the footer is missing.
     let mut reader = MzMLReader::new_indexed(std::fs::File::open(path)?);
+    let mut rejected_peaks = RejectedPeaks::default();
     let ms1_group = {
         let mut scratch = PeakColumns::<MS1CycleIndex>::with_capacity(0, MobilityLayout::Absent);
-        decode_spectra(&mut reader, &ms1_spectra, &mut scratch, path)?;
+        decode_spectra(
+            &mut reader,
+            &ms1_spectra,
+            &mut scratch,
+            &mut rejected_peaks,
+            path,
+        )?;
         if scratch.is_empty() {
             return Err(ReadError::Build(format!(
                 "{path:?} yielded no MS1 cycles/peaks; nothing to index"
@@ -245,7 +246,13 @@ pub fn from_mzml_file(
         group
     };
 
-    let ms2_window_groups = build_window_groups(&mut reader, windows, &cycle_rts_ms, path)?;
+    let ms2_window_groups = build_window_groups(
+        &mut reader,
+        windows,
+        &cycle_rts_ms,
+        &mut rejected_peaks,
+        path,
+    )?;
     if ms2_window_groups.is_empty() {
         warn!(
             "mzML {path:?} produced no MS2 window groups; only MS1 will be queryable \
@@ -253,12 +260,17 @@ pub fn from_mzml_file(
         );
     }
 
+    if rejected_peaks.total() > 0 {
+        warn!("mzML {path:?}: left out peaks {rejected_peaks}");
+    }
+
     Ok(IndexedTimstofPeaks {
         ms2_window_groups,
         ms1_peaks: ms1_group,
-        mobility_kind,
+        mobility_axis,
         // mzML cycles are not validated (see crate::cycles); nothing is dropped.
         dropped_cycles: Vec::new(),
+        rejected_peaks,
         raw_checksum: None,
     })
 }
@@ -270,6 +282,7 @@ fn build_window_groups(
     reader: &mut MzMLReader<std::fs::File>,
     windows: Vec<WindowLayout>,
     cycle_rts_ms: &[u32],
+    rejected: &mut RejectedPeaks,
     path: &Path,
 ) -> Result<
     Vec<(
@@ -287,7 +300,7 @@ fn build_window_groups(
             spectra,
             mut frame_present,
         } = window;
-        decode_spectra(reader, &spectra, &mut scratch, path)?;
+        decode_spectra(reader, &spectra, &mut scratch, rejected, path)?;
         if scratch.is_empty() {
             continue; // a window whose spectra carry no peaks indexes nothing
         }
@@ -315,7 +328,7 @@ fn scan_layout(path: &Path) -> Result<MzmlLayout, ReadError> {
     reader.set_detail_level(DetailLevel::MetadataOnly);
 
     let mut layout = MzmlLayout {
-        mobility_kind: None,
+        mobility_axis: None,
         cycle_rts_ms: Vec::new(),
         ms1_spectra: Vec::new(),
         windows: Vec::new(),
@@ -333,10 +346,10 @@ fn scan_layout(path: &Path) -> Result<MzmlLayout, ReadError> {
                  (on-the-fly centroiding is not implemented)"
             )));
         }
-        if layout.mobility_kind.is_none() {
+        if layout.mobility_axis.is_none() {
             // Latch on the first spectrum that actually carries a scan, so a
             // scanless leading spectrum can't wrongly lock in `Absent`.
-            layout.mobility_kind = detect_mobility_kind(&spec);
+            layout.mobility_axis = detect_mobility_axis(&spec);
         }
         let position = u32::try_from(spec.index()).map_err(|_| {
             ReadError::Build(format!(
@@ -471,6 +484,7 @@ fn decode_spectra<T: RTIndex>(
     reader: &mut MzMLReader<std::fs::File>,
     spectra: &[SpectrumRef],
     scratch: &mut PeakColumns<T>,
+    rejected: &mut RejectedPeaks,
     path: &Path,
 ) -> Result<(), ReadError> {
     scratch.clear();
@@ -491,18 +505,26 @@ fn decode_spectra<T: RTIndex>(
                 spec.index()
             )));
         }
-        push_peaks(&spec, T::new(spectrum.cycle), scratch);
+        push_peaks(&spec, T::new(spectrum.cycle), scratch, rejected);
     }
     Ok(())
 }
 
-/// Push a spectrum's centroid peaks into `out`, dropping non-finite m/z and
-/// clamping negative intensities (both would trip `IndexedPeakGroup::new`).
-fn push_peaks<T: RTIndex>(spec: &impl SpectrumLike, cycle_index: T, out: &mut PeakColumns<T>) {
+/// Push a spectrum's centroid peaks into `out`, except those it cannot index,
+/// which are counted in `rejected`.
+fn push_peaks<T: RTIndex>(
+    spec: &impl SpectrumLike,
+    cycle_index: T,
+    out: &mut PeakColumns<T>,
+    rejected: &mut RejectedPeaks,
+) {
     let peaks = spec.peaks();
     out.reserve(peaks.len());
-    for p in peaks.iter().filter(|p| p.mz.is_finite()) {
-        out.push_without_mobility(p.mz as f32, p.intensity.max(0.0), cycle_index);
+    for peak in peaks.iter() {
+        let mz = peak.mz as f32;
+        if rejected.admits(mz, peak.intensity) {
+            out.push_without_mobility(mz, peak.intensity, cycle_index);
+        }
     }
 }
 

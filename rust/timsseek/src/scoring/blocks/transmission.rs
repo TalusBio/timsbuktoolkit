@@ -14,11 +14,8 @@ use timscentroid::rt_mapping::{
     RTIndex,
     WindowCycleIndex,
 };
+use timsquery::TupleRange;
 use timsquery::models::indexed_data::WindowProfile;
-use timsquery::{
-    MobilityKind,
-    TupleRange,
-};
 use timsseek_macros::ScoreBlock;
 
 // In precursor m/z. On the 0.3404 grid the profile has ten bins per side.
@@ -81,14 +78,19 @@ pub(crate) struct Sweep {
 impl Sweep {
     pub(crate) fn detect(index: &impl Ms2WindowAccess) -> Option<Self> {
         let groups = index.ms2_window_groups();
-        if index.mobility_kind() != &MobilityKind::Absent || groups.len() < 2 {
+        if groups.len() < 2 {
             return None;
         }
+        let mut mobility_span = None;
         let mut windows = Vec::with_capacity(groups.len());
         for (group, (geometry, _)) in groups.iter().enumerate() {
-            let [RingShape::Aabb { mz, .. }] = geometry.shapes() else {
+            let [RingShape::Aabb { mz, im }] = geometry.shapes() else {
                 return None;
             };
+            // Windows that split the mobility range are not steps of one sweep.
+            if *mobility_span.get_or_insert(*im) != *im {
+                return None;
+            }
             windows.push((mz.0.midpoint(mz.1), mz.1 - mz.0, group));
         }
         windows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
@@ -352,7 +354,7 @@ mod tests {
             .map(|i| (bin(i), group().with_frame_presence(vec![true, second(i)])))
             .collect();
         timscentroid::IndexedTimstofPeaks::from_parts(group::<MS1CycleIndex>(), groups)
-            .with_mobility_kind(MobilityKind::Absent)
+            .with_mobility_axis(timscentroid::MobilityAxis::Absent)
     }
 
     #[test]

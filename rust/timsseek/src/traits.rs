@@ -90,9 +90,9 @@ pub trait MappableRTCycles {
         &self,
     ) -> &timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex>;
 
-    /// The run's mobility-axis kind. Only an `Ook0` run is calibrated, searched
-    /// and scored on mobility.
-    fn mobility_kind(&self) -> &timscentroid::MobilityKind;
+    /// Read once per search, into its
+    /// [`MobilityFit`](crate::calibration::MobilityFit).
+    fn mobility_axis(&self) -> timscentroid::MobilityAxis;
 }
 
 /// Direct access to each MS2 group's isolation geometry and peaks.
@@ -127,7 +127,7 @@ impl MappableRTCycles for timscentroid::IndexedTimstofPeaks {
         self.ms1_cycle_mapping()
     }
 
-    fn mobility_kind(&self) -> &timscentroid::MobilityKind {
-        self.mobility_kind()
+    fn mobility_axis(&self) -> timscentroid::MobilityAxis {
+        self.mobility_axis()
     }
 }

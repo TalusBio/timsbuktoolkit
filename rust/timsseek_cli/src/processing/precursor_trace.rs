@@ -685,6 +685,7 @@ mod tests {
         let batch: Vec<_> = library.geometry().flats().collect();
         let calibration = timsseek::calibration::ScoringCalibration::broad(
             &timsquery::Tolerance::default(),
+            scorer.index.mobility_axis(),
             scorer.index.ms1_cycle_mapping(),
         );
         let (scored, _, skips) = scorer

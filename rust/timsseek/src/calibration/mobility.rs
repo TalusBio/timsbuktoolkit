@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
+use timscentroid::MobilityAxis;
 use timsquery::ResolvedMobility;
 use timsquery::models::tolerance::MobilityTolerance;
 
@@ -30,6 +31,9 @@ pub struct MobilityCalibration {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MobilityFit {
+    /// The run's peaks carry no 1/K0: every query is searched, and no candidate
+    /// is scored, without it.
+    Absent,
     /// Predicted from the MS2 mobility of the calibrants.
     MzAndCharge {
         #[serde(flatten)]
@@ -39,7 +43,7 @@ pub enum MobilityFit {
     },
     /// One window around the library's mobility, from the calibrants' MS1 errors.
     RunWide { window: MobilityTolerance },
-    /// Nothing was measured.
+    /// Around the library's mobility: nothing was measured yet, or at all.
     Configured { window: MobilityTolerance },
 }
 
@@ -48,9 +52,15 @@ impl MobilityCalibration {
     pub(crate) fn from_calibrants(
         calibrants: &CalibrantTable,
         ms1_errors_pct: &[f32],
-        configured: &MobilityTolerance,
+        searched: &MobilityFit,
         sigma: f32,
     ) -> Self {
+        if !searched.run_has_mobility() {
+            return Self {
+                fit: MobilityFit::Absent,
+            };
+        }
+        let configured = searched.window();
         let run_wide = (!ms1_errors_pct.is_empty())
             .then(|| run_wide_window(&ErrorStats::from_slice(ms1_errors_pct), sigma));
         let model = MzAndChargeModel::learn(
@@ -74,9 +84,33 @@ impl MobilityCalibration {
 }
 
 impl MobilityFit {
+    /// Before anything is calibrated. The one place that decides whether a search
+    /// uses mobility: on a run that measured 1/K0, whatever the library has.
+    pub fn before_calibration(run: MobilityAxis, configured: &MobilityTolerance) -> Self {
+        match run {
+            MobilityAxis::Ook0 => Self::Configured {
+                window: configured.clone(),
+            },
+            MobilityAxis::Absent | MobilityAxis::Unread(_) => Self::Absent,
+        }
+    }
+
+    pub(crate) fn run_has_mobility(&self) -> bool {
+        match self {
+            Self::Absent => false,
+            Self::MzAndCharge {
+                model: _,
+                window: _,
+            }
+            | Self::RunWide { window: _ }
+            | Self::Configured { window: _ } => true,
+        }
+    }
+
     /// The window around a library mobility the fit does not replace.
     pub fn window(&self) -> &MobilityTolerance {
         match self {
+            Self::Absent => &MobilityTolerance::Unrestricted,
             Self::MzAndCharge { model: _, window }
             | Self::RunWide { window }
             | Self::Configured { window } => window,
@@ -91,7 +125,7 @@ impl MobilityFit {
                 window: _,
             }
             | Self::RunWide { window: _ } => true,
-            Self::Configured { window: _ } => false,
+            Self::Absent | Self::Configured { window: _ } => false,
         }
     }
 
@@ -102,7 +136,7 @@ impl MobilityFit {
             Self::MzAndCharge { model, window: _ } => {
                 model.window(query.mono_precursor_mz(), query.precursor_charge())
             }
-            Self::RunWide { window: _ } | Self::Configured { window: _ } => None,
+            Self::Absent | Self::RunWide { window: _ } | Self::Configured { window: _ } => None,
         };
         match predicted {
             Some((center, half)) => {

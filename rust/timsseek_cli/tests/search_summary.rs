@@ -191,7 +191,7 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
         json!({"fit": {"kind": "whole_run", "reason": "no_fit"}})
     );
     assert_eq!(calibration["ms2_mz"]["errors"]["n"], 64);
-    assert_eq!(calibration["mobility"]["fit"]["kind"], "configured");
+    assert_eq!(calibration["mobility"]["fit"]["kind"], "absent");
     assert_eq!(
         calibration.get("ms2_intensity_per_count"),
         Some(&Value::Null)

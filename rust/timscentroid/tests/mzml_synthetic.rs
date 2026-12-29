@@ -1,20 +1,26 @@
 //! CI coverage for the mzML ingest happy path, without a checked-in binary
 //! fixture: build a tiny centroided DIA mzML in-process (2 cycles × 2 windows,
 //! no ion mobility), then run it through `from_mzml_file` and assert the derived
-//! structure (cycles, windows, mobility kind, RT).
+//! structure (cycles, windows, mobility axis, RT).
 
 #![cfg(feature = "mzdata")]
 
-use timscentroid::MobilityKind;
 use timscentroid::reader::mzdata::from_mzml_file;
+use timscentroid::rejected_peaks::RejectedPeaks;
 use timscentroid::rt_mapping::{
     RTIndex,
     WindowCycleIndex,
+};
+use timscentroid::{
+    IndexedTimstofPeaks,
+    MobilityAxis,
+    StorageLocation,
 };
 
 mod support;
 
 use support::synthetic_mzml::{
+    mzml_document,
     spectrum,
     synthetic_dia_mzml,
 };
@@ -29,7 +35,7 @@ fn ingests_synthetic_dia_mzml() {
     let idx = from_mzml_file(&path, &cfg).expect("synthetic DIA mzML should ingest");
 
     // No ion-mobility axis declared → Absent.
-    assert_eq!(idx.mobility_kind(), &MobilityKind::Absent);
+    assert_eq!(idx.mobility_axis(), MobilityAxis::Absent);
     // Two distinct isolation windows, two MS1 cycles.
     assert_eq!(idx.n_ms2_window_groups(), 2, "expected 2 windows");
     assert_eq!(idx.ms1_cycle_mapping().len(), 2, "expected 2 cycles");
@@ -97,4 +103,50 @@ fn metadata_probe_without_ms2_is_an_error() {
     let ms1 = spectrum(0, "scan=1", 1, 0.1, None, &[(500.0, 1.0)]);
     std::fs::write(&path, support::synthetic_mzml::mzml_document(&ms1, 1)).unwrap();
     assert!(timscentroid::reader::mzdata::read_mzml_fragmented_range(&path).is_err());
+}
+
+/// An intensity below zero used to be indexed as zero.
+#[test]
+fn peaks_that_cannot_be_indexed_are_left_out_and_counted() {
+    let ms1 = spectrum(
+        0,
+        "scan=1",
+        1,
+        0.1,
+        None,
+        &[(500.0, 1.0), (510.0, -3.0), (520.0, 0.0)],
+    );
+    let ms2 = spectrum(
+        1,
+        "scan=2",
+        2,
+        0.1,
+        Some((400.0, 402.0)),
+        &[
+            (300.0, 5.0),
+            (310.0, -1.0),
+            (320.0, f64::NAN),
+            (f64::NAN, 2.0),
+        ],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rejected.mzML");
+    std::fs::write(&path, mzml_document(&format!("{ms1}{ms2}"), 2)).unwrap();
+
+    let index = from_mzml_file(&path, &Default::default()).unwrap();
+    assert_eq!(index.ms2_window_groups()[0].1.num_peaks(), 1);
+    let rejected = RejectedPeaks {
+        mz_not_finite: 1,
+        intensity_not_finite: 1,
+        intensity_negative: 2,
+        intensity_zero: 1,
+    };
+    assert_eq!(index.rejected_peaks(), rejected);
+
+    // A run searched again from its saved index still reports them.
+    let saved = dir.path().join("saved.idx");
+    index.save_to_directory(&saved).unwrap();
+    let location = StorageLocation::from_path(&saved);
+    let index = IndexedTimstofPeaks::load_from_storage(location).unwrap();
+    assert_eq!(index.rejected_peaks(), rejected);
 }

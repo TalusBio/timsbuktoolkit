@@ -6,6 +6,7 @@ pub mod geometry;
 pub mod indexing;
 pub mod instrumentation;
 pub mod reader;
+pub mod rejected_peaks;
 pub mod rt_mapping;
 pub mod serialization;
 pub mod storage;
@@ -32,7 +33,10 @@ pub use centroiding::{
 };
 
 #[doc(inline)]
-pub use dimension::MobilityKind;
+pub use dimension::{
+    MobilityAxis,
+    UnreadAxis,
+};
 
 #[doc(inline)]
 pub use storage::{

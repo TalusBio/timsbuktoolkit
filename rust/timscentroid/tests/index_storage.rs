@@ -30,13 +30,33 @@ fn index_with_peaks() -> IndexedTimstofPeaks {
 }
 
 #[test]
-fn mobility_kind_survives_serialization_roundtrip() {
-    let index = index_with_peaks().with_mobility_kind(timscentroid::MobilityKind::Absent);
-    let dir = tempfile::tempdir().unwrap();
-    index.save_to_directory(dir.path()).unwrap();
-    let loaded =
-        IndexedTimstofPeaks::load_from_storage(StorageLocation::from_path(dir.path())).unwrap();
-    assert_eq!(loaded.mobility_kind(), &timscentroid::MobilityKind::Absent);
+fn mobility_axis_survives_serialization_roundtrip() {
+    use timscentroid::{
+        MobilityAxis,
+        UnreadAxis,
+    };
+
+    for axis in [
+        MobilityAxis::Absent,
+        MobilityAxis::Unread(UnreadAxis::FaimsVoltage),
+    ] {
+        let index = index_with_peaks().with_mobility_axis(axis);
+        let dir = tempfile::tempdir().unwrap();
+        index.save_to_directory(dir.path()).unwrap();
+        let loaded =
+            IndexedTimstofPeaks::load_from_storage(StorageLocation::from_path(dir.path())).unwrap();
+        assert_eq!(loaded.mobility_axis(), axis);
+        // Saved indices name it this way since before `Unread` existed.
+        let metadata = std::fs::read_to_string(dir.path().join("metadata.json")).unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&metadata).unwrap();
+        let saved = match axis {
+            MobilityAxis::Unread(_) => {
+                serde_json::json!({ "Unsupported": "FAIMS compensation voltage" })
+            }
+            MobilityAxis::Absent | MobilityAxis::Ook0 => serde_json::json!("Absent"),
+        };
+        assert_eq!(metadata["mobility_kind"], saved);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -32,7 +32,8 @@ use crate::cycles::{
     CycleTable,
     DroppedCycle,
 };
-use crate::dimension::MobilityKind;
+use crate::dimension::MobilityAxis;
+use crate::rejected_peaks::RejectedPeaks;
 use crate::rt_mapping::{
     CycleToRTMapping,
     MS1CycleIndex,
@@ -131,18 +132,17 @@ pub struct IndexedPeak<T: RTIndex> {
 pub struct IndexedTimstofPeaks {
     pub(crate) ms2_window_groups: Ms2WindowGroups,
     pub(crate) ms1_peaks: IndexedPeakGroup<MS1CycleIndex>,
-    /// The kind of mobility axis this run carries. `Ook0` for TIMS (the only
-    /// searchable kind); `Absent`/`Unsupported` for non-TIMS sources (mzML,
-    /// FAIMS) which take the mobility-less path. Defaults to `Ook0` so indices
-    /// serialized before this field existed deserialize to current behavior.
-    #[serde(default)]
-    pub(crate) mobility_kind: MobilityKind,
+    #[serde(rename = "mobility_kind", default = "MobilityAxis::of_older_indices")]
+    pub(crate) mobility_axis: MobilityAxis,
     /// Incomplete acquisition cycles dropped mid-run (see [`crate::cycles`]).
     /// Defaults to empty for indices serialized before the field existed: those
     /// were only ever built from runs without interior incomplete cycles,
     /// because indexing such a run panicked.
     #[serde(default)]
     pub(crate) dropped_cycles: Vec<DroppedCycle>,
+    /// Peaks the reader left out. Persisted like [`Self::raw_checksum`].
+    #[serde(skip)]
+    pub(crate) rejected_peaks: RejectedPeaks,
     /// SHA-256 (hex) of the raw files this index was built from. Persisted in
     /// the saved index's metadata, not in this serde form, so a hash of the
     /// serialized peaks never covers it.
@@ -197,8 +197,9 @@ impl IndexedTimstofPeaks {
         Self {
             ms1_peaks,
             ms2_window_groups,
-            mobility_kind: MobilityKind::Ook0,
+            mobility_axis: MobilityAxis::Ook0,
             dropped_cycles: Vec::new(),
+            rejected_peaks: RejectedPeaks::default(),
             raw_checksum: None,
         }
     }
@@ -206,6 +207,11 @@ impl IndexedTimstofPeaks {
     /// Incomplete acquisition cycles dropped while indexing (see [`crate::cycles`]).
     pub fn dropped_cycles(&self) -> &[DroppedCycle] {
         &self.dropped_cycles
+    }
+
+    /// Peaks the reader left out of the index.
+    pub fn rejected_peaks(&self) -> RejectedPeaks {
+        self.rejected_peaks
     }
 
     /// SHA-256 (hex) of the raw files this index was built from; `None` for an
@@ -235,9 +241,8 @@ impl IndexedTimstofPeaks {
         self
     }
 
-    /// The kind of mobility axis this run carries (see [`MobilityKind`]).
-    pub fn mobility_kind(&self) -> &MobilityKind {
-        &self.mobility_kind
+    pub fn mobility_axis(&self) -> MobilityAxis {
+        self.mobility_axis
     }
 
     /// Number of distinct MS2 isolation-window groups.
@@ -245,11 +250,9 @@ impl IndexedTimstofPeaks {
         self.ms2_window_groups.len()
     }
 
-    /// Set the mobility-axis kind (builder style). Used by non-TDF readers
-    /// (e.g. mzdata) that construct via `from_parts` but carry a non-`Ook0`
-    /// axis.
-    pub fn with_mobility_kind(mut self, mobility_kind: MobilityKind) -> Self {
-        self.mobility_kind = mobility_kind;
+    /// For an index assembled with [`Self::from_parts`], which assumes 1/K0.
+    pub fn with_mobility_axis(mut self, mobility_axis: MobilityAxis) -> Self {
+        self.mobility_axis = mobility_axis;
         self
     }
 
@@ -304,8 +307,9 @@ impl IndexedTimstofPeaks {
         let out = Self {
             ms2_window_groups,
             ms1_peaks,
-            mobility_kind: MobilityKind::Ook0,
+            mobility_axis: MobilityAxis::Ook0,
             dropped_cycles: cycles.dropped_interior,
+            rejected_peaks: RejectedPeaks::default(),
             raw_checksum: None,
         };
         Ok((
@@ -331,8 +335,9 @@ impl IndexedTimstofPeaks {
         Self {
             ms1_peaks,
             ms2_window_groups,
-            mobility_kind: self.mobility_kind,
+            mobility_axis: self.mobility_axis,
             dropped_cycles: self.dropped_cycles,
+            rejected_peaks: self.rejected_peaks,
             raw_checksum: self.raw_checksum,
         }
     }
@@ -567,10 +572,10 @@ pub enum MobilityLayout {
 impl MobilityLayout {
     /// The layout a run with this mobility axis is indexed with. Only a 1/K0 axis
     /// is searchable, so only it pays two bytes per peak.
-    pub fn for_kind(kind: &MobilityKind) -> Self {
-        match kind {
-            MobilityKind::Ook0 => Self::PerPeak,
-            MobilityKind::Absent | MobilityKind::Unsupported(_) => Self::Absent,
+    pub fn for_axis(axis: MobilityAxis) -> Self {
+        match axis {
+            MobilityAxis::Ook0 => Self::PerPeak,
+            MobilityAxis::Absent | MobilityAxis::Unread(_) => Self::Absent,
         }
     }
 }
@@ -2449,8 +2454,9 @@ impl alloc_track::HeapSize for IndexedTimstofPeaks {
         let Self {
             ms2_window_groups,
             ms1_peaks,
-            mobility_kind,
+            mobility_axis: _,
             dropped_cycles,
+            rejected_peaks: _,
             raw_checksum,
         } = self;
         let ms2_buffer = ms2_window_groups.capacity()
@@ -2462,14 +2468,10 @@ impl alloc_track::HeapSize for IndexedTimstofPeaks {
             .iter()
             .map(|(scheme, group)| scheme.heap_bytes() + group.heap_bytes())
             .sum();
-        let mobility_label = match mobility_kind {
-            MobilityKind::Ook0 | MobilityKind::Absent => 0,
-            MobilityKind::Unsupported(label) => label.capacity(),
-        };
         // `DroppedCycle` holds only scalars.
         let dropped = dropped_cycles.capacity() * size_of::<crate::cycles::DroppedCycle>();
         let checksum = raw_checksum.as_ref().map_or(0, String::capacity);
-        ms2_buffer + ms2_groups + ms1_peaks.heap_bytes() + mobility_label + dropped + checksum
+        ms2_buffer + ms2_groups + ms1_peaks.heap_bytes() + dropped + checksum
     }
 }
 
@@ -2766,7 +2768,7 @@ mod tests {
         let peaks = tie_heavy_peaks(3_000, 6);
         let (stored, constant) = sentinel_and_absent_groups(&peaks);
         let index = IndexedTimstofPeaks::from_parts(constant, vec![])
-            .with_mobility_kind(MobilityKind::Absent);
+            .with_mobility_axis(MobilityAxis::Absent);
         let dir = tempfile::tempdir().unwrap();
         index.save_to_directory(dir.path()).unwrap();
         let loaded =
@@ -2871,12 +2873,12 @@ mod tests {
 
     #[test]
     fn from_parts_defaults_to_ook0() {
-        use crate::dimension::MobilityKind;
+        use crate::dimension::MobilityAxis;
         use crate::rt_mapping::CycleToRTMapping;
         let peaks = tuples_to_peaks::<MS1CycleIndex>(&[(100.0, 200.0, 1.0, 0u32)]);
         let (ms1_group, _) = IndexedPeakGroup::new(peaks, CycleToRTMapping::new(vec![0]), 4);
         let index = IndexedTimstofPeaks::from_parts(ms1_group, vec![]);
-        assert_eq!(index.mobility_kind(), &MobilityKind::Ook0);
+        assert_eq!(index.mobility_axis(), MobilityAxis::Ook0);
     }
 
     /// The matched-peak set returned by `for_each_peak` (the production query

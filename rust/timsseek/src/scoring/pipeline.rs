@@ -615,7 +615,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         I: BatchIndex,
     {
         let bounds = calibration.bounds();
-        let Some(run) = ByIonRun::new(&self.index, library, bounds.peak()) else {
+        let Some(run) = ByIonRun::new(&self.index, library, bounds) else {
             return;
         };
         let apex = |row: &ScoredCandidate| row.apex.expect("main scoring located the apex");
@@ -649,7 +649,7 @@ impl<I: ScorerQueriable> Scorer<I> {
         let batches = self.batch_scorer(library, calibration, traces)?;
         let measures = super::RunMeasures {
             transmission: batches.batch.sweep.is_some(),
-            mobility: self.index.mobility_kind().is_scoreable(),
+            mobility: calibration.bounds().mobility().run_has_mobility(),
         };
         let plan = super::RunPlan::new(library, measures);
         Ok((plan, batches))
@@ -927,6 +927,7 @@ mod tests {
         let flats: Vec<_> = lib.geometry().flats().collect();
         let calibration = ScoringCalibration::broad(
             &timsquery::Tolerance::default(),
+            timscentroid::MobilityAxis::Ook0,
             scorer.index.ms1_cycle_mapping(),
         );
         let trace = flats

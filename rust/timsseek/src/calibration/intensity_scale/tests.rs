@@ -67,7 +67,7 @@ fn spike_index(cycle_ms: u32) -> TestIndex {
             (0..20).map(|cycle| cycle * cycle_ms).collect(),
         ),
         queries: Default::default(),
-        mobility_kind: timscentroid::MobilityKind::Ook0,
+        mobility_axis: timscentroid::MobilityAxis::Ook0,
         fragment_trace: Some(|_, cycle| if cycle == SPIKE_CYCLE { 200.0 } else { 100.0 }),
     }
 }

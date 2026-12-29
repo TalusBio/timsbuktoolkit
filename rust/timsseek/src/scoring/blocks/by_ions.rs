@@ -53,6 +53,7 @@ use crate::data_sources::reference_library::{
     ReferenceLibrary,
 };
 use crate::scoring::ms2_background::Ms2Background;
+use crate::scoring::query_bounds::QueryBounds;
 use crate::traits::Ms2WindowAccess;
 use crate::utils::maybe_par;
 
@@ -242,7 +243,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
     pub(crate) fn new(
         index: &'a I,
         library: &ReferenceLibrary,
-        peak: &'a PeakTolerance,
+        bounds: &'a QueryBounds,
     ) -> Option<Self> {
         if !ByIons::measurable(library) {
             tracing::info!("b/y ion scoring: off, the decoys are derived");
@@ -252,7 +253,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         if groups.iter().all(|(_, group)| group.num_peaks() == 0) {
             return None;
         }
-        let has_mobility = index.mobility_kind().is_scoreable();
+        let has_mobility = bounds.mobility().run_has_mobility();
         let cycle_count = index.ms1_cycle_mapping().len();
         let background = maybe_par::map(groups, |(_, group)| {
             Ms2Background::new(group, cycle_count, has_mobility)
@@ -262,7 +263,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             masses: ResidueMasses::of(library),
             background,
             has_mobility,
-            peak,
+            peak: bounds.peak(),
         })
     }
 
@@ -500,7 +501,7 @@ mod tests {
     };
     use timscentroid::{
         IndexedTimstofPeaks,
-        MobilityKind,
+        MobilityAxis,
     };
     use timsquery::models::capabilities::TargetCapabilities;
     use timsquery::models::{
@@ -583,7 +584,15 @@ mod tests {
         let (ms1, _) = IndexedPeakGroup::testing_new(ms1, CycleToRTMapping::new(rts()), 4);
         let window = QuadrupoleIsolationScheme::from_xxyy([(low, high, 0.0, 2.0)].into_iter());
         IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)])
-            .with_mobility_kind(MobilityKind::Absent)
+            .with_mobility_axis(MobilityAxis::Absent)
+    }
+
+    fn bounds(index: &IndexedTimstofPeaks) -> QueryBounds {
+        QueryBounds::broad(
+            &Tolerance::default(),
+            index.mobility_axis(),
+            index.ms1_cycle_mapping(),
+        )
     }
 
     fn measure(library: &ReferenceLibrary, mzs: &[f64]) -> ByIons {
@@ -592,8 +601,8 @@ mod tests {
 
     fn measure_in(window: (f64, f64), library: &ReferenceLibrary, mzs: &[f64]) -> ByIons {
         let index = index(window, mzs);
-        let peak = Tolerance::default().peak_tolerance();
-        let run = ByIonRun::new(&index, library, &peak).expect("the index has MS2 peaks");
+        let bounds = bounds(&index);
+        let run = ByIonRun::new(&index, library, &bounds).expect("the index has MS2 peaks");
         let flat = library.geometry().flats().next().unwrap();
         let anywhere = ResolvedMobility::resolve(None, &Tolerance::default().mobility);
         run.measure(&library.item_at(flat), APEX, anywhere)
@@ -618,8 +627,7 @@ mod tests {
     fn derived_decoys_turn_the_measurement_off() {
         let library = library_with(PEPTIDEK, 2, DecoyPolicy::Force);
         let index = index((400.0, 1000.0), &[B3, Y5]);
-        let peak = Tolerance::default().peak_tolerance();
-        assert!(ByIonRun::new(&index, &library, &peak).is_none());
+        assert!(ByIonRun::new(&index, &library, &bounds(&index)).is_none());
         let lanes = |library: &ReferenceLibrary| {
             let plan = RunPlan::new(library, RunMeasures::default());
             let by = plan.names().iter().filter(|name| name.starts_with("by_"));

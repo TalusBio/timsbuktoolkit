@@ -15,7 +15,7 @@ use timscentroid::rt_mapping::{
     WindowCycleIndex,
 };
 use timscentroid::{
-    MobilityKind,
+    MobilityAxis,
     QuadrupoleIsolationScheme,
 };
 use timsquery::chemistry::analyte::Analyte;
@@ -57,7 +57,7 @@ pub(super) fn scorer_with_window(
     let (ms2, _) =
         IndexedPeakGroup::testing_new(ms2.into(), CycleToRTMapping::new(vec![0, end_ms]), 4);
     let index = IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)])
-        .with_mobility_kind(MobilityKind::Absent);
+        .with_mobility_axis(MobilityAxis::Absent);
     Scorer {
         fragmented_range: index.fragmented_range().unwrap(),
         index,
@@ -104,8 +104,11 @@ fn run_wide_passes_retain_rows_across_batches() {
         [(490.0, 495.0, 0.0, 0.5), (499.0, 510.0, 1.0, 2.0)].into_iter(),
     );
     let scorer = scorer_with_window(window, 100);
-    let calibration =
-        ScoringCalibration::broad(&Tolerance::default(), scorer.index.ms1_cycle_mapping());
+    let calibration = ScoringCalibration::broad(
+        &Tolerance::default(),
+        scorer.index.mobility_axis(),
+        scorer.index.ms1_cycle_mapping(),
+    );
 
     for mode in [ResultMode::Raw, ResultMode::Rescored] {
         let library = library(mode);

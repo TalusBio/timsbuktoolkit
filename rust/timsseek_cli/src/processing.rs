@@ -76,6 +76,7 @@ impl SearchSetup<'_> {
             raw_scores: mode == ResultMode::Raw,
             ..Default::default()
         };
+        let run_mobility = scorer.index.mobility_axis();
         let cycles = scorer.index.ms1_cycle_mapping();
         let calibration = match mode {
             ResultMode::Raw => {
@@ -85,10 +86,10 @@ impl SearchSetup<'_> {
                     "No decoys: raw spectrum scoring over full acquisition RT, MS1 m/z {:?} and MS2 m/z {:?} (at most calibration.fallback_mz_ppm); calibration, competition, rescoring and q-value filtering disabled",
                     tolerance.ms1, tolerance.ms2,
                 );
-                ScoringCalibration::broad(&tolerance, cycles)
+                ScoringCalibration::broad(&tolerance, run_mobility, cycles)
             }
             ResultMode::Rescored => {
-                let broad = ScoringCalibration::broad(&analysis.tolerance, cycles);
+                let broad = ScoringCalibration::broad(&analysis.tolerance, run_mobility, cycles);
                 self.calibrate_sample(&scorer, broad.bounds(), output_dir, &mut report)?
             }
         };

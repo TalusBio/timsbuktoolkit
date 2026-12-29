@@ -26,6 +26,7 @@
 //! # }
 //! ```
 
+use crate::dimension::MobilityAxis;
 use crate::geometry::QuadrupoleIsolationScheme;
 use crate::indexing::{
     IndexedPeakGroup,
@@ -34,6 +35,7 @@ use crate::indexing::{
     PeakColumns,
     PeakColumnsView,
 };
+use crate::rejected_peaks::RejectedPeaks;
 use crate::rt_mapping::{
     CycleToRTMapping,
     MS1CycleIndex,
@@ -483,15 +485,15 @@ pub struct TimscentroidMetadata {
     pub created_at: String,
     pub ms1_peaks: PeakGroupMetadata<MS1CycleIndex>,
     pub ms2_window_groups: Vec<Ms2GroupMetadata>,
-    /// The run's mobility axis kind. `#[serde(default)]` → indices serialized
-    /// before this field existed load as `Ook0` (the historical TDF behavior).
-    /// Persisting it means a non-`Ook0` (mzML) index survives a save/reload
-    /// round-trip instead of silently reverting to a searchable TIMS axis.
-    #[serde(default)]
-    pub mobility_kind: crate::dimension::MobilityKind,
+    #[serde(rename = "mobility_kind", default = "MobilityAxis::of_older_indices")]
+    pub mobility_axis: MobilityAxis,
     /// See [`crate::indexing::IndexedTimstofPeaks::dropped_cycles`].
     #[serde(default)]
     pub dropped_cycles: Vec<crate::cycles::DroppedCycle>,
+    /// See [`crate::indexing::IndexedTimstofPeaks::rejected_peaks`]. Zeros in
+    /// indices saved before they were counted.
+    #[serde(default)]
+    pub rejected_peaks: RejectedPeaks,
     /// See [`crate::indexing::IndexedTimstofPeaks::raw_checksum`]. Absent in
     /// indices saved before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,8 +762,9 @@ impl IndexedTimstofPeaks {
             created_at: chrono::Utc::now().to_rfc3339(),
             ms1_peaks: ms1_meta,
             ms2_window_groups: ms2_metas,
-            mobility_kind: self.mobility_kind.clone(),
+            mobility_axis: self.mobility_axis,
             dropped_cycles: self.dropped_cycles.clone(),
+            rejected_peaks: self.rejected_peaks,
             raw_checksum: self.raw_checksum.clone(),
         };
 
@@ -855,9 +858,9 @@ impl IndexedTimstofPeaks {
         meta: TimscentroidMetadata,
     ) -> Result<Self, SerializationError> {
         // Indices written before the layout split stored a sentinel mobility
-        // column for non-TIMS runs; the run's mobility kind decides whether it
+        // column for non-TIMS runs; the run's mobility axis decides whether it
         // is kept, exactly as a fresh build would.
-        let layout = MobilityLayout::for_kind(&meta.mobility_kind);
+        let layout = MobilityLayout::for_axis(meta.mobility_axis);
         let (ms1_result, ms2_results): (
             Result<_, SerializationError>,
             Vec<Result<_, SerializationError>>,
@@ -905,10 +908,9 @@ impl IndexedTimstofPeaks {
         Ok(Self {
             ms1_peaks,
             ms2_window_groups,
-            // Restored from metadata (defaults to `Ook0` for pre-field indices),
-            // so a persisted non-`Ook0` run survives the round-trip.
-            mobility_kind: meta.mobility_kind,
+            mobility_axis: meta.mobility_axis,
             dropped_cycles: meta.dropped_cycles,
+            rejected_peaks: meta.rejected_peaks,
             raw_checksum: meta.raw_checksum,
         })
     }

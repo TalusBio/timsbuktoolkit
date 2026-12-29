@@ -856,8 +856,9 @@ fn normalized_rt_axis(header: HeaderView<'_>) -> RtAxis {
 }
 
 /// `MS:1002815|inverse reduced ion mobility` first, because that is the axis a
-/// timsTOF search filters on. `MS:1002476|ion mobility drift time` is the
-/// drift-tube spelling both vendor exports happen to use.
+/// timsTOF search filters on. `MS:1002476|ion mobility drift time` is read as
+/// 1/K0 too: the `mzspeclib` Python converter writes the 1/K0 of DIA-NN and
+/// Spectronaut libraries under that name.
 fn mobility(spectrum: &Spectrum) -> Option<f32> {
     let scan = spectrum.description.acquisition.scans.first()?;
     let read = |accession: u32| {

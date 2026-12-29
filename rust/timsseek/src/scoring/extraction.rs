@@ -292,8 +292,8 @@ mod tests {
             &self.0
         }
 
-        fn mobility_kind(&self) -> &timscentroid::MobilityKind {
-            &timscentroid::MobilityKind::Ook0
+        fn mobility_axis(&self) -> timscentroid::MobilityAxis {
+            timscentroid::MobilityAxis::Ook0
         }
     }
 

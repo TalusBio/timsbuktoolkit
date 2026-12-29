@@ -102,7 +102,7 @@ use timscentroid::utils::OptionallyRestricted::{
 use timscentroid::utils::TupleRange;
 use timscentroid::{
     IndexedTimstofPeaks,
-    MobilityKind,
+    MobilityAxis,
     QuadrupoleIsolationScheme,
 };
 
@@ -147,14 +147,15 @@ pub fn isolated_mobility(
 fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
     query: &Q,
     tolerance: &PeakTolerance,
-    run_mobility: &MobilityKind,
+    run_mobility: MobilityAxis,
     rt_ms_to_cycle: F,
 ) -> QueryRanges<impl Iterator<Item = TupleRange<f32>> + Clone + use<FH, Q, F>> {
-    let (im_range, ms2_im_range) = if run_mobility.is_filterable() {
-        let window = query.mobility().window_f16();
-        (window, Restricted(searched_mobility(window)))
-    } else {
-        (Unrestricted, Unrestricted)
+    let (im_range, ms2_im_range) = match run_mobility {
+        MobilityAxis::Ook0 => {
+            let window = query.mobility().window_f16();
+            (window, Restricted(searched_mobility(window)))
+        }
+        MobilityAxis::Absent | MobilityAxis::Unread(_) => (Unrestricted, Unrestricted),
     };
     let ms1_cycle_range = Restricted(query.rt().cycle_range(rt_ms_to_cycle));
     let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
@@ -311,7 +312,7 @@ impl FragmentScan<'_> {
 
 impl<FH: KeyLike> QueriableData<PointIntensityAggregator<FH>> for IndexedTimstofPeaks {
     fn add_query(&self, aggregator: &mut PointIntensityAggregator<FH>, tolerance: &PeakTolerance) {
-        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_kind(), |rt| {
+        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_axis(), |rt| {
             self.rt_ms_to_cycle_index(rt)
         });
 
@@ -344,7 +345,7 @@ impl<FH: KeyLike> QueriableData<ChromatogramCollector<FH, f32>> for IndexedTimst
         aggregator: &mut ChromatogramCollector<FH, f32>,
         tolerance: &PeakTolerance,
     ) {
-        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_kind(), |rt| {
+        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_axis(), |rt| {
             self.rt_ms_to_cycle_index(rt)
         });
 
@@ -389,7 +390,7 @@ impl<FH: KeyLike> QueriableData<ChromatogramCollector<FH, f32>> for IndexedTimst
 
 impl<FH: KeyLike> QueriableData<SpectralCollector<FH, f32>> for IndexedTimstofPeaks {
     fn add_query(&self, aggregator: &mut SpectralCollector<FH, f32>, tolerance: &PeakTolerance) {
-        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_kind(), |rt| {
+        let ranges = query_ranges(&*aggregator, tolerance, self.mobility_axis(), |rt| {
             self.rt_ms_to_cycle_index(rt)
         });
 
@@ -454,7 +455,7 @@ pub trait WindowProfile: Send + Sync {
 impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeaks {
     fn add_query(&self, query: &mut ProfiledSpectrum<'_, FH>, tolerance: &PeakTolerance) {
         let spectrum = &mut *query.spectrum;
-        let core = query_ranges(&*spectrum, tolerance, self.mobility_kind(), |rt| {
+        let core = query_ranges(&*spectrum, tolerance, self.mobility_axis(), |rt| {
             self.rt_ms_to_cycle_index(rt)
         });
         let apex_cycle = query.apex_cycle;
@@ -506,7 +507,7 @@ fn add_spectral_query<
     tolerance: &PeakTolerance,
     mut observe_peak: impl FnMut(MsLevel, f64, f32),
 ) {
-    let ranges = query_ranges(&*aggregator, tolerance, index.mobility_kind(), |rt| {
+    let ranges = query_ranges(&*aggregator, tolerance, index.mobility_axis(), |rt| {
         index.rt_ms_to_cycle_index(rt)
     });
 
@@ -556,7 +557,10 @@ fn ms1_to_ms2_cycle_range(
 
 #[cfg(test)]
 mod mobility_gate_tests {
-    use timscentroid::MobilityKind;
+    use timscentroid::{
+        MobilityAxis,
+        UnreadAxis,
+    };
 
     #[test]
     fn only_a_run_with_mobility_filters_on_it() {
@@ -597,14 +601,14 @@ mod mobility_gate_tests {
         ));
         let tol = PeakTolerance::default();
 
-        let r = query_ranges(&agg, &tol, &MobilityKind::Ook0, |_| MS1CycleIndex::new(0));
+        let r = query_ranges(&agg, &tol, MobilityAxis::Ook0, |_| MS1CycleIndex::new(0));
         assert!(matches!(r.im_range, OptionallyRestricted::Restricted(_)));
 
         for run in [
-            MobilityKind::Absent,
-            MobilityKind::Unsupported("FAIMS".into()),
+            MobilityAxis::Absent,
+            MobilityAxis::Unread(UnreadAxis::FaimsVoltage),
         ] {
-            let r = query_ranges(&agg, &tol, &run, |_| MS1CycleIndex::new(0));
+            let r = query_ranges(&agg, &tol, run, |_| MS1CycleIndex::new(0));
             assert!(matches!(r.im_range, OptionallyRestricted::Unrestricted));
         }
     }
@@ -654,7 +658,7 @@ mod mobility_gate_tests {
         let ranges = query_ranges(
             &collector,
             &PeakTolerance::default(),
-            &MobilityKind::Absent,
+            MobilityAxis::Absent,
             // One cycle per second keeps the bounds inside the u16 cycle range.
             |rt_ms| MS1CycleIndex::new(rt_ms / 1000),
         );
@@ -832,7 +836,7 @@ mod mz_tolerance_tests {
 
         // Disjoint windows without mobility exercise the ordinary spectrum
         // path and the profile's direct frame lookup in the same query.
-        let index = index.with_mobility_kind(MobilityKind::Absent);
+        let index = index.with_mobility_axis(MobilityAxis::Absent);
         rows.quad_mz = TupleRange::try_new(502.4, 502.6).unwrap();
         rows.values.clear();
         let mut disjoint = SpectralCollector::new(&query);
@@ -892,7 +896,7 @@ mod mz_tolerance_tests {
         };
         assert_eq!(read(&index), 2.0);
         // Without a mobility axis there is nothing to tell the boxes apart by.
-        assert_eq!(read(&index.with_mobility_kind(MobilityKind::Absent)), 6.0);
+        assert_eq!(read(&index.with_mobility_axis(MobilityAxis::Absent)), 6.0);
     }
 
     #[test]
@@ -952,7 +956,7 @@ mod mz_tolerance_tests {
         assert_eq!(rows.next().unwrap().1, &[0.0, 0.0, 0.0]);
 
         // The same trace reduced by geometry must retain the empty middle group.
-        let ranges = query_ranges(&chrom, &tolerance, index.mobility_kind(), |rt| {
+        let ranges = query_ranges(&chrom, &tolerance, index.mobility_axis(), |rt| {
             index.rt_ms_to_cycle_index(rt)
         });
         let mut windows = Vec::new();
