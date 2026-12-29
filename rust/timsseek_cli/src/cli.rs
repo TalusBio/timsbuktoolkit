@@ -293,6 +293,12 @@ pub struct SearchArgs {
     /// results.feature_importance.tsv).
     #[arg(long)]
     pub no_feature_stats: bool,
+
+    /// Disable writing each run's confident targets as a library to search with
+    /// (empirical.mzspeclib.txt.gz): b/y ions and their water and ammonia losses
+    /// as measured, observed mobility, and RT on the searched library's axis.
+    #[arg(long)]
+    pub no_empirical_library: bool,
 }
 
 /// Prediction settings, mirroring msspeculator's own library command rather

@@ -2,6 +2,7 @@
 
 use crate::{
     LibraryRT,
+    ObservedRTSeconds,
     RtCalibrationError,
 };
 use serde::{
@@ -123,6 +124,16 @@ impl RtCurve {
         })
     }
 
+    /// The library RT whose window is centered on `observed`: the inverse of
+    /// [`Self::window`], extrapolated past the ends like it.
+    pub fn library_rt_at(&self, observed: ObservedRTSeconds<f64>) -> LibraryRT<f64> {
+        LibraryRT(interpolate(
+            &self.center_seconds,
+            &self.library_rt,
+            observed.0,
+        ))
+    }
+
     pub fn library_rt(&self) -> &[f64] {
         &self.library_rt
     }
@@ -233,6 +244,14 @@ mod tests {
                 seconds_past_end: 100.0
             })
         );
+    }
+
+    #[test]
+    fn an_observed_time_maps_back_to_the_library() {
+        for (observed, library) in [(80.0, -2.0), (100.0, 0.0), (300.0, 15.0), (500.0, 25.0)] {
+            let back = curve().library_rt_at(ObservedRTSeconds(observed));
+            assert_eq!(back, LibraryRT(library));
+        }
     }
 
     #[test]

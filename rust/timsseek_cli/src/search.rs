@@ -253,6 +253,7 @@ pub(super) struct SearchSetup<'a> {
     overwrite: bool,
     pub(super) max_qvalue: f32,
     pub(super) no_feature_stats: bool,
+    pub(super) no_empirical_library: bool,
 }
 
 impl SearchSetup<'_> {
@@ -351,18 +352,18 @@ impl SearchSetup<'_> {
             input_checksum: &input_checksum,
             library_provenance: self.library_provenance,
             config_hash: self.config_hash,
+            // Read off the index now: the search consumes it.
+            acquisition: Acquisition::of(&scorer.index),
         };
-        // Keep only the acquisition metadata needed by the summary after extraction.
-        let acquisition = Acquisition::of(&scorer.index);
         let dropped_cycles = scorer.index.dropped_cycles().to_vec();
         let rejected_peaks = scorer.index.rejected_peaks();
         let report = self
-            .search_sample(scorer, &file_output_dir)
+            .search_sample(scorer, &input, &file_output_dir)
             .and_then(|mut report| {
                 report.load_index_ms = load_index_ms;
                 report.dropped_cycles = dropped_cycles;
                 report.rejected_peaks = rejected_peaks;
-                input.write(acquisition, &report, &file_output_dir)?;
+                input.write(&report, &file_output_dir)?;
                 Ok(report)
             })
             .map_err(|error| errors::CliError::DataReading {
@@ -810,6 +811,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
             overwrite: validated.overwrite,
             max_qvalue: args.max_qvalue,
             no_feature_stats: args.no_feature_stats,
+            no_empirical_library: args.no_empirical_library,
         };
 
         let sample_name = match sample_name_from_uri(raw_uri) {
@@ -867,6 +869,9 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                         "{sample_dest}/{}",
                         artifacts::FEATURE_IMPORTANCE_TSV
                     ));
+                }
+                if report.empirical_library_entries.is_some() {
+                    outputs.push(format!("{sample_dest}/{}", artifacts::EMPIRICAL_LIBRARY));
                 }
                 run_report.files.push(timsseek::scoring::FileReport {
                     file_name: raw_uri.clone(),

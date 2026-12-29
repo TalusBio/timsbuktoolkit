@@ -353,6 +353,25 @@ impl RingShape {
             }
         }
     }
+
+    /// The 1/K0 this shape spans, lowest first.
+    pub fn ook0_range(&self) -> (f64, f64) {
+        match self {
+            Self::Aabb { mz: _, im }
+            | Self::Trapezoid {
+                im,
+                mz_lo: _,
+                mz_hi: _,
+            } => (im.0.min(im.1), im.0.max(im.1)),
+            Self::Polygon(poly) => {
+                let mut bounds = MinMax { inner: None };
+                for coord in poly.exterior().coords() {
+                    bounds.update(coord.y);
+                }
+                bounds.inner.expect("a polygon has corners")
+            }
+        }
+    }
 }
 
 impl QuadrupoleIsolationScheme {

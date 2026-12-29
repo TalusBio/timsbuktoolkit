@@ -40,6 +40,10 @@ pub(crate) struct LibraryFingerprint {
 }
 
 impl LibraryFingerprint {
+    pub(crate) fn content(&self) -> &str {
+        &self.content
+    }
+
     /// # Errors
     /// A row that fails to serialize into the hash.
     pub(crate) fn of(library: &ReferenceLibrary) -> Result<Self, serde_json::Error> {

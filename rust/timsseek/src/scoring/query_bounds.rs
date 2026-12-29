@@ -140,6 +140,17 @@ impl QueryBounds {
         Ok(resolved)
     }
 
+    /// `observed` on the library's RT axis; `None` without a curve.
+    pub(crate) fn library_rt_at(&self, observed: ObservedRTSeconds<f32>) -> Option<LibraryRT<f32>> {
+        let observed = ObservedRTSeconds(f64::from(observed.0));
+        let curve = self.rt.curve()?;
+        Some(LibraryRT(curve.library_rt_at(observed).0 as f32))
+    }
+
+    pub(crate) fn has_rt_curve(&self) -> bool {
+        self.rt.curve().is_some()
+    }
+
     /// The m/z and quadrupole tolerances of every query.
     #[must_use]
     pub fn peak(&self) -> &PeakTolerance {
@@ -210,6 +221,10 @@ mod tests {
             bounds.primary(Some(LibraryRT(-1000.0))).unwrap_err(),
             SkipReason::RetentionTimeOutOfBounds
         );
+        assert_eq!(
+            bounds.library_rt_at(ObservedRTSeconds(490.0)),
+            Some(LibraryRT(195.0))
+        );
         // Without a library RT nothing places it.
         assert_eq!(seconds(bounds.primary(None).unwrap()), (60.0, 900.0));
     }
@@ -239,6 +254,7 @@ mod tests {
             assert!(rt.center().is_none());
             assert_eq!(seconds(rt), (60.0, 900.0));
         }
+        assert_eq!(bounds.library_rt_at(ObservedRTSeconds(490.0)), None);
         assert_eq!(bounds.peak(), &configured().peak_tolerance());
         assert_eq!(bounds.refined_mobility, configured().mobility);
     }

@@ -5,6 +5,7 @@ mod cli;
 mod config;
 #[cfg(feature = "dashboard")]
 mod dashboard;
+mod empirical_library;
 mod errors;
 mod filter_library;
 mod library_filter;

@@ -1,18 +1,20 @@
 use crate::artifacts::{
+    EMPIRICAL_LIBRARY,
     FEATURE_IMPORTANCE_TSV,
     FEATURE_STATS_TSV,
     RESULTS_PARQUET,
 };
 use crate::config::AnalysisConfig;
+use crate::empirical_library::Search;
 use crate::mem_log::{
     self,
     Candidates,
 };
+use crate::run_summary::RunInput;
 use crate::search::SearchSetup;
 use indicatif::ProgressIterator;
 use std::path::Path;
 use timsquery::models::aggregators::spectrum_agg::ObservedSpectrum;
-use timsseek::IonAnnot;
 use timsseek::calibration::{
     ScoringCalibration,
     unobserved_mz,
@@ -25,6 +27,10 @@ use timsseek::ml::qvalues::{
 use timsseek::ml::{
     RescoreFeatureStats,
     rescore_with,
+};
+use timsseek::scoring::empirical::{
+    EmpiricalSpectra,
+    EmpiricalSpectrum,
 };
 use timsseek::scoring::parquet_writer::ResultParquetWriter;
 use timsseek::scoring::pipeline::{
@@ -44,6 +50,10 @@ use timsseek::scoring::{
     TargetDecoyCounts,
 };
 use timsseek::traits::BatchIndex;
+use timsseek::{
+    IonAnnot,
+    ReferenceLibrary,
+};
 use tracing::{
     debug,
     debug_span,
@@ -61,6 +71,7 @@ impl SearchSetup<'_> {
     pub(super) fn search_sample<I>(
         &self,
         scorer: Scorer<I>,
+        input: &RunInput<'_>,
         output_dir: &Path,
     ) -> Result<PipelineReport, TimsSeekError>
     where
@@ -150,11 +161,14 @@ impl SearchSetup<'_> {
                 scorer.score_by_ions(&mut competed, library, &calibration);
                 step.finish();
                 alloc_track::snap!("Phase 4.5: b/y ion scores");
-                // The last index query. Free the peaks before rescoring
-                // allocates its working buffers.
-                drop(scorer);
+                // Free the peaks before rescoring allocates its working buffers,
+                // unless the confident peptides are still to be measured.
+                let scorer = (!self.no_empirical_library).then_some(scorer);
                 let (data, feature_stats) = rescore(competed, &plan, analysis, &mut report)?;
                 let _thresholds = record_qvalues(&mut report, &data);
+                let empirical = scorer.and_then(|scorer| {
+                    measure_empirical_library(&scorer, &data, library, &calibration)
+                });
 
                 // The dashboard needs the full population before the writer consumes it.
                 #[cfg(feature = "dashboard")]
@@ -167,18 +181,50 @@ impl SearchSetup<'_> {
                 report.written =
                     write_passing_rows(&mut writer, data, self.max_qvalue, trace.as_mut())
                         .map_err(io_error)?;
-                (writer, Some((step, feature_stats)))
+                let output = RescoredOutput {
+                    step,
+                    feature_stats,
+                    empirical,
+                };
+                (writer, Some(output))
             }
         };
         writer.close().map_err(io_error)?;
         if let Some(trace) = &mut trace {
             trace.write(library, &path, mode)?;
         }
-        if let Some((step, feature_stats)) = rescored_output {
+        if let Some(RescoredOutput {
+            step,
+            feature_stats,
+            empirical,
+        }) = rescored_output
+        {
             report.phase6_output_ms = step.finish().as_millis() as u64;
             alloc_track::snap!("Phase 6: Write output");
             mem_log::log_phase("write", library, None, Candidates::None);
             info!("Wrote final results to {:?}", path);
+            if let Some(spectra) = empirical {
+                let path = output_dir.join(EMPIRICAL_LIBRARY);
+                // The search results stand without it.
+                let search = Search {
+                    input,
+                    config: self.config,
+                    library,
+                };
+                match crate::empirical_library::write(&path, &search, &spectra) {
+                    Ok(()) => report.empirical_library_entries = Some(spectra.len()),
+                    Err(e) => {
+                        warn!("Failed to write the empirical library: {e}");
+                        // Half a library must not be uploaded or searched.
+                        if path.exists() {
+                            std::fs::remove_file(&path).map_err(|source| TimsSeekError::Io {
+                                source,
+                                path: Some(path),
+                            })?;
+                        }
+                    }
+                }
+            }
 
             if !self.no_feature_stats
                 && let Err(e) = write_feature_stats_sidecar(&feature_stats, &path)
@@ -203,6 +249,45 @@ impl SearchSetup<'_> {
         }
         Ok(report)
     }
+}
+
+/// What is written once the rescored rows are.
+struct RescoredOutput {
+    step: TimedStep,
+    feature_stats: RescoreFeatureStats,
+    empirical: Option<Vec<EmpiricalSpectrum>>,
+}
+
+/// The confident rows of `data`, as this run measured them.
+fn measure_empirical_library<I: BatchIndex>(
+    scorer: &Scorer<I>,
+    data: &[ScoredCandidate],
+    library: &ReferenceLibrary,
+    calibration: &ScoringCalibration,
+) -> Option<Vec<EmpiricalSpectrum>> {
+    let step = TimedStep::begin("Phase 5.5: Empirical library");
+    let Some(EmpiricalSpectra {
+        spectra,
+        unusable_masses,
+        too_few_ions,
+    }) = scorer.empirical_spectra(data, library, calibration)
+    else {
+        step.finish_with(format_args!("none: the run has no RT curve"));
+        warn!("No empirical library: without an RT curve its peptides have no library RT");
+        return None;
+    };
+    step.finish_with(format_args!("{} peptides", spectra.len()));
+    if unusable_masses > 0 {
+        info!(
+            "Not in the empirical library: {unusable_masses} peptides whose masses are unknown or disagree with the library's precursor m/z"
+        );
+    }
+    if too_few_ions > 0 {
+        warn!(
+            "Not in the empirical library: {too_few_ions} confident peptides with too few measured ions"
+        );
+    }
+    Some(spectra)
 }
 
 fn compete(
