@@ -12,6 +12,7 @@ use std::path::{
     Path,
     PathBuf,
 };
+use std::sync::LazyLock;
 
 use msspeculator_inference::{
     BuiltinModel,
@@ -21,6 +22,7 @@ use msspeculator_inference::{
     LibraryOptions,
     LibraryProvenance,
     ModelSource,
+    MsContext,
     PeptideLibraryOptions,
     PrecursorMzRange,
     ProgressFn,
@@ -348,6 +350,20 @@ fn precursor_mz_range(filter: PrecursorFilter) -> Option<PrecursorMzRange> {
     }
 }
 
+/// How the predicted spectra are acquired: beam-type fragmentation at a
+/// normalized collision energy common in DIA, detected in an Orbitrap.
+///
+/// The model saw a setting with every training spectrum, so predicting without
+/// one is not neutral: it leaves out an offset the model learned. This setting
+/// also brings predictions closer to TOF and Astral spectra.
+static ACQUISITION: LazyLock<MsContext> = LazyLock::new(|| MsContext::Factors {
+    // Unnamed: the one instrument the model learned suits the others less.
+    instrument: String::new(),
+    detector: "FTMS".into(),
+    fragmentation: "HCD".into(),
+    energy: Some(27.0),
+});
+
 /// The only place a [`StreamOptions`] is built.
 ///
 /// One construction site, because a search that predicts its own library has to
@@ -367,12 +383,8 @@ fn stream_options<'a>(
         precursor_mz_range,
         progress: Some(report),
         fasta: &prediction.fasta,
-        // No acquisition, activation or chromatography context: the model
-        // artifact's own defaults. Selecting a different one is a decision
-        // about the model, and this command chooses a model rather than
-        // reconfiguring one.
         activation: None,
-        ms_context: None,
+        ms_context: Some(&*ACQUISITION),
         chrom_context: None,
         min_intensity: prediction.min_intensity,
         missed_cleavages: prediction.missed_cleavages,

@@ -152,7 +152,7 @@ A proteome build takes minutes and reports as it goes: a progress bar per phase 
 Not supported by `build-library` right now, having been dropped along with the separate `speclib_build_cli`:
 
 - **Remote paths.** `--fasta`, `--peptides` and `--out` are filesystem paths; a remote URI is rejected by name rather than staged. Build locally and copy.
-- **Acquisition and chromatography context.** A build uses the model artifact's own defaults; picking a different one is a decision about the model.
+- **Choosing an acquisition or chromatography context.** Spectra are predicted for one fixed acquisition setting, `ACQUISITION` in [`build_library.rs`](rust/timsseek_cli/src/build_library.rs). Retention times use the model's own index.
 - **Fragment and precursor filters** beyond `--min-intensity` and `--max-fragments`: no minimum transition count, and no precursor or fragment *m/z* bounds.
 - **Decoy generation.** FASTA decoys are pseudo-reversed. Peptide TSV builds support `--decoy-method pseudo-reverse|shuffle` and `--decoy-seed`. Generated decoys are predicted by default; `--no-decoys` disables generation but retains supplied decoys. Pseudo-reverse retries with successively shorter interior spans; shuffle retries with its seed. When no collision-free decoy exists, the builder warns and keeps the target unpaired. Supplied target and decoy rows must share an integer `decoy_group` and charge; each group has one target and at most one supplied decoy. Targets without a group get unique numeric IDs. Peptide TSV builds require an mzSpecLib output suffix so the groups survive serialization.
 
