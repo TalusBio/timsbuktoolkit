@@ -17,6 +17,7 @@ pub struct RejectedPeaks {
 
 impl RejectedPeaks {
     /// Whether a peak can be indexed. Counts it when it cannot.
+    #[cfg(feature = "mzdata")]
     pub(crate) fn admits(&mut self, mz: f32, intensity: f32) -> bool {
         let reason = if !mz.is_finite() {
             &mut self.mz_not_finite
