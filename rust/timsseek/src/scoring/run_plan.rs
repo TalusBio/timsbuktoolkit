@@ -4,7 +4,7 @@
 //! emits and which positions of the scoring lanes the rescorer and the
 //! rescore dashboard read. It combines the library's
 //! [`ScoringPlan`](super::plan::ScoringPlan), [`ReferenceLibrary::has_decoys`]
-//! and the acquisition's ability to measure quadrupole transmission.
+//! and what the acquisition measures ([`RunMeasures`]).
 //!
 //! Selections are positional: `#[derive(ScoreBlock)]` emits each `#[block]`
 //! field's range in both lanes (`ScoringFields::RT_LINEAR`, ...), and nested
@@ -12,12 +12,14 @@
 //! `SecondaryLazyScores`). The plan gives two selections:
 //!
 //! - **Parquet**: every scoring column (RT and isotope columns are written as
-//!   NaN when unavailable) plus result meta on rescored output only. Emission
-//!   needs no projection: a raw row carries no meta, so `ColSink` skips it;
-//!   only the empty batch reads the schema.
+//!   NaN when unavailable), the mobility columns of a run that measures it, and
+//!   result meta on rescored output only. Emission needs no
+//!   projection: a row carries no block its run does not write; only the empty
+//!   batch reads the schema.
 //! - **Lanes**: additionally drop the RT range when the library has no RT and
 //!   the fragment-isotope range when the library cannot score isotopes.
-//!   Drop transmission unless the acquisition supports a regular sweep.
+//!   Drop transmission unless the acquisition supports a regular sweep. The
+//!   mobility features follow the others, in a run that measures mobility.
 //!
 //! Names and values come from the same ranges, so lane column `j` and name `j`
 //! are the same feature by construction. A full lane is one range: one
@@ -27,8 +29,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::blocks::by_ions::ByIons;
-use super::blocks::derived::Derived;
+use super::blocks::derived::{
+    Derived,
+    DerivedMobility,
+    DerivedRow,
+};
 use super::blocks::lazy::SecondaryLazyScores;
+use super::blocks::mobility::MobilityScores;
 use super::blocks::{
     NameSink,
     ScoreBlock,
@@ -39,7 +46,23 @@ use super::results::{
 };
 use crate::data_sources::reference_library::ReferenceLibrary;
 
-/// Which result columns the run writes: raw output has no result meta.
+/// What the acquisition measures beyond m/z, intensity and RT.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunMeasures {
+    /// Quadrupole transmission, along a regular sweep.
+    pub transmission: bool,
+    /// Ion mobility, as 1/K0.
+    pub mobility: bool,
+}
+
+/// The blocks the run writes beside the common scores.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResultColumns {
+    pub(super) mode: ResultMode,
+    pub(super) mobility: bool,
+}
+
+/// Whether the output is rescored: raw output has no result meta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultMode {
     /// Decoy-free library: common scores only, no discriminant score or q-value.
@@ -89,7 +112,7 @@ const fn nested(outer: Range<usize>, inner: Range<usize>) -> Range<usize> {
 #[derive(Debug, Clone)]
 pub struct RunPlan<'a> {
     library: &'a ReferenceLibrary,
-    mode: ResultMode,
+    columns: ResultColumns,
     /// Kept positions of `ScoringFields::linear_feature_array`, ascending.
     linear: Vec<Range<usize>>,
     /// Kept positions of `ScoringFields::nonlinear_feature_array`, ascending.
@@ -100,21 +123,23 @@ pub struct RunPlan<'a> {
 }
 
 impl<'a> RunPlan<'a> {
-    /// Library-only plan, without acquisition-specific transmission.
     /// For a search, use [`super::pipeline::Scorer::batch_scorer_with_plan`]
     /// to keep extraction and model inputs in sync.
     #[must_use]
-    pub fn new(library: &'a ReferenceLibrary) -> Self {
-        Self::with_transmission(library, false)
-    }
-
-    pub(crate) fn with_transmission(library: &'a ReferenceLibrary, enabled: bool) -> Self {
-        let mode = ResultMode::for_library(library);
+    pub fn new(library: &'a ReferenceLibrary, measures: RunMeasures) -> Self {
+        let RunMeasures {
+            transmission,
+            mobility,
+        } = measures;
+        let columns = ResultColumns {
+            mode: ResultMode::for_library(library),
+            mobility,
+        };
         let has_rt = library.geometry().rt_axis() != &timsquery::RtAxis::Absent;
         let isotopes = library.scoring_plan().fragment_isotopes().enabled;
         let mut linear_dropped = Vec::with_capacity(4);
         let mut nonlinear_dropped = Vec::with_capacity(4);
-        if !enabled {
+        if !transmission {
             linear_dropped.push(ScoringFields::TRANSMISSION_LINEAR);
             nonlinear_dropped.push(ScoringFields::TRANSMISSION_NONLINEAR);
         }
@@ -141,33 +166,41 @@ impl<'a> RunPlan<'a> {
         let scoring_nonlinear = sink.into_names();
         let mut sink = NameSink::new();
         Derived::linear_feature_names(&mut sink);
-        let derived_linear = sink.into_names();
+        if mobility {
+            MobilityScores::linear_feature_names(&mut sink);
+            DerivedMobility::linear_feature_names(&mut sink);
+        }
+        let other_linear = sink.into_names();
         let mut sink = NameSink::new();
         Derived::nonlinear_feature_names(&mut sink);
-        let derived_nonlinear = sink.into_names();
+        if mobility {
+            MobilityScores::nonlinear_feature_names(&mut sink);
+            DerivedMobility::nonlinear_feature_names(&mut sink);
+        }
+        let other_nonlinear = sink.into_names();
         assert_eq!(scoring_linear.len(), ScoringFields::LINEAR_LEN);
         assert_eq!(scoring_nonlinear.len(), ScoringFields::NONLINEAR_LEN);
 
         let mut names = Vec::with_capacity(
             scoring_linear.len()
-                + derived_linear.len()
+                + other_linear.len()
                 + scoring_nonlinear.len()
-                + derived_nonlinear.len()
+                + other_nonlinear.len()
                 + library.scoring_plan().width(),
         );
         for range in &linear {
             names.extend_from_slice(&scoring_linear[range.clone()]);
         }
-        names.extend(derived_linear);
+        names.extend(other_linear);
         let linear_width = names.len();
         for range in &nonlinear {
             names.extend_from_slice(&scoring_nonlinear[range.clone()]);
         }
-        names.extend(derived_nonlinear);
+        names.extend(other_nonlinear);
         names.extend(library.scoring_plan().names().cloned());
         Self {
             library,
-            mode,
+            columns,
             linear,
             nonlinear,
             names,
@@ -182,7 +215,11 @@ impl<'a> RunPlan<'a> {
 
     #[must_use]
     pub fn mode(&self) -> ResultMode {
-        self.mode
+        self.columns.mode
+    }
+
+    pub(super) fn columns(&self) -> ResultColumns {
+        self.columns
     }
 
     /// Every lane name (the GBM/MLP feature set): linear, then nonlinear.
@@ -221,43 +258,66 @@ impl<'a> RunPlan<'a> {
     /// One row's linear lane values.
     pub(crate) fn push_linear(
         &self,
-        scoring: &ScoringFields,
-        derived: &Derived,
+        candidate: &ScoredCandidate,
+        derived: &DerivedRow,
         out: &mut impl ValueSink,
     ) {
-        let values = scoring.linear_feature_array();
+        let values = candidate.scoring.linear_feature_array();
         for range in &self.linear {
             out.push(&values[range.clone()]);
         }
-        out.push(&derived.linear_feature_array());
+        out.push(&derived.scoring.linear_feature_array());
+        if let Some((scores, derived)) = self.mobility(candidate, derived) {
+            out.push(&scores.linear_feature_array());
+            out.push(&derived.linear_feature_array());
+        }
     }
 
     /// One row's nonlinear lane values. Disabled sequence operations perform
     /// no chemistry access.
     pub(crate) fn push_nonlinear(
         &self,
-        scoring: &ScoringFields,
-        derived: &Derived,
+        candidate: &ScoredCandidate,
+        derived: &DerivedRow,
         out: &mut impl ValueSink,
     ) {
-        let values = scoring.nonlinear_feature_array();
+        let values = candidate.scoring.nonlinear_feature_array();
         for range in &self.nonlinear {
             out.push(&values[range.clone()]);
         }
-        out.push(&derived.nonlinear_feature_array());
+        out.push(&derived.scoring.nonlinear_feature_array());
+        if let Some((scores, derived)) = self.mobility(candidate, derived) {
+            out.push(&scores.nonlinear_feature_array());
+            out.push(&derived.nonlinear_feature_array());
+        }
+        let row = candidate.scoring.identity.row;
         self.library.scoring_plan().project(
-            || self.library.geometry().analyte(scoring.identity.row),
+            || self.library.geometry().analyte(row),
             |values| out.push(values),
         );
+    }
+
+    /// The row's mobility values.
+    ///
+    /// # Panics
+    /// If the row has them and the plan does not, or the reverse: they come from
+    /// different runs.
+    fn mobility<'r>(
+        &self,
+        candidate: &'r ScoredCandidate,
+        derived: &'r DerivedRow,
+    ) -> Option<(&'r MobilityScores, &'r DerivedMobility)> {
+        assert_eq!(candidate.mobility.is_some(), self.columns.mobility);
+        candidate.mobility.as_ref().zip(derived.mobility.as_ref())
     }
 
     /// One candidate's linear row into caller-owned scratch of
     /// [`Self::linear_width`] values: the LDA boundary.
     pub(crate) fn write_linear_row(&self, candidate: &ScoredCandidate, out: &mut [f64]) {
         assert_eq!(out.len(), self.linear_width);
-        let derived = Derived::compute(&candidate.scoring);
+        let derived = DerivedRow::of(candidate);
         let mut sink = SliceSink::new(out);
-        self.push_linear(&candidate.scoring, &derived, &mut sink);
+        self.push_linear(candidate, &derived, &mut sink);
         sink.finish();
     }
 
@@ -266,10 +326,10 @@ impl<'a> RunPlan<'a> {
     /// for one row only.
     pub(crate) fn write_all_row(&self, candidate: &ScoredCandidate, out: &mut [f64]) {
         assert_eq!(out.len(), self.width());
-        let derived = Derived::compute(&candidate.scoring);
+        let derived = DerivedRow::of(candidate);
         let mut sink = SliceSink::new(out);
-        self.push_linear(&candidate.scoring, &derived, &mut sink);
-        self.push_nonlinear(&candidate.scoring, &derived, &mut sink);
+        self.push_linear(candidate, &derived, &mut sink);
+        self.push_nonlinear(candidate, &derived, &mut sink);
         sink.finish();
     }
 }

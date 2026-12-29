@@ -80,7 +80,7 @@ struct Channel {
 pub(super) struct Share {
     pub(super) peptide: FlatIdx,
     pub(super) apex: u32,
-    pub(super) mobility: f32,
+    pub(super) mobility: Option<f32>,
     pub(super) coefficient: f32,
     pub(super) all_coefficients: f32,
     pub(super) needed: f32,
@@ -151,10 +151,7 @@ impl ScanFitRun<'_> {
         scratch: &mut Scratch,
         found: &mut Collected,
     ) {
-        let mobility = |row: u32| {
-            let candidate = &order.candidates[row as usize];
-            candidate.scoring.mobility.obs_mobility
-        };
+        let mobility = |row: u32| order.candidates[row as usize].obs_mobility();
         let first = scan.cycle.saturating_sub(radius);
         let last = (scan.cycle + radius).min(self.n_cycles - 1);
         // Each list is sorted by score, so without bins its head is enough.
@@ -181,8 +178,7 @@ impl ScanFitRun<'_> {
         let bins = scratch
             .near
             .iter()
-            .map(|&row| mobility(row))
-            .filter(|value| value.is_finite())
+            .filter_map(|&row| mobility(row))
             .map(|value| (value / BIN_STEP).floor() as i32)
             .fold(None, |span: Option<(i32, i32)>, bin| {
                 Some(span.map_or((bin - 1, bin), |(lo, hi)| (lo.min(bin - 1), hi.max(bin))))
@@ -191,8 +187,10 @@ impl ScanFitRun<'_> {
             return;
         };
         let holds = |bin: i32, row: u32| {
-            let own = (mobility(row) / BIN_STEP).floor() as i32;
-            mobility(row).is_finite() && (own == bin || own - 1 == bin)
+            mobility(row).is_some_and(|value| {
+                let own = (value / BIN_STEP).floor() as i32;
+                own == bin || own - 1 == bin
+            })
         };
         for bin in lowest.max(0)..=highest {
             let start = bin as f32 * BIN_STEP;
@@ -483,7 +481,7 @@ fn share_out(
         shares.push(Share {
             peptide: context.flat,
             apex: context.apex_cycle,
-            mobility: order.candidates[row as usize].scoring.mobility.obs_mobility,
+            mobility: order.candidates[row as usize].obs_mobility(),
             coefficient: (coefficient * observed) as f32,
             all_coefficients: (all * observed) as f32,
             needed: (coefficient * coefficient * norm[column] * observed * observed) as f32,

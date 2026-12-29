@@ -360,7 +360,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             MobilityFit::Configured { window } => {
                 assert!(!has_mobility);
                 assert_eq!(table.ms1_mobility, [None]);
-                assert_eq!(window, configured.mobility);
+                assert_eq!(window, MobilityTolerance::Unrestricted);
             }
             MobilityFit::MzAndCharge { .. } => panic!("one calibrant gives no model"),
         }

@@ -27,7 +27,6 @@ pub struct Identity {
     pub group: GroupCode,
     pub precursor_mz: f64,
     pub precursor_charge: u8,
-    pub precursor_mobility: f32,
     pub is_target: bool,
 }
 
@@ -35,10 +34,9 @@ impl Identity {
     /// Hand-written twin of what `#[derive(ScoreBlock)]` emits: no identity
     /// field is a linear-lane feature.
     pub const LINEAR_LEN: usize = 0;
-    /// `precursor_mz_round5`, `precursor_charge`, `precursor_mobility` -- the
-    /// context features. `is_target` is Parquet-only, as are the ids the writer
+    /// `precursor_mz_round5` and `precursor_charge`, the context features. `is_target` is Parquet-only, as are the ids the writer
     /// resolves from `row`.
-    pub const NONLINEAR_LEN: usize = 3;
+    pub const NONLINEAR_LEN: usize = 2;
 
     /// The scored slot's identity.
     #[must_use]
@@ -49,7 +47,6 @@ impl Identity {
             group: handles.group,
             precursor_mz: query.mono_precursor_mz(),
             precursor_charge: query.precursor_charge(),
-            precursor_mobility: query.mobility_ook0().unwrap_or(f32::NAN),
             is_target: query.is_target(),
         }
     }
@@ -67,12 +64,6 @@ impl Identity {
         (self.group, self.precursor_charge)
     }
 
-    /// The observed mobility is a sentinel on non-scoreable axes; drop the
-    /// precursor mobility to NaN.
-    pub fn neutralize_mobility(&mut self) {
-        self.precursor_mobility = f32::NAN;
-    }
-
     pub fn linear_feature_array(&self) -> [f64; Self::LINEAR_LEN] {
         []
     }
@@ -84,14 +75,9 @@ impl Identity {
             "invalid precursor m/z: {}",
             self.precursor_mz
         );
-        assert!(
-            !self.precursor_mobility.is_infinite(),
-            "infinite precursor mobility"
-        );
         [
             (self.precursor_mz / 5.0).round(),
             self.precursor_charge as f64,
-            self.precursor_mobility as f64,
         ]
     }
 
@@ -101,7 +87,6 @@ impl Identity {
             group: GroupCode::default(),
             precursor_mz: 500.0,
             precursor_charge: 2,
-            precursor_mobility: 0.9,
             is_target: true,
         }
     }
@@ -111,21 +96,18 @@ impl ScoreBlock for Identity {
     fn columns(&self, o: &mut ColSink) {
         o.f64("precursor_mz", self.precursor_mz);
         o.u8("precursor_charge", self.precursor_charge);
-        o.f32("precursor_mobility", self.precursor_mobility);
         o.bool("is_target", self.is_target);
     }
 
     fn column_schema(o: &mut SchemaSink) {
         o.f64("precursor_mz");
         o.u8("precursor_charge");
-        o.f32("precursor_mobility");
         o.bool("is_target");
     }
 
     fn nonlinear_feature_names(o: &mut NameSink) {
         o.push("precursor_mz_round5");
         o.push("precursor_charge");
-        o.push("precursor_mobility");
     }
 }
 
@@ -150,7 +132,6 @@ mod tests {
         let expected = [
             ("precursor_mz_round5", (identity.precursor_mz / 5.0).round()),
             ("precursor_charge", identity.precursor_charge as f64),
-            ("precursor_mobility", identity.precursor_mobility as f64),
         ];
         assert_eq!(expected.len(), names.len());
         for (j, (name, value)) in expected.iter().enumerate() {

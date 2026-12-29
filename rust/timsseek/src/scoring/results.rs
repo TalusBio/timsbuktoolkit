@@ -17,7 +17,7 @@ use super::blocks::lazy::{
     ApexLazyScores,
     SecondaryLazyScores,
 };
-use super::blocks::mobility::Mobility;
+use super::blocks::mobility::MobilityScores;
 use super::blocks::poisson::PoissonEvidence;
 use super::blocks::primary::PrimaryScores;
 use super::blocks::relative_intensities::RelativeIntensities;
@@ -47,18 +47,12 @@ use super::scan_fit::ScanContext;
 /// of the blocks' own inherent `LINEAR_LEN` consts, so the composed lane array
 /// is `[f64; N]` with `N` known at compile time and no runtime length
 /// bookkeeping anywhere below it.
-///
-/// [`Self::neutralize_mobility`] (only the mobility-derived blocks
-/// participate) stays hand-written below: adding a block is a two-place edit
-/// (this list + the row assembly), not five.
 #[derive(Debug, Clone, ScoreBlock)]
 pub struct ScoringFields {
     #[block]
     pub identity: Identity,
     #[block]
     pub rt: Rt,
-    #[block]
-    pub mobility: Mobility,
     #[block]
     pub primary: PrimaryScores,
     #[block]
@@ -93,18 +87,6 @@ pub struct ScoringFields {
     pub by_ions: ByIons,
 }
 
-impl ScoringFields {
-    /// Zero out (as NaN) every mobility-derived field. Used when the run's
-    /// mobility axis is not a searchable TIMS 1/K0 (mzML/FAIMS). Each block
-    /// NaNs its own mobility-derived fields (including derived squares), so a
-    /// future move of a field cannot desync from its source.
-    pub fn neutralize_mobility(&mut self) {
-        self.identity.neutralize_mobility();
-        self.mobility.neutralize();
-        self.ion_errors.neutralize();
-    }
-}
-
 /// The scored library slot and its apex on the run's cycle axis.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ApexLocation {
@@ -117,6 +99,8 @@ pub(super) struct ApexLocation {
 #[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub scoring: ScoringFields,
+    /// `None` on every row of a run that does not measure mobility.
+    pub mobility: Option<MobilityScores>,
     /// Run-local apex context, read by the scan fit and kept to the write.
     pub(super) scan_context: Option<ScanContext>,
     /// Where main scoring picked the apex; `None` only for assembled fixtures.
@@ -127,14 +111,22 @@ pub struct ScoredCandidate {
 }
 
 impl ScoredCandidate {
-    /// Construct a candidate from scoring fields without run-local apex context.
+    /// Construct a candidate from scoring fields, without mobility or run-local
+    /// apex context.
     pub fn new(scoring: ScoringFields) -> Self {
         Self {
             scoring,
+            mobility: None,
             scan_context: None,
             apex: None,
             meta: None,
         }
+    }
+
+    /// Where the ions were seen, if the run measures mobility and any was.
+    pub(crate) fn obs_mobility(&self) -> Option<f32> {
+        let observed = self.mobility.as_ref()?.obs_mobility;
+        observed.is_finite().then_some(observed)
     }
 
     /// The rescored meta block.
@@ -157,7 +149,6 @@ impl alloc_track::HeapSize for ScoringFields {
         let Self {
             identity: _,
             rt: _,
-            mobility: _,
             primary: _,
             evidence: _,
             features: _,
@@ -181,9 +172,10 @@ impl alloc_track::HeapSize for ScoringFields {
 
 impl alloc_track::HeapSize for ScoredCandidate {
     fn heap_bytes(&self) -> usize {
-        // `ScanContext` and `ResultMeta` are plain values.
+        // The rest are plain values.
         let Self {
             scoring,
+            mobility: _,
             scan_context: _,
             apex: _,
             meta: _,

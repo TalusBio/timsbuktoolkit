@@ -485,7 +485,10 @@ impl Sums {
 mod tests {
     use super::*;
     use crate::models::DecoyPolicy;
-    use crate::scoring::RunPlan;
+    use crate::scoring::{
+        RunMeasures,
+        RunPlan,
+    };
     use timscentroid::geometry::QuadrupoleIsolationScheme;
     use timscentroid::indexing::IndexedPeak;
     use timscentroid::rt_mapping::{
@@ -615,7 +618,7 @@ mod tests {
         let peak = Tolerance::default().peak_tolerance();
         assert!(ByIonRun::new(&index, &library, &peak).is_none());
         let lanes = |library: &ReferenceLibrary| {
-            let plan = RunPlan::new(library);
+            let plan = RunPlan::new(library, RunMeasures::default());
             let by = plan.names().iter().filter(|name| name.starts_with("by_"));
             by.count()
         };

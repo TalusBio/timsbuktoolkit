@@ -365,7 +365,7 @@ fn open_results(sample: &Path, mode: &str) -> SerializedFileReader<File> {
             .and_then(|key| key.value.as_deref())
     };
     assert_eq!(key("result_mode"), Some(mode));
-    assert_eq!(key("results_format_version"), Some("6"));
+    assert_eq!(key("results_format_version"), Some("7"));
     let columns = metadata.schema_descr().columns();
     assert!(columns.iter().any(|column| column.name() == "main_score"));
     for name in ["qvalue", "discriminant_score"] {

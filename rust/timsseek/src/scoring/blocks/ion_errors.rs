@@ -1,7 +1,6 @@
-//! Per-ion m/z and mobility error arrays. Array family: each `[f32; N]` field
-//! fans out to one feature per ion. An ion that was not seen has neither error,
-//! so the m/z arrays carry the `isna` flag for both. `columns` emits only the
-//! raw signed arrays.
+//! Per-ion m/z error arrays. Array family: each `[f32; N]` field fans out to one
+//! feature per ion, with an `isna` flag for an ion that was not seen. `columns`
+//! emits only the raw signed arrays.
 //!
 //! Changing an ion count means editing `NUM_MS*_IONS`; the array lengths and
 //! all `{field}_{i}` names flow from there. Column/feature names are `{field}_
@@ -15,31 +14,20 @@ use crate::scoring::{
     NUM_MS2_IONS,
 };
 
-/// Stage: spectrum (per-ion m/z and mobility errors from the refined pass's offsets).
+/// Stage: spectrum (per-ion m/z errors from the refined pass's offsets).
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct IonErrors {
     #[feat(raw, isna)]
     pub ms2_mz_errors: [f32; NUM_MS2_IONS],
-    #[feat(raw, optional)]
-    pub ms2_mobility_errors: [f32; NUM_MS2_IONS],
     #[feat(raw, isna)]
     pub ms1_mz_errors: [f32; NUM_MS1_IONS],
-    #[feat(raw, optional)]
-    pub ms1_mobility_errors: [f32; NUM_MS1_IONS],
 }
 
 impl IonErrors {
     pub fn compute(offsets: &MzMobilityOffsets) -> Self {
         Self {
             ms2_mz_errors: offsets.ms2_mz_errors(),
-            ms2_mobility_errors: offsets.ms2_mobility_errors(),
             ms1_mz_errors: offsets.ms1_mz_errors(),
-            ms1_mobility_errors: offsets.ms1_mobility_errors(),
         }
-    }
-
-    pub fn neutralize(&mut self) {
-        self.ms1_mobility_errors.fill(f32::NAN);
-        self.ms2_mobility_errors.fill(f32::NAN);
     }
 }

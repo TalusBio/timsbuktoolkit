@@ -33,7 +33,7 @@ use timsquery::{
 use super::apex_finding::Located;
 use super::blocks::ion_errors::IonErrors;
 use super::blocks::lazy::SecondaryLazyScores;
-use super::blocks::mobility::Mobility;
+use super::blocks::mobility::MobilityScores;
 use super::blocks::relative_intensities::RelativeIntensities;
 use super::blocks::transmission::{
     Profile,
@@ -43,7 +43,10 @@ use super::blocks::transmission::{
 use super::offsets::MzMobilityOffsets;
 use super::query_bounds::QueryBounds;
 use crate::data_sources::reference_library::RefQuery;
-use crate::traits::BatchIndex;
+use crate::traits::{
+    BatchIndex,
+    MappableRTCycles,
+};
 use crate::{
     IonAnnot,
     ScorerQueriable,
@@ -52,7 +55,8 @@ use crate::{
 /// The score blocks of the spectrum at the apex.
 #[derive(Debug, Clone, Copy)]
 pub struct SpectralBlocks {
-    pub mobility: Mobility,
+    /// `None` when the run does not measure it.
+    pub mobility: Option<MobilityScores>,
     pub ion_errors: IonErrors,
     pub rel_intensities: RelativeIntensities,
     pub secondary_lazy: SecondaryLazyScores,
@@ -84,7 +88,7 @@ pub fn measure_spectrum<I: ScorerQueriable>(
     scratch.requery(index, query, rt, primary, bounds, |spectrum| {
         index.add_query(spectrum, bounds.peak())
     });
-    scratch.blocks(query, primary)
+    scratch.blocks(index, query, primary)
 }
 
 impl SpectrumScratch {
@@ -132,7 +136,7 @@ impl SpectrumScratch {
             );
             profile.measure_grid(sweep, index, apex_cycle, bounds.peak(), query)
         });
-        (self.blocks(query, primary), transmission)
+        (self.blocks(index, query, primary), transmission)
     }
 
     /// The recenter → refine → isotope chain, into the collectors.
@@ -168,12 +172,20 @@ impl SpectrumScratch {
     /// The blocks of the last [`Self::requery`] of `query`, with the `primary` it
     /// was given: mobility errors are relative to where it searched. With
     /// fragment isotopes disabled, the isotope score and log difference are NaN.
-    fn blocks(&self, query: &RefQuery<'_>, primary: ResolvedMobility) -> SpectralBlocks {
+    fn blocks(
+        &self,
+        index: &impl MappableRTCycles,
+        query: &RefQuery<'_>,
+        primary: ResolvedMobility,
+    ) -> SpectralBlocks {
         let Self { refined, isotope } = self;
         let isotope = isotopes_enabled(query).then_some(isotope);
         let offsets = MzMobilityOffsets::new(refined, primary.expected());
         SpectralBlocks {
-            mobility: Mobility::compute(&offsets),
+            mobility: index
+                .mobility_kind()
+                .is_scoreable()
+                .then(|| MobilityScores::compute(query, &offsets)),
             ion_errors: IonErrors::compute(&offsets),
             rel_intensities: RelativeIntensities::measure(refined),
             secondary_lazy: SecondaryLazyScores::measure(refined, isotope),
@@ -361,7 +373,7 @@ mod tests {
             single_lazyscore([DROPPED.1; 2])
         );
         // Errors are from the searched mobility, not 10% off from the library one.
-        for error in &blocks.ion_errors.ms2_mobility_errors[..2] {
+        for error in &blocks.mobility.unwrap().ms2_mobility_errors[..2] {
             assert!(error.abs() < 0.1, "{blocks:?}");
         }
         assert_eq!(query.mobility_ook0(), Some(KEPT.0 as f32));
@@ -374,7 +386,7 @@ mod tests {
 
         // Offsets: only the kept ions, at the reference mobility.
         assert!(
-            (blocks.mobility.obs_mobility - 1.0).abs() < 1e-4,
+            (blocks.mobility.unwrap().obs_mobility - 1.0).abs() < 1e-4,
             "{blocks:?}"
         );
         // Relative intensities: two equal fragments of the kept intensity.
@@ -405,8 +417,8 @@ mod tests {
             enabled.secondary_lazy.ms2_lazyscore
         );
         assert_eq!(
-            disabled.mobility.obs_mobility,
-            enabled.mobility.obs_mobility
+            disabled.mobility.unwrap().obs_mobility,
+            enabled.mobility.unwrap().obs_mobility
         );
         assert_eq!(
             disabled.rel_intensities.ms2_intensity_ratios,

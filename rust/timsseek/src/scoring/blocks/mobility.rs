@@ -1,27 +1,37 @@
-//! Mobility family. Spectrum stage: observed 1/K0 and the MS1↔MS2 mobility
-//! delta, both from the refined pass's offsets.
-//!
-//! `neutralize` NaNs every mobility-derived field, INCLUDING the derived square
-//! `sq_delta_ms1_ms2_mobility`, so a future move of the square cannot desync
-//! from its source (see [`crate::scoring::results::ScoringFields::neutralize_mobility`]).
+//! What mobility says about a candidate. A run that does not measure it has no
+//! such block: no values, no model inputs and no result columns.
 
+use timsquery::Target;
 use timsseek_macros::ScoreBlock;
 
+use crate::data_sources::reference_library::RefQuery;
 use crate::scoring::offsets::MzMobilityOffsets;
+use crate::scoring::{
+    NUM_MS1_IONS,
+    NUM_MS2_IONS,
+};
 
-/// Stage: spectrum (from `MzMobilityOffsets`).
+/// Stage: spectrum (from the refined pass's offsets).
 #[derive(Debug, Clone, Copy, ScoreBlock)]
-pub struct Mobility {
+pub struct MobilityScores {
+    /// The library's 1/K0; NaN when it has none.
+    #[feat(raw, linear = false, optional)]
+    pub precursor_mobility: f32,
     #[feat(raw, linear = false, optional)]
     pub obs_mobility: f32,
     #[feat(raw, isna)]
     pub delta_ms1_ms2_mobility: f32,
     #[feat(raw, optional)]
     pub sq_delta_ms1_ms2_mobility: f32,
+    /// In percent of where the ions were searched, most intense ion first.
+    #[feat(raw, optional)]
+    pub ms2_mobility_errors: [f32; NUM_MS2_IONS],
+    #[feat(raw, optional)]
+    pub ms1_mobility_errors: [f32; NUM_MS1_IONS],
 }
 
-impl Mobility {
-    pub fn compute(offsets: &MzMobilityOffsets) -> Self {
+impl MobilityScores {
+    pub fn compute(query: &RefQuery<'_>, offsets: &MzMobilityOffsets) -> Self {
         let (ms1_err, ms2_err) = offsets.avg_delta_mobs();
         let cum_err = ms1_err + ms2_err;
         let obs_mobility = (offsets.ref_mobility.map_or(f64::NAN, f64::from)
@@ -32,15 +42,12 @@ impl Mobility {
         };
         let delta = d_err as f32;
         Self {
+            precursor_mobility: query.mobility_ook0().unwrap_or(f32::NAN),
             obs_mobility,
             delta_ms1_ms2_mobility: delta,
             sq_delta_ms1_ms2_mobility: delta * delta,
+            ms2_mobility_errors: offsets.ms2_mobility_errors(),
+            ms1_mobility_errors: offsets.ms1_mobility_errors(),
         }
-    }
-
-    pub fn neutralize(&mut self) {
-        self.obs_mobility = f32::NAN;
-        self.delta_ms1_ms2_mobility = f32::NAN;
-        self.sq_delta_ms1_ms2_mobility = f32::NAN;
     }
 }

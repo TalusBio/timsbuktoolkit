@@ -341,8 +341,8 @@ fn gate_expected_fragments(query: &RefQuery<'_>) -> Result<(), SkipReason> {
 /// The row of one scored query: identity and library RT from `query`; the
 /// calibrated RT (the primary window's center, NaN on the full run), the
 /// observed apex RT and the scored fragment count from `located`; the measured
-/// blocks moved in. Without a scoreable mobility axis (mzML/FAIMS) the
-/// observed mobility is a sentinel, so every mobility feature is NaN.
+/// blocks moved in, but for the mobility scores: not every run has them, so
+/// they sit beside the row in [`ScoredCandidate`].
 fn assemble_row<K: KeyLike>(
     query: &RefQuery<'_>,
     located: &Located<'_, K>,
@@ -350,7 +350,6 @@ fn assemble_row<K: KeyLike>(
     poisson: PoissonEvidence,
     spectral: SpectralBlocks,
     transmission: Transmission,
-    mobility_scoreable: bool,
 ) -> ScoringFields {
     let ApexBlocks {
         peak_width_cycles: _,
@@ -362,7 +361,7 @@ fn assemble_row<K: KeyLike>(
         apex_lazy,
     } = apex;
     let SpectralBlocks {
-        mobility,
+        mobility: _,
         ion_errors,
         rel_intensities,
         secondary_lazy,
@@ -370,14 +369,13 @@ fn assemble_row<K: KeyLike>(
     let chromatograms = &located.extraction().chromatograms;
     let n_scored_fragments = u8::try_from(chromatograms.fragments.num_ions())
         .expect("pruned extractions keep at most TOP_N_FRAGMENTS fragment rows");
-    let mut row = ScoringFields {
+    ScoringFields {
         identity: Identity::of(query),
         rt: Rt::new(
             query.library_rt().map_or(f32::NAN, |rt| rt.0),
             chromatograms.rt.center().map_or(f32::NAN, |rt| rt.0),
             located.pick().retention_time_ms() as f32 / 1000.0,
         ),
-        mobility,
         primary,
         evidence,
         features,
@@ -395,11 +393,7 @@ fn assemble_row<K: KeyLike>(
         // Filled after competition, on the winners.
         by_ions: ByIons::MISSING,
         poisson,
-    };
-    if !mobility_scoreable {
-        row.neutralize_mobility();
     }
-    row
 }
 
 /// The index and the fragmented precursor range scoring runs against.
@@ -560,6 +554,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             })
         );
 
+        let mobility = spectral.mobility;
         let scan_context = batch.scan_fit.context(
             query,
             flat,
@@ -569,22 +564,12 @@ impl<I: ScorerQueriable> Scorer<I> {
         );
         let scoring = timed!(
             timings.assembly,
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
-                || {
-                    assemble_row(
-                        query,
-                        &located,
-                        apex,
-                        poisson,
-                        spectral,
-                        transmission,
-                        self.index.mobility_kind().is_scoreable(),
-                    )
-                }
-            )
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row")
+                .in_scope(|| assemble_row(query, &located, apex, poisson, spectral, transmission))
         );
         Ok(ScoredCandidate {
             scoring,
+            mobility,
             scan_context,
             apex: Some(ApexLocation {
                 flat,
@@ -645,9 +630,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             row.scoring.by_ions = run.measure(
                 &library.item_at(at.flat),
                 at.cycle as usize,
-                bounds.refined_mobility(
-                    Some(row.scoring.mobility.obs_mobility).filter(|ook0| ook0.is_finite()),
-                ),
+                bounds.refined_mobility(row.obs_mobility()),
             );
         });
     }
@@ -664,7 +647,11 @@ impl<I: ScorerQueriable> Scorer<I> {
         I: BatchIndex,
     {
         let batches = self.batch_scorer(library, calibration, traces)?;
-        let plan = super::RunPlan::with_transmission(library, batches.batch.sweep.is_some());
+        let measures = super::RunMeasures {
+            transmission: batches.batch.sweep.is_some(),
+            mobility: self.index.mobility_kind().is_scoreable(),
+        };
+        let plan = super::RunPlan::new(library, measures);
         Ok((plan, batches))
     }
 
@@ -799,15 +786,14 @@ mod tests {
     }
 
     /// A row assembled from a real pick on a seven-cycle extraction (full-run
-    /// window) and fixed spectral blocks, its mobility axis scoreable or not.
-    fn assembled(main_score: f32, mobility_scoreable: bool) -> ScoringFields {
+    /// window) and fixed spectral blocks.
+    fn assembled(main_score: f32) -> ScoringFields {
         use super::super::apex_finding::tests::{
             extraction,
             rt_ms,
         };
         use super::super::blocks::ion_errors::IonErrors;
         use super::super::blocks::lazy::SecondaryLazyScores;
-        use super::super::blocks::mobility::Mobility;
         use super::super::blocks::relative_intensities::RelativeIntensities;
 
         let lib = tiny_lazy_lib();
@@ -821,16 +807,10 @@ mod tests {
         let mut apex = measure_apex(&located, &mut ApexScratch::new(1)).unwrap();
         apex.primary.main_score = main_score;
         let spectral = SpectralBlocks {
-            mobility: Mobility {
-                obs_mobility: 1.01,
-                delta_ms1_ms2_mobility: 0.02,
-                sq_delta_ms1_ms2_mobility: 0.0004,
-            },
+            mobility: None,
             ion_errors: IonErrors {
                 ms2_mz_errors: [1.5; super::super::NUM_MS2_IONS],
-                ms2_mobility_errors: [0.5; super::super::NUM_MS2_IONS],
                 ms1_mz_errors: [2.5; super::super::NUM_MS1_IONS],
-                ms1_mobility_errors: [0.25; super::super::NUM_MS1_IONS],
             },
             rel_intensities: RelativeIntensities::sample_default(),
             secondary_lazy: SecondaryLazyScores::sample_default(),
@@ -842,64 +822,21 @@ mod tests {
             PoissonEvidence::MISSING,
             spectral,
             Transmission::MISSING,
-            mobility_scoreable,
         )
     }
 
     #[test]
-    fn rows_without_a_scoreable_mobility_axis_drop_only_mobility_features() {
-        let tims = assembled(5.0, true);
-        let mzml = assembled(5.0, false);
-
-        assert_eq!(tims.identity.precursor_mobility, 1.0);
-        assert_eq!(tims.mobility.obs_mobility, 1.01);
-        assert_eq!(tims.ion_errors.ms2_mobility_errors[0], 0.5);
-        assert!(mzml.identity.precursor_mobility.is_nan());
-        assert!(mzml.mobility.obs_mobility.is_nan());
-        assert!(mzml.mobility.delta_ms1_ms2_mobility.is_nan());
-        assert!(mzml.mobility.sq_delta_ms1_ms2_mobility.is_nan());
-        assert!(
-            mzml.ion_errors
-                .ms2_mobility_errors
-                .iter()
-                .all(|e| e.is_nan())
-        );
-        assert!(
-            mzml.ion_errors
-                .ms1_mobility_errors
-                .iter()
-                .all(|e| e.is_nan())
-        );
-
-        // Everything else is the same row: the m/z errors, and every block
-        // the axis does not feed.
-        assert_eq!(mzml.ion_errors.ms2_mz_errors, tims.ion_errors.ms2_mz_errors);
-        assert_eq!(mzml.ion_errors.ms1_mz_errors, tims.ion_errors.ms1_mz_errors);
-        let other_lanes = |row: &ScoringFields| {
-            let mut lanes = row.rt.nonlinear_feature_array().to_vec();
-            lanes.extend(row.primary.nonlinear_feature_array());
-            lanes.extend(row.evidence.nonlinear_feature_array());
-            lanes.extend(row.features.nonlinear_feature_array());
-            lanes.extend(row.counts.nonlinear_feature_array());
-            lanes.extend(row.finalize_counts.nonlinear_feature_array());
-            lanes.extend(row.intensities.nonlinear_feature_array());
-            lanes.extend(row.rel_intensities.nonlinear_feature_array());
-            lanes.extend(row.secondary_lazy.linear_feature_array());
-            lanes.extend(row.apex_lazy.linear_feature_array());
-            lanes.into_iter().map(f64::to_bits).collect::<Vec<_>>()
-        };
-        assert_eq!(other_lanes(&mzml), other_lanes(&tims));
-
-        // RT: the pick's, and NaN calibrated RT on a full-run window.
-        assert_eq!(tims.rt.obs_rt_seconds, 3.0);
-        assert!(tims.rt.calibrated_rt_seconds.is_nan());
-        assert_eq!(tims.finalize_counts.n_scored_fragments, 1);
+    fn a_full_run_window_has_no_calibrated_rt() {
+        let row = assembled(5.0);
+        assert_eq!(row.rt.obs_rt_seconds, 3.0);
+        assert!(row.rt.calibrated_rt_seconds.is_nan());
+        assert_eq!(row.finalize_counts.n_scored_fragments, 1);
     }
 
     #[test]
     fn an_infinite_main_score_keeps_its_rank() {
-        let infinite = assembled(f32::INFINITY, true);
-        let finite = assembled(f32::MAX, true);
+        let infinite = assembled(f32::INFINITY);
+        let finite = assembled(f32::MAX);
         assert_eq!(infinite.primary.rank(), f32::INFINITY);
         assert!(
             infinite

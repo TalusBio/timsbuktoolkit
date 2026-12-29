@@ -40,6 +40,7 @@ pub use results::{
 };
 pub use run_plan::{
     ResultMode,
+    RunMeasures,
     RunPlan,
 };
 pub use skip::{
