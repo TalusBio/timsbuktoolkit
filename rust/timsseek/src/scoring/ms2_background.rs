@@ -38,8 +38,7 @@ pub(crate) struct Ms2Background {
     /// then time, then mobility.
     rates: Vec<[f32; INTENSITY_BINS]>,
     /// From zero up to the highest m/z with a peak. Queries above read the last.
-    /// Taken from the peaks because the m/z range the instrument was set to record
-    /// is not read yet.
+    // TODO: read the limit from the raw file instead of the window's highest peak.
     mz_blocks: usize,
     time_blocks: usize,
     mobility_blocks: usize,
