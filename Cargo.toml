@@ -67,6 +67,14 @@ arrow = { version = "59.2", default-features = false }
 # deployables carry it: the CLIs and the viewer. The rest are dev utilities and
 # may run slow on those targets.
 mimalloc = { version = "0.1.46", features = ["secure"] }
+egui = { version = "0.34", features = ["rayon"] }
+# The default features, with the `glow` renderer instead of `wgpu`. `winit` is listed because
+# its default features are part of them.
+eframe = { version = "0.34", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "web_screen_reader", "x11"] }
+winit = "0.30"
+egui_plot = "0.35"
+egui_extras = { version = "0.34", features = ["serde"] }
+egui_dock = { version = "0.19", features = ["serde"] }
 thiserror = "2"
 bon = "3.8.1"
 tinyvec = { features = ["alloc", "serde"], version = "1.10.0" }
