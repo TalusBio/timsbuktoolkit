@@ -552,6 +552,7 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
             peptides,
             out: &pending_out,
             config_out: pending_config.as_deref(),
+            ms_context: Some(&*ACQUISITION),
             min_intensity: resolved.prediction.min_intensity,
             max_fragments: resolved.prediction.max_fragments,
             generate_decoys: resolved.prediction.decoys,
