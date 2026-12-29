@@ -22,8 +22,7 @@ use timsquery::TupleRange;
 /// Set by eye.
 const MZ_BLOCK: f64 = 25.0;
 const CYCLE_BLOCK: usize = 64;
-/// In 1/K0 (V·s/cm²), no other mobility unit. Set by eye from the resolution of
-/// trapped ion mobility, not fitted.
+/// In 1/K0 (V·s/cm²). Set by eye from the resolution of trapped ion mobility.
 const MOBILITY_BLOCK: f64 = 0.1;
 /// From 0.5 to 1.9 1/K0; the outer blocks also take what lies beyond.
 const MOBILITY_BLOCKS: usize = 14;
