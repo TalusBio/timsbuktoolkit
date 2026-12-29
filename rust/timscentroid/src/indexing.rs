@@ -24,8 +24,11 @@ use tracing::{
     warn,
 };
 
+use crate::calibration::{
+    TimstofReadError,
+    read_calibration,
+};
 use crate::cycles::{
-    CycleError,
     CycleTable,
     DroppedCycle,
 };
@@ -252,16 +255,19 @@ impl IndexedTimstofPeaks {
 
     /// # Errors
     /// Fails when the run has no complete acquisition cycle or too many incomplete
-    /// ones (see [`crate::cycles`]).
+    /// ones (see [`crate::cycles`]), and when its calibration cannot be read or is
+    /// of an unsupported kind.
     pub fn from_timstof_file(
         file: &TimsTofPath,
         centroiding_config: IndexingCentroidingConfig,
-    ) -> Result<(Self, IndexBuildingStats), CycleError> {
+    ) -> Result<(Self, IndexBuildingStats), TimstofReadError> {
         let frame_reader = file.frame_reader().unwrap();
         let cycles = CycleTable::from_frame_reader(&frame_reader)?;
         let metadata = Metadata::new(file.as_ref()).unwrap();
-        let calibration = RunCalibration::from_path(file).unwrap();
-        let mz_converter = calibration.mz_converter_median().unwrap();
+        let calibration = read_calibration(file)?;
+        let mz_converter = calibration.mz_converter_median()?;
+        // Checked here, as the frame readers below assume it.
+        calibration.im_converter_median()?;
         let mz_range = (
             f64::from(metadata.lower_mz()),
             f64::from(metadata.upper_mz()),

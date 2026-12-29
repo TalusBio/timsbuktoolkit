@@ -1,3 +1,4 @@
+pub mod calibration;
 pub mod centroiding;
 pub mod cycles;
 pub mod dimension;

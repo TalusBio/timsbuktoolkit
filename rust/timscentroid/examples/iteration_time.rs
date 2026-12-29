@@ -1,4 +1,5 @@
 use timscentroid::CentroidingConfig;
+use timscentroid::calibration::read_calibration;
 use timscentroid::centroiding::{
     ConvertableDomain,
     PeakCentroider,
@@ -8,7 +9,6 @@ use timsrust::core::Frame;
 use timsrust_calibration::{
     CalibratedScan2ImConverter,
     CalibratedTof2MzConverter,
-    RunCalibration,
 };
 
 const MAX_PEAKS: usize = 20_000;
@@ -76,7 +76,7 @@ fn time_itercentroid(
 fn main() {
     let file = TimsTofPath::new(DIA_TEST).unwrap();
     let frame_reader = file.frame_reader().unwrap();
-    let calibration = RunCalibration::from_path(&file).unwrap();
+    let calibration = read_calibration(&file).unwrap();
     let mz_median = calibration.mz_converter_median().unwrap();
     let im_median = calibration.im_converter_median().unwrap();
 
