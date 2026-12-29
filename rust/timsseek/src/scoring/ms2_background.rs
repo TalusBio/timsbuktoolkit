@@ -18,10 +18,11 @@ use timscentroid::utils::OptionallyRestricted::{
 };
 use timsquery::TupleRange;
 
+/// In Th. The same in every window, so that a rate means the same everywhere.
+/// Set by eye.
 const MZ_BLOCK: f64 = 25.0;
-/// Up to 1500 Th; peaks above are not counted and queries there read the last.
-const MZ_BLOCKS: usize = 60;
 const CYCLE_BLOCK: usize = 64;
+/// In 1/K0 (V·s/cm²). Set by eye from the resolution of trapped ion mobility.
 const MOBILITY_BLOCK: f64 = 0.1;
 /// From 0.5 to 1.9 1/K0; the outer blocks also take what lies beyond.
 const MOBILITY_BLOCKS: usize = 14;
@@ -36,6 +37,9 @@ pub(crate) struct Ms2Background {
     /// Peaks per Th and frame at least as intense as each bin, by m/z block,
     /// then time, then mobility.
     rates: Vec<[f32; INTENSITY_BINS]>,
+    /// From zero up to the highest m/z with a peak. Queries above read the last.
+    // TODO: read the limit from the raw file instead of the window's highest peak.
+    mz_blocks: usize,
     time_blocks: usize,
     mobility_blocks: usize,
 }
@@ -68,9 +72,10 @@ impl Ms2Background {
                     .sum()
             })
             .collect();
-        let mut rates = vec![[0.0; INTENSITY_BINS]; MZ_BLOCKS * time_blocks * mobility_blocks];
-        let all =
-            TupleRange::try_new(0.0, (MZ_BLOCK * MZ_BLOCKS as f64) as f32).expect("ordered bounds");
+        let highest_mz = group.mz_range().map_or(0.0, |range| range.end());
+        let mz_blocks = mz_block(f64::from(highest_mz)) + 1;
+        let mut rates = vec![[0.0; INTENSITY_BINS]; mz_blocks * time_blocks * mobility_blocks];
+        let all = TupleRange::try_new(0.0, highest_mz).expect("ordered bounds");
         group.for_each_peak(all, Unrestricted, Unrestricted, |peak| {
             if peak.intensity <= 0.0 {
                 return;
@@ -98,6 +103,7 @@ impl Ms2Background {
         }
         Self {
             rates,
+            mz_blocks,
             time_blocks,
             mobility_blocks,
         }
@@ -118,7 +124,7 @@ impl Ms2Background {
                 shares[block] = mobility_share(block, low, high);
             }
         }
-        let mz_at = mz_block(f64::from(mz.start().midpoint(mz.end())));
+        let mz_at = mz_block(f64::from(mz.start().midpoint(mz.end()))).min(self.mz_blocks - 1);
         let block_count = self.time_blocks * self.mobility_blocks;
         LocalBackground {
             rates: &self.rates[mz_at * block_count..][..block_count],
@@ -148,7 +154,7 @@ impl LocalBackground<'_> {
 }
 
 fn mz_block(mz: f64) -> usize {
-    ((mz / MZ_BLOCK) as usize).min(MZ_BLOCKS - 1)
+    (mz / MZ_BLOCK) as usize
 }
 
 fn mobility_block(ook0: f64) -> usize {
@@ -182,7 +188,8 @@ mod tests {
     const CYCLES: usize = 100;
 
     /// Every cycle holds `weak` peaks of intensity 10 and one of 1000 in the
-    /// block from 500 Th, and one of 10 in the block from 700 Th.
+    /// block from 500 Th, one of 10 in the block from 700 Th, and `weak` of 10
+    /// in the block from 1700 Th, the last.
     fn background(weak: usize) -> Ms2Background {
         background_in(weak, false)
     }
@@ -205,6 +212,7 @@ mod tests {
             };
             for i in 0..weak {
                 push(500.0 + 25.0 * i as f32 / weak as f32, 10.0);
+                push(1700.0 + 25.0 * i as f32 / weak as f32, 10.0);
             }
             push(510.0, 1000.0);
             push(710.0, 10.0);
@@ -264,6 +272,16 @@ mod tests {
         );
         assert_eq!(within(1.22, 1.27), 1.0, "a block without peaks");
         assert_eq!(mobility_share(MOBILITY_BLOCKS - 1, 1.84, 1.96), 1.0);
+    }
+
+    #[test]
+    fn the_rates_reach_the_highest_peak() {
+        let background = background(49);
+        let last = evidence(&background, 1712.0, 3, 10.0);
+        let as_dense = evidence(&background, 512.0, 3, 10.0);
+        assert!((last - as_dense).abs() < 0.01, "{last} against {as_dense}");
+        let beyond = evidence(&background, 1912.0, 3, 10.0);
+        assert_eq!(beyond, last, "read as the last block");
     }
 
     #[test]

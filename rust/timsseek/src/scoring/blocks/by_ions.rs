@@ -61,8 +61,6 @@ pub(crate) const WATER: f64 = 18.010_565;
 const C13_STEP: f64 = 1.003_354_835;
 /// Cycles read on each side of the apex.
 const APEX_RADIUS: usize = 2;
-/// Ions outside are not looked for. Neither are 3+ and higher fragments.
-const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
 /// Largest gap between a library precursor and its sequence mass, in Da: above
 /// any measurement error, below any modification.
 const PRECURSOR_MASS_TOLERANCE: f64 = 0.1;
@@ -388,9 +386,6 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             for (s, base) in [prefix, neutral - prefix].into_iter().enumerate() {
                 for z in fragment_charges(charge) {
                     let mz = base / f64::from(z) + PROTON_MASS;
-                    if !FRAGMENT_MZ.contains(&mz) {
-                        continue;
-                    }
                     let ion = self.ion(mz, apex);
                     if ion.mean == 0.0 {
                         continue;

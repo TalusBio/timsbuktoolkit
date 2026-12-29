@@ -1806,6 +1806,15 @@ fn scan_bucket_slice<T, M, F>(
 }
 
 impl<T: RTIndex> IndexedPeakGroup<T> {
+    /// From the lowest to the highest m/z with a peak; `None` without peaks.
+    pub fn mz_range(&self) -> Option<TupleRange<f32>> {
+        let (first, last) = (
+            self.bucket_mz_ranges.first()?,
+            self.bucket_mz_ranges.last()?,
+        );
+        Some(TupleRange::try_new(first.start(), last.end()).expect("buckets ascend in m/z"))
+    }
+
     /// Query peaks based on m/z, rt, and im ranges.
     ///
     /// Returns an iterator of owned `IndexedPeak<T>` -- peaks are materialized
