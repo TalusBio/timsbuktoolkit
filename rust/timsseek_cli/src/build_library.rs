@@ -350,14 +350,10 @@ fn precursor_mz_range(filter: PrecursorFilter) -> Option<PrecursorMzRange> {
     }
 }
 
-/// How the predicted spectra are acquired: beam-type fragmentation at a
-/// normalized collision energy common in DIA, detected in an Orbitrap.
-///
-/// The model saw a setting with every training spectrum, so predicting without
-/// one is not neutral: it leaves out an offset the model learned. This setting
-/// also brings predictions closer to TOF and Astral spectra.
+/// Used for every instrument. Omitting it skips an offset the model learned.
+/// Energy is normalized collision energy.
 static ACQUISITION: LazyLock<MsContext> = LazyLock::new(|| MsContext::Factors {
-    // Unnamed: the one instrument the model learned suits the others less.
+    // The only instrument the model learned, Lumos, suits the others less.
     instrument: String::new(),
     detector: "FTMS".into(),
     fragmentation: "HCD".into(),
