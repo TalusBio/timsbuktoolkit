@@ -269,8 +269,19 @@ impl IndexedTimstofPeaks {
         let metadata = Metadata::new(file.as_ref()).unwrap();
         let calibration = read_calibration(file)?;
         let mz_converter = calibration.mz_converter_median()?;
-        // Checked here, as the frame readers below assume it.
+        // A run can switch calibration between frames. Every one is checked here, as
+        // the readers below assume it.
         calibration.im_converter_median()?;
+        for index in frame_reader.iter_indices() {
+            if cycles.cycle_of(index).is_some() {
+                let frame_id = frame_reader
+                    .get_info(index)
+                    .expect("the cycle table read this frame's metadata")
+                    .index();
+                calibration.mz_converter(frame_id)?;
+                calibration.im_converter(frame_id)?;
+            }
+        }
         let mz_range = (
             f64::from(metadata.lower_mz()),
             f64::from(metadata.upper_mz()),

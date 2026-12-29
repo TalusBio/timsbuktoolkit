@@ -301,7 +301,7 @@ impl SearchSetup<'_> {
                 "none"
             },
             match run_mobility {
-                MobilityAxis::Ook0 => "searched and scored, calibrated from this run",
+                MobilityAxis::Ook0 => "searched and scored",
                 MobilityAxis::Absent | MobilityAxis::Unread(_) => "not used",
             }
         );
