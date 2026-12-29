@@ -12,6 +12,7 @@ use std::path::{
     Path,
     PathBuf,
 };
+use std::sync::LazyLock;
 
 use msspeculator_inference::{
     BuiltinModel,
@@ -21,6 +22,7 @@ use msspeculator_inference::{
     LibraryOptions,
     LibraryProvenance,
     ModelSource,
+    MsContext,
     PeptideLibraryOptions,
     PrecursorMzRange,
     ProgressFn,
@@ -348,6 +350,16 @@ fn precursor_mz_range(filter: PrecursorFilter) -> Option<PrecursorMzRange> {
     }
 }
 
+/// Used for every instrument. Omitting it skips an offset the model learned.
+/// Energy is normalized collision energy.
+static ACQUISITION: LazyLock<MsContext> = LazyLock::new(|| MsContext::Factors {
+    // The only instrument the model learned, Lumos, suits the others less.
+    instrument: String::new(),
+    detector: "FTMS".into(),
+    fragmentation: "HCD".into(),
+    energy: Some(27.0),
+});
+
 /// The only place a [`StreamOptions`] is built.
 ///
 /// One construction site, because a search that predicts its own library has to
@@ -367,12 +379,8 @@ fn stream_options<'a>(
         precursor_mz_range,
         progress: Some(report),
         fasta: &prediction.fasta,
-        // No acquisition, activation or chromatography context: the model
-        // artifact's own defaults. Selecting a different one is a decision
-        // about the model, and this command chooses a model rather than
-        // reconfiguring one.
         activation: None,
-        ms_context: None,
+        ms_context: Some(&*ACQUISITION),
         chrom_context: None,
         min_intensity: prediction.min_intensity,
         missed_cleavages: prediction.missed_cleavages,
@@ -540,6 +548,7 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
             peptides,
             out: &pending_out,
             config_out: pending_config.as_deref(),
+            ms_context: Some(&*ACQUISITION),
             min_intensity: resolved.prediction.min_intensity,
             max_fragments: resolved.prediction.max_fragments,
             generate_decoys: resolved.prediction.decoys,

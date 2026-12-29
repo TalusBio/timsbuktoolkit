@@ -4399,7 +4399,7 @@ dependencies = [
 [[package]]
 name = "msspeculator-core"
 version = "0.1.0"
-source = "git+https://github.com/TalusBio/msspeculator?rev=d1e062008ecd259c0f96d4c54959f64b0d3e0439#d1e062008ecd259c0f96d4c54959f64b0d3e0439"
+source = "git+https://github.com/TalusBio/msspeculator?rev=422540af8a9b5e98d6c89ee573c741ce9cc267bb#422540af8a9b5e98d6c89ee573c741ce9cc267bb"
 dependencies = [
  "anyhow",
  "blake2",
@@ -4415,7 +4415,7 @@ dependencies = [
 [[package]]
 name = "msspeculator-inference"
 version = "0.1.0"
-source = "git+https://github.com/TalusBio/msspeculator?rev=d1e062008ecd259c0f96d4c54959f64b0d3e0439#d1e062008ecd259c0f96d4c54959f64b0d3e0439"
+source = "git+https://github.com/TalusBio/msspeculator?rev=422540af8a9b5e98d6c89ee573c741ce9cc267bb#422540af8a9b5e98d6c89ee573c741ce9cc267bb"
 dependencies = [
  "anyhow",
  "blake2",
