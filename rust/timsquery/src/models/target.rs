@@ -243,7 +243,7 @@ pub(crate) fn measured_mobility(ook0: f32) -> Option<f32> {
     (ook0.is_finite() && ook0 > 0.0).then_some(ook0)
 }
 
-fn deserialize_mobility<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn deserialize_mobility<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<f32>, D::Error> {
     Ok(Option::deserialize(deserializer)?.and_then(measured_mobility))

@@ -128,8 +128,12 @@ struct DiannLibraryRow {
     precursor_charge: i32,
     #[serde(rename = "Tr_recalibrated")]
     tr_recalibrated: f64,
-    #[serde(rename = "IonMobility")]
-    ion_mobility: f64,
+    #[serde(
+        rename = "IonMobility",
+        default,
+        deserialize_with = "crate::models::target::deserialize_mobility"
+    )]
+    ion_mobility: Option<f32>,
     #[serde(rename = "ProteinID")]
     #[serde(alias = "ProteinGroup")]
     protein_id: String,
@@ -212,7 +216,6 @@ pub fn sniff_diann_parquet_library_file<T: AsRef<Path>>(file: T) -> bool {
         "Stripped.Sequence",
         "Precursor.Charge",
         "RT",
-        "IM",
         "Precursor.Mz",
         "Product.Mz",
         "Relative.Intensity",
@@ -260,7 +263,6 @@ pub fn sniff_diann_library_file<T: AsRef<Path>>(file: T) -> bool {
         vec!["PrecursorMz"],
         vec!["PrecursorCharge"],
         vec!["Tr_recalibrated"],
-        vec!["IonMobility"],
         vec!["ProteinID", "ProteinGroup"],
         vec!["Decoy", "decoy"],
         vec!["FragmentMz", "ProductMz"],
@@ -414,7 +416,7 @@ fn parse_precursor_group(
 
     // All rows in this group share the same precursor info, so take first row
     let first_row = &rows[0];
-    let mobility = first_row.ion_mobility as f32;
+    let mobility = first_row.ion_mobility;
 
     let rt_seconds = first_row.rt_seconds();
     let precursor_mz = first_row.precursor_mz;
@@ -511,7 +513,7 @@ fn parse_precursor_group(
             first_row.transition_group_id.as_deref(),
             &first_row.modified_peptide,
         )?)
-        .mobility_ook0(mobility)
+        .maybe_mobility_ook0(mobility)
         .rt_value(rt_seconds)
         .fragment_labels(buffers.fragment_labels.as_slice().into())
         .fragment_mzs(fragment_mzs)
@@ -619,7 +621,7 @@ struct ParquetPrecursor {
     stripped_sequence: String,
     charge: i64,
     rt: f32,
-    im: f32,
+    im: Option<f32>,
     mz: f32,
     protein_group: String,
     decoy: i64,
@@ -768,7 +770,8 @@ struct BatchColumns<'a> {
     stripped_sequences: StringColumn<'a>,
     precursor_charges: IntColumn<'a>,
     rts: FloatColumn<'a>,
-    ims: FloatColumn<'a>,
+    /// Not every library has the column.
+    ims: Option<FloatColumn<'a>>,
     precursor_mzs: FloatColumn<'a>,
     product_mzs: FloatColumn<'a>,
     relative_intensities: FloatColumn<'a>,
@@ -788,7 +791,10 @@ impl<'a> BatchColumns<'a> {
             stripped_sequences: StringColumn::of(batch, "Stripped.Sequence")?,
             precursor_charges: IntColumn::of(batch, "Precursor.Charge")?,
             rts: FloatColumn::of(batch, "RT")?,
-            ims: FloatColumn::of(batch, "IM")?,
+            ims: batch
+                .column_by_name("IM")
+                .map(|_| FloatColumn::of(batch, "IM"))
+                .transpose()?,
             precursor_mzs: FloatColumn::of(batch, "Precursor.Mz")?,
             product_mzs: FloatColumn::of(batch, "Product.Mz")?,
             relative_intensities: FloatColumn::of(batch, "Relative.Intensity")?,
@@ -808,7 +814,10 @@ impl<'a> BatchColumns<'a> {
             stripped_sequence: self.stripped_sequences.get(row).to_owned(),
             charge: self.precursor_charges.get(row),
             rt: self.rts.get(row),
-            im: self.ims.get(row),
+            im: self
+                .ims
+                .as_ref()
+                .and_then(|ims| crate::models::target::measured_mobility(ims.get(row))),
             mz: self.precursor_mzs.get(row),
             protein_group: self.protein_groups.get(row).to_owned(),
             decoy: self.decoys.get(row),
@@ -932,7 +941,7 @@ fn parse_precursor_group_from_parquet(
 
     let eg = OwnedTarget::builder()
         .id(naming.id_for(id, precursor.id.as_deref(), &precursor.modified_sequence)?)
-        .mobility_ook0(mobility)
+        .maybe_mobility_ook0(mobility)
         .rt_value(rt_seconds)
         .fragment_labels(buffers.fragment_labels.as_slice().into())
         .fragment_mzs(fragment_mzs)
