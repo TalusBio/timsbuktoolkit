@@ -39,6 +39,8 @@ pub(crate) struct Ms2Background {
     /// then time, then mobility.
     rates: Vec<[f32; INTENSITY_BINS]>,
     /// From zero up to the highest m/z with a peak. Queries above read the last.
+    /// The count differs between windows because the m/z range the instrument was
+    /// set to record is not read yet; with it, all windows of a run would share one.
     mz_blocks: usize,
     time_blocks: usize,
     mobility_blocks: usize,
