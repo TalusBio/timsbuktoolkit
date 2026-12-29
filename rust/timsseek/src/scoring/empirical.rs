@@ -2,8 +2,8 @@
 //!
 //! The library lists a few predicted fragments. Here the b and y ions of the
 //! sequence, with their water and ammonia losses, are read over the apex cycle
-//! and its two neighbours, and the strongest are kept. Charges and m/z range are
-//! those of the b/y scores. Ions whose search windows overlap are left out. Retention time goes back
+//! and its two neighbours, and the strongest are kept. Charges are those of
+//! the b/y scores. Ions whose search windows overlap are left out. Retention time goes back
 //! through the run's calibration, so entries from different runs of one library
 //! share its axis.
 
@@ -39,7 +39,6 @@ use timsquery::{
 };
 
 use super::blocks::by_ions::{
-    FRAGMENT_MZ,
     PeptideMasses,
     ResidueMasses,
     WATER,
@@ -288,7 +287,7 @@ impl Target for PeptideIons<'_> {
     }
 }
 
-/// Every b and y ion with an m/z that is searched. A fragment loses water only
+/// Every b and y ion. A fragment loses water only
 /// if it holds S, T, E or D, and ammonia only if it holds R, K, Q or N.
 fn list_ions(
     ions: &mut Vec<(IonAnnot, f64)>,
@@ -322,11 +321,9 @@ fn list_ions(
                 }
                 for z in charges.clone() {
                     let mz = (neutral - loss_mass) / f64::from(z) + PROTON_MASS;
-                    if FRAGMENT_MZ.contains(&mz) {
-                        let z = i8::try_from(z).expect("fragment charges are 1 or 2");
-                        let ion = IonAnnot::new(series, loss, z, 0).expect("a labelled b/y ion");
-                        ions.push((ion, mz));
-                    }
+                    let z = i8::try_from(z).expect("fragment charges are 1 or 2");
+                    let ion = IonAnnot::new(series, loss, z, 0).expect("a labelled b/y ion");
+                    ions.push((ion, mz));
                 }
             }
         }

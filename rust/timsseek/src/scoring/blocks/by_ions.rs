@@ -62,7 +62,7 @@ const C13_STEP: f64 = 1.003_354_835;
 /// Cycles read on each side of the apex.
 const APEX_RADIUS: usize = 2;
 /// Ions outside are not looked for. Neither are 3+ and higher fragments.
-pub(crate) const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
+const FRAGMENT_MZ: std::ops::Range<f64> = 200.0..1500.0;
 /// Largest gap between a library precursor and its sequence mass, in Da: above
 /// any measurement error, below any modification.
 const PRECURSOR_MASS_TOLERANCE: f64 = 0.1;
