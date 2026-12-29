@@ -127,6 +127,17 @@ jobs:
           version: ${{ env.TASK_VERSION }}
       - run: task doc
 
+  # LLVM #237380 gives wrong sums on Apple Silicon, only in optimized builds. The
+  # file needs nothing but std, so this takes seconds.
+  apple-silicon-sums:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache: false
+      - run: rustc --test --edition 2024 -C opt-level=3 -A dead_code rust/timsseek/src/utils/math.rs -o "$RUNNER_TEMP/math" && "$RUNNER_TEMP/math"
+
   # The PSI-MS `spectrum origin type` subtree is vendored as generated Rust
   # (`rust/timsquery/src/serde/psims_origin_type.rs`), because no crate in the
   # tree carries the PSI-MS vocabulary and the reader needs `is_a` to tell a

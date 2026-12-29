@@ -81,6 +81,11 @@ impl RtLink {
             .map(|(_, rt)| f64::from(rt))
     }
 
+    /// Whether calibrants come from the main library itself.
+    pub(crate) fn is_identity(&self) -> bool {
+        matches!(self.0, Link::Identity)
+    }
+
     /// Whether calibrants are matched against a non-empty main library, so a
     /// match rate is worth reporting.
     pub(crate) fn matches_main(&self) -> bool {

@@ -95,8 +95,10 @@ once, by the run alone, in
 [`MobilityFit::before_calibration`](../rust/timsseek/src/calibration/mobility.rs): a run
 whose peaks carry no 1/K0 (none declared, FAIMS, or an axis that is not read)
 leaves it out of the calibration, the search, the scores, the model and the
-result columns. A library without mobility is first searched at every
-mobility, then where the calibrants say. Without measurements,
+result columns. The calibrants' fragments then correct the library's 1/K0: a
+curve in m/z and charge plus the library's value times a fitted weight, so a good
+library is adjusted and a poor one ignored. A library without mobility is first
+searched at every mobility, then where the curve alone says. Without measurements,
 mobility keeps its configured tolerance in primary and secondary extraction. A
 failed RT fit never reinterprets an index
 as seconds; initial extraction searches unrestricted RT. Secondary queries still

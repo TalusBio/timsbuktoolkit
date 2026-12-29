@@ -4,6 +4,7 @@ use serde::Serialize;
 use timsquery::models::FlatIdx;
 use timsquery::traits::Target;
 
+use super::link::RtLink;
 use super::top_n::CalibrantPick;
 use crate::data_sources::reference_library::ReferenceLibrary;
 use rt_calibration::{
@@ -19,6 +20,8 @@ pub struct CalibrantTable {
     pub charge: Vec<u8>,
     /// On the main library's axis.
     pub library_rt: Vec<Option<f64>>,
+    /// Of the main library. `None` with a separate calibration library, whose 1/K0
+    /// says nothing about the main one's.
     pub library_mobility: Vec<Option<f32>>,
     pub apex_seconds: Vec<f32>,
     /// Intensity-weighted means over the ions, within the first-pass tolerance.
@@ -38,6 +41,7 @@ impl CalibrantTable {
     /// `picks` in order, with nothing measured yet.
     pub(crate) fn new(
         library: &ReferenceLibrary,
+        link: &RtLink,
         picks: &[CalibrantPick],
         fit: Option<&CalibrantFit<FlatIdx>>,
     ) -> Self {
@@ -68,6 +72,7 @@ impl CalibrantTable {
             library_rt: rows().map(|pick| pick.linked_rt).collect(),
             library_mobility: rows()
                 .map(|pick| library.item_at(pick.flat).mobility_ook0())
+                .map(|mobility| mobility.filter(|_| link.is_identity()))
                 .collect(),
             apex_seconds: rows().map(|pick| pick.apex_rt.0).collect(),
             ms1_mz_error_ppm: vec![None; n],

@@ -1,7 +1,16 @@
 //! The mobility window of each query, set from the mobility of the calibrants.
 //!
-//! [`MzAndChargeModel`] predicts absolute 1/K0 from precursor m/z and continuous
-//! charge. Coefficients multiply [1, x, x², q, xq] for x = (m/z − 600)/200 and
+//! [`MobilityModel`] corrects the library's 1/K0 to the run's:
+//!
+//! ```text
+//! 1/K0 = curve(m/z, charge) + c × library
+//! ```
+//!
+//! c is near 1 for a good library, which leaves the curve a small correction, and
+//! near 0 for a poor one, which leaves it the prediction. A query whose library
+//! gives no 1/K0 uses a curve fitted alone.
+//!
+//! The curve is linear in [1, x, x², q, xq] for x = (m/z − 600)/200 and
 //! q = charge − 2. The window reflects the scatter of calibrant centers.
 //! Fit log(half-width) = a + b / charge to the log of the scaled residual
 //! MADs, weighted by their sample counts. Two supported charges determine
@@ -16,6 +25,7 @@ use timsquery::models::tolerance::MobilityTolerance;
 
 use super::error_stats::ErrorStats;
 use super::table::CalibrantTable;
+use crate::utils::math::NormalEquations;
 
 const MIN_PER_CHARGE: usize = 32;
 const MIN_SCALE: f64 = 0.001;
@@ -34,10 +44,10 @@ pub enum MobilityFit {
     /// The run's peaks carry no 1/K0: every query is searched, and no candidate
     /// is scored, without it.
     Absent,
-    /// Predicted from the MS2 mobility of the calibrants.
-    MzAndCharge {
+    /// The library's mobility corrected to that of the calibrants' fragments.
+    Fitted {
         #[serde(flatten)]
-        model: MzAndChargeModel,
+        model: MobilityModel,
         /// Around the library's mobility, where the model gives none.
         window: MobilityTolerance,
     },
@@ -63,14 +73,9 @@ impl MobilityCalibration {
         let configured = searched.window();
         let run_wide = (!ms1_errors_pct.is_empty())
             .then(|| run_wide_window(&ErrorStats::from_slice(ms1_errors_pct), sigma));
-        let model = MzAndChargeModel::learn(
-            &calibrants.precursor_mz,
-            &calibrants.charge,
-            &calibrants.ms2_mobility,
-            sigma,
-        );
+        let model = MobilityModel::learn(calibrants, sigma);
         let fit = match (model, run_wide) {
-            (Some(model), run_wide) => MobilityFit::MzAndCharge {
+            (Some(model), run_wide) => MobilityFit::Fitted {
                 model,
                 window: run_wide.unwrap_or_else(|| configured.clone()),
             },
@@ -98,7 +103,7 @@ impl MobilityFit {
     pub(crate) fn run_has_mobility(&self) -> bool {
         match self {
             Self::Absent => false,
-            Self::MzAndCharge {
+            Self::Fitted {
                 model: _,
                 window: _,
             }
@@ -111,7 +116,7 @@ impl MobilityFit {
     pub fn window(&self) -> &MobilityTolerance {
         match self {
             Self::Absent => &MobilityTolerance::Unrestricted,
-            Self::MzAndCharge { model: _, window }
+            Self::Fitted { model: _, window }
             | Self::RunWide { window }
             | Self::Configured { window } => window,
         }
@@ -120,7 +125,7 @@ impl MobilityFit {
     /// Whether it rests on measurements of this run.
     pub(crate) fn is_measured(&self) -> bool {
         match self {
-            Self::MzAndCharge {
+            Self::Fitted {
                 model: _,
                 window: _,
             }
@@ -133,9 +138,11 @@ impl MobilityFit {
     /// else around the library's mobility, and everywhere when it has none.
     pub(crate) fn primary(&self, query: &impl timsquery::Target) -> ResolvedMobility {
         let predicted = match self {
-            Self::MzAndCharge { model, window: _ } => {
-                model.window(query.mono_precursor_mz(), query.precursor_charge())
-            }
+            Self::Fitted { model, window: _ } => model.window(
+                query.mono_precursor_mz(),
+                query.precursor_charge(),
+                query.mobility_ook0(),
+            ),
             Self::Absent | Self::RunWide { window: _ } | Self::Configured { window: _ } => None,
         };
         match predicted {
@@ -156,48 +163,39 @@ fn run_wide_window(errors_pct: &ErrorStats, sigma: f32) -> MobilityTolerance {
     MobilityTolerance::Pct((left, right))
 }
 
-/// Reuse one fragment buffer across all calibrants in a sample.
-pub(crate) struct FragmentConsensus {
-    ions: Vec<(f64, f64)>,
-}
-
-impl FragmentConsensus {
-    pub(crate) fn new() -> Self {
-        Self {
-            ions: Vec::with_capacity(crate::data_sources::reference_library::MAX_FRAGMENTS),
-        }
-    }
-
-    /// Weighted median of fragment centroids. Cap at the lower median intensity
-    /// to limit the influence of a single intense contaminant.
-    pub(crate) fn consensus(&mut self, ions: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
-        self.ions.clear();
-        self.ions
-            .extend(ions.filter(|&(m, w)| m.is_finite() && m > 0. && w.is_finite() && w > 0.));
-        let ions = &mut self.ions;
-        if ions.len() < 3 {
-            return None;
-        }
-        ions.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
-        let cap = ions[(ions.len() - 1) / 2].1;
-        ions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let half = ions.iter().map(|i| i.1.min(cap)).sum::<f64>() / 2.;
-        let mut cumulative = 0.;
-        for &(m, w) in ions.iter() {
-            cumulative += w.min(cap);
-            if cumulative >= half {
-                return Some(m);
-            }
-        }
-        None
-    }
-}
-
+/// Predicts a query's 1/K0. With a library that reads 0.01 too high everywhere,
+/// `corrected` is 1 × library − 0.01, and `curve` does not depend on it.
 #[derive(Debug, Clone, Serialize)]
-pub struct MzAndChargeModel {
-    coefficients: [f64; 5],
+pub struct MobilityModel {
+    /// `None` when too few calibrants have a library 1/K0.
+    corrected: Option<LinearModel<CORRECTED_INPUTS>>,
+    curve: LinearModel<CURVE_INPUTS>,
+}
+
+const CURVE_INPUTS: usize = 5;
+const CORRECTED_INPUTS: usize = CURVE_INPUTS + 1;
+
+/// A robust linear fit and the scatter around it.
+#[derive(Debug, Clone, Serialize)]
+struct LinearModel<const N: usize> {
+    #[serde(serialize_with = "as_slice")]
+    coefficients: [f64; N],
     counts: BTreeMap<u8, usize>,
     width: Width,
+}
+
+fn as_slice<const N: usize, S: serde::Serializer>(
+    values: &[f64; N],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    values.as_slice().serialize(serializer)
+}
+
+/// One calibrant as a fit reads it.
+struct Observation<const N: usize> {
+    inputs: [f64; N],
+    charge: u8,
+    measured: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,15 +241,20 @@ impl Width {
     }
 }
 
-// Center both axes before forming the normal equations. Charge changes
+// Center the axes before forming the normal equations. Charge changes
 // the intercept and slope, with one shared curvature.
-fn features(mz: f64, charge: u8) -> [f64; 5] {
+fn curve_inputs(mz: f64, charge: u8) -> [f64; CURVE_INPUTS] {
     let x = (mz - 600.) / 200.;
     let q = f64::from(charge) - 2.;
     [1., x, x * x, q, x * q]
 }
 
-fn predict(beta: [f64; 5], x: [f64; 5]) -> f64 {
+fn corrected_inputs(mz: f64, charge: u8, library: f32) -> [f64; CORRECTED_INPUTS] {
+    let [one, x, x2, q, xq] = curve_inputs(mz, charge);
+    [one, x, x2, q, xq, f64::from(library) - 1.]
+}
+
+fn predict<const N: usize>(beta: [f64; N], x: [f64; N]) -> f64 {
     beta.into_iter().zip(x).map(|(a, b)| a * b).sum()
 }
 
@@ -265,23 +268,78 @@ fn scatter(errors: &mut [f64]) -> f64 {
     1.4826 * errors[errors.len() / 2]
 }
 
-impl MzAndChargeModel {
-    /// `mobility` holds each calibrant's fragment mobility, if measured.
-    fn learn(mz: &[f64], charge: &[u8], mobility: &[Option<f64>], sigma: f32) -> Option<Self> {
-        assert!(mz.len() == charge.len() && mz.len() == mobility.len());
-        let mut counts = BTreeMap::new();
-        let mut rows = Vec::with_capacity(mz.len());
-        for ((&mz, &charge), &mobility) in mz.iter().zip(charge).zip(mobility) {
-            if let Some(y) = mobility
-                && charge > 0
-                && mz.is_finite()
-                && mz > 0.
-                && y.is_finite()
-                && y > 0.
-            {
-                *counts.entry(charge).or_default() += 1;
-                rows.push((features(mz, charge), y, charge));
+impl MobilityModel {
+    /// `None` without enough calibrants whose fragment mobility was measured.
+    fn learn(calibrants: &CalibrantTable, sigma: f32) -> Option<Self> {
+        let n = calibrants.len();
+        let mut curve = Vec::with_capacity(n);
+        let mut corrected = Vec::with_capacity(n);
+        for row in 0..n {
+            let mz = calibrants.precursor_mz[row];
+            let charge = calibrants.charge[row];
+            let Some(measured) = calibrants.ms2_mobility[row] else {
+                continue;
+            };
+            if charge == 0 || !is_positive(mz) || !is_positive(measured) {
+                continue;
             }
+            curve.push(Observation {
+                inputs: curve_inputs(mz, charge),
+                charge,
+                measured,
+            });
+            if let Some(library) = calibrants.library_mobility[row] {
+                corrected.push(Observation {
+                    inputs: corrected_inputs(mz, charge, library),
+                    charge,
+                    measured,
+                });
+            }
+        }
+        Some(Self {
+            curve: LinearModel::learn(&curve, sigma)?,
+            corrected: LinearModel::learn(&corrected, sigma),
+        })
+    }
+
+    /// The predicted 1/K0 and its half-width.
+    fn window(&self, mz: f64, charge: u8, library: Option<f32>) -> Option<(f32, f32)> {
+        if charge == 0 || !is_positive(mz) {
+            return None;
+        }
+        match (&self.corrected, library) {
+            (Some(model), Some(library)) => {
+                model.window(corrected_inputs(mz, charge, library), charge)
+            }
+            (None, _) | (Some(_), None) => self.curve.window(curve_inputs(mz, charge), charge),
+        }
+    }
+
+    /// The weight of the library's 1/K0, if it has one: 1 trusts it fully.
+    pub fn library_weight(&self) -> Option<f64> {
+        self.corrected
+            .as_ref()
+            .map(|model| model.coefficients[CORRECTED_INPUTS - 1])
+    }
+
+    /// Charge, 1/K0 half-width and calibrant count of each charge measured.
+    pub fn summary(&self) -> Vec<(u8, f32, usize)> {
+        match &self.corrected {
+            Some(model) => model.summary(),
+            None => self.curve.summary(),
+        }
+    }
+}
+
+fn is_positive(value: f64) -> bool {
+    value.is_finite() && value > 0.
+}
+
+impl<const N: usize> LinearModel<N> {
+    fn learn(rows: &[Observation<N>], sigma: f32) -> Option<Self> {
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            *counts.entry(row.charge).or_default() += 1;
         }
         // At least two well-sampled charge states anchor the charge terms.
         if counts.values().filter(|&&n| n >= MIN_PER_CHARGE).count() < 2
@@ -290,31 +348,23 @@ impl MzAndChargeModel {
         {
             return None;
         }
-        let mut coefficients = [0.; 5];
+        let mut coefficients = [0.; N];
         let mut cutoff = f64::INFINITY;
         let mut errors = Vec::with_capacity(rows.len());
         // Initial least squares, then bounded Huber reweighting.
         for _ in 0..8 {
-            let mut gram = [0.; 25];
-            let mut rhs = [0.; 5];
-            for &(x, y, _) in &rows {
-                let err = (y - predict(coefficients, x)).abs();
+            let mut sums = NormalEquations::new();
+            for row in rows {
+                let err = row.error(coefficients).abs();
                 let w = if err > cutoff { cutoff / err } else { 1. };
-                for i in 0..5 {
-                    rhs[i] += w * x[i] * y;
-                    for j in 0..5 {
-                        gram[5 * i + j] += w * x[i] * x[j];
-                    }
-                }
+                sums.add(&row.inputs, row.measured, w);
             }
-            coefficients = crate::utils::math::solve_gauss(gram.to_vec(), rhs.to_vec(), 5)?
-                .try_into()
-                .ok()?;
+            coefficients = sums.solve()?;
             if !coefficients.iter().all(|b| b.is_finite()) {
                 return None;
             }
             errors.clear();
-            errors.extend(rows.iter().map(|&(x, y, _)| y - predict(coefficients, x)));
+            errors.extend(rows.iter().map(|row| row.error(coefficients)));
             cutoff = 1.345 * scatter(&mut errors).max(MIN_SCALE);
         }
         let anchors = counts
@@ -324,8 +374,8 @@ impl MzAndChargeModel {
                 errors.clear();
                 errors.extend(
                     rows.iter()
-                        .filter(|r| r.2 == charge)
-                        .map(|&(x, y, _)| y - predict(coefficients, x)),
+                        .filter(|row| row.charge == charge)
+                        .map(|row| row.error(coefficients)),
                 );
                 (charge, n, f64::from(sigma) * scatter(&mut errors))
             });
@@ -337,21 +387,22 @@ impl MzAndChargeModel {
         })
     }
 
-    /// Charge, 1/K0 half-width and calibrant count of each charge measured.
-    pub fn summary(&self) -> Vec<(u8, f32, usize)> {
+    fn window(&self, inputs: [f64; N], charge: u8) -> Option<(f32, f32)> {
+        let center = predict(self.coefficients, inputs) as f32;
+        (center.is_finite() && center > 0.).then_some((center, self.width.at(charge)))
+    }
+
+    fn summary(&self) -> Vec<(u8, f32, usize)> {
         self.counts
             .iter()
             .map(|(&z, &n)| (z, self.width.at(z), n))
             .collect()
     }
+}
 
-    /// The predicted 1/K0 and its half-width.
-    fn window(&self, mz: f64, charge: u8) -> Option<(f32, f32)> {
-        if charge == 0 || !mz.is_finite() || mz <= 0. {
-            return None;
-        }
-        let center = predict(self.coefficients, features(mz, charge)) as f32;
-        (center.is_finite() && center > 0.).then_some((center, self.width.at(charge)))
+impl<const N: usize> Observation<N> {
+    fn error(&self, coefficients: [f64; N]) -> f64 {
+        self.measured - predict(coefficients, self.inputs)
     }
 }
 
@@ -359,10 +410,21 @@ impl MzAndChargeModel {
 impl MobilityFit {
     /// A model that predicts `center` for every query.
     pub(crate) fn at(center: f64) -> Self {
-        let mz: Vec<f64> = (0..128).map(|i| 400. + 9. * f64::from(i / 2)).collect();
-        let charge: Vec<u8> = (0..128).map(|i| 2 + i % 2).collect();
-        Self::MzAndCharge {
-            model: MzAndChargeModel::learn(&mz, &charge, &[Some(center); 128], 3.).unwrap(),
+        let rows: Vec<Observation<CURVE_INPUTS>> = (0..128_u8)
+            .map(|i| {
+                let charge = 2 + i % 2;
+                Observation {
+                    inputs: curve_inputs(400. + 9. * f64::from(i / 2), charge),
+                    charge,
+                    measured: center,
+                }
+            })
+            .collect();
+        Self::Fitted {
+            model: MobilityModel {
+                corrected: None,
+                curve: LinearModel::learn(&rows, 3.).unwrap(),
+            },
             window: MobilityTolerance::Unrestricted,
         }
     }
@@ -378,11 +440,85 @@ mod tests {
         ms2: Option<f64>,
     }
 
-    fn learn(samples: &[Sample]) -> Option<MzAndChargeModel> {
-        let mz: Vec<f64> = samples.iter().map(|s| s.mz).collect();
-        let charge: Vec<u8> = samples.iter().map(|s| s.charge).collect();
-        let ms2: Vec<Option<f64>> = samples.iter().map(|s| s.ms2).collect();
-        MzAndChargeModel::learn(&mz, &charge, &ms2, 3.)
+    fn table(samples: &[Sample]) -> CalibrantTable {
+        let n = samples.len();
+        CalibrantTable {
+            precursor_mz: samples.iter().map(|s| s.mz).collect(),
+            charge: samples.iter().map(|s| s.charge).collect(),
+            library_rt: vec![None; n],
+            library_mobility: vec![None; n],
+            apex_seconds: vec![0.; n],
+            ms1_mz_error_ppm: vec![None; n],
+            ms2_mz_error_ppm: vec![None; n],
+            ms1_mobility: vec![None; n],
+            ms2_mobility: samples.iter().map(|s| s.ms2).collect(),
+            in_rt_window: vec![true; n],
+            likely_real: vec![true; n],
+        }
+    }
+
+    fn learn(samples: &[Sample]) -> Option<LinearModel<CURVE_INPUTS>> {
+        MobilityModel::learn(&table(samples), 3.).map(|model| model.curve)
+    }
+
+    impl LinearModel<CURVE_INPUTS> {
+        fn at(&self, mz: f64, charge: u8) -> Option<(f32, f32)> {
+            self.window(curve_inputs(mz, charge), charge)
+        }
+    }
+
+    /// 1/K0 of peptides that differ at one m/z and charge, as real ones do.
+    fn varied_peptides() -> CalibrantTable {
+        let samples: Vec<Sample> = (0..200_u8)
+            .map(|i| {
+                let charge = 2 + i % 2;
+                let mz = 400. + 2. * f64::from(i);
+                let own = 0.03 * (f64::from(i) * 1.7).sin();
+                Sample {
+                    mz,
+                    charge,
+                    ms2: Some(0.6 + mz * 0.0006 - 0.05 * f64::from(charge) + own),
+                }
+            })
+            .collect();
+        table(&samples)
+    }
+
+    #[test]
+    fn a_good_library_is_corrected_and_a_useless_one_ignored() {
+        let mut good = varied_peptides();
+        good.library_mobility = good
+            .ms2_mobility
+            .iter()
+            .map(|measured| measured.map(|value| (value / 1.05 + 0.02) as f32))
+            .collect();
+        let mut useless = varied_peptides();
+        useless.library_mobility = (0..200_u8)
+            .map(|i| Some(1.2 + 0.03 * (f32::from(i) * 2.9).cos()))
+            .collect();
+
+        let corrected = MobilityModel::learn(&good, 3.).unwrap();
+        let ignored = MobilityModel::learn(&useless, 3.).unwrap();
+        assert!((corrected.library_weight().unwrap() - 1.05).abs() < 1e-3);
+        assert!(ignored.library_weight().unwrap().abs() < 0.1);
+
+        // Halfway between calibrants, a peptide 0.03 above its m/z and charge.
+        let (mz, charge) = (601., 2);
+        let actual = 0.6 + mz * 0.0006 - 0.1 + 0.03;
+        let library = (actual / 1.05 + 0.02) as f32;
+        let (center, half) = corrected.window(mz, charge, Some(library)).unwrap();
+        assert!((f64::from(center) - actual).abs() < 1e-3);
+        let (_, curve_half) = ignored.window(mz, charge, Some(1.2)).unwrap();
+        assert!(
+            half < curve_half / 5.,
+            "half={half} curve_half={curve_half}"
+        );
+
+        // Without a library value the curve answers, the same for both.
+        assert_eq!(
+            corrected.window(mz, charge, None),
+            ignored.window(mz, charge, None)
+        );
     }
 
     #[test]
@@ -398,24 +534,6 @@ mod tests {
             run_wide_window(&exact, 2.0),
             MobilityTolerance::Pct((0.1, 0.1))
         );
-    }
-
-    #[test]
-    fn consensus_resists_one_dominant_interfering_fragment() {
-        let ions = [(0.91, 11.), (0.92, 22.), (0.93, 13.), (1.4, 1e6)];
-        let mut fragments = FragmentConsensus::new();
-        let center = fragments.consensus(ions.into_iter()).unwrap();
-        assert!((0.91..=0.93).contains(&center));
-    }
-
-    #[test]
-    fn consensus_starts_fresh_even_after_insufficient_support() {
-        let mut fragments = FragmentConsensus::new();
-        let first = [(0.8, 5.), (0.9, 5.), (1., 5.)];
-        assert_eq!(fragments.consensus(first.into_iter()), Some(0.9));
-        assert_eq!(fragments.consensus(first.into_iter().take(2)), None);
-        let next = [(1.2, 3.), (1.3, 3.), (1.4, 3.), (f64::NAN, 5.)];
-        assert_eq!(fragments.consensus(next.into_iter()), Some(1.3));
     }
 
     #[test]
@@ -435,16 +553,17 @@ mod tests {
             }
         }
         let model = learn(&samples).unwrap();
-        let (center, half) = model.window(600., 4).unwrap();
+        let (center, half) = model.at(600., 4).unwrap();
         assert!((center - 0.85).abs() < 0.001);
         assert!(half > 0. && half < 0.05);
         for (z, expected) in [(1, 1.0), (5, 0.8), (6, 0.75)] {
-            let (predicted, width) = model.window(600., z).unwrap();
+            let (predicted, width) = model.at(600., z).unwrap();
             assert!((predicted - expected).abs() < 0.001);
             assert!(width >= MIN_SCALE as f32 && width.is_finite());
         }
-        assert!(model.window(600., 0).is_none());
-        assert!(model.window(f64::NAN, 2).is_none());
+        let model = MobilityModel::learn(&table(&samples), 3.).unwrap();
+        assert!(model.window(600., 0, None).is_none());
+        assert!(model.window(f64::NAN, 2, None).is_none());
         assert!(learn(&samples[..100]).is_none());
         for sample in &mut samples {
             sample.mz = 600.;
@@ -472,7 +591,7 @@ mod tests {
         let fit = learn(&samples).unwrap();
         for z in [1, 2, 3, 4, 5, 8, 255] {
             let expected = 3. * 1.4826 * 0.01 * 2_f64.powf(3. - 6. / f64::from(z));
-            let half = fit.window(600., z).unwrap().1;
+            let half = fit.at(600., z).unwrap().1;
             assert!(
                 (f64::from(half) - expected).abs() < 1e-6,
                 "z={z}, half={half}"
@@ -499,11 +618,11 @@ mod tests {
             }
         }
         let model = learn(&samples).unwrap();
-        let (center, interpolated) = model.window(600., 4).unwrap();
+        let (center, interpolated) = model.at(600., 4).unwrap();
         assert!((center - 1.06).abs() < 0.001);
-        let narrow = model.window(600., 3).unwrap().1;
-        let wide = model.window(600., 5).unwrap().1;
+        let narrow = model.at(600., 3).unwrap().1;
+        let wide = model.at(600., 5).unwrap().1;
         assert!(narrow < interpolated && interpolated < wide);
-        assert_eq!(model.window(600., 1).unwrap().1, MIN_SCALE as f32);
+        assert_eq!(model.at(600., 1).unwrap().1, MIN_SCALE as f32);
     }
 }

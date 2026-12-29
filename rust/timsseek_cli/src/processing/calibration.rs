@@ -126,6 +126,7 @@ impl SearchSetup<'_> {
         let calibration = measure_calibrants(
             &scorer.index,
             calibration_library,
+            &link,
             &calibrants,
             broad,
             &self.config.calibration,
@@ -203,14 +204,19 @@ fn mz_summary(fit: &MzFit) -> String {
 fn mobility_summary(fit: &MobilityFit) -> String {
     match fit {
         MobilityFit::Absent => "not used, the run has no 1/K0".to_owned(),
-        MobilityFit::MzAndCharge { model, window: _ } => {
+        MobilityFit::Fitted { model, window: _ } => {
             let widths = model
                 .summary()
                 .iter()
                 .map(|(z, half, n)| format!("{z}+ ±{half:.5} (n={n})"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("1/K0 from m/z and charge ({widths})")
+            match model.library_weight() {
+                Some(weight) => {
+                    format!("1/K0 from m/z, charge and {weight:.2} x the library's ({widths})")
+                }
+                None => format!("1/K0 from m/z and charge ({widths})"),
+            }
         }
         MobilityFit::RunWide { window } => format!("run-wide {window:?}"),
         MobilityFit::Configured { window } => format!("{window:?} (as configured)"),

@@ -290,8 +290,10 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         // The model's numbers come from a solver.
         let mobility = json["mobility"]["fit"].as_object_mut().unwrap();
+        assert!(mobility.remove("corrected").unwrap().is_null());
+        let curve = mobility.remove("curve").unwrap();
         for (key, fields) in [("coefficients", 5), ("counts", 2), ("width", 2)] {
-            let value = mobility.remove(key).unwrap();
+            let value = &curve[key];
             let len = value
                 .as_array()
                 .map_or_else(|| value.as_object().unwrap().len(), Vec::len);
@@ -354,7 +356,7 @@ mod tests {
                     "errors": errors,
                     "histogram": histogram,
                 },
-                "mobility": {"fit": {"kind": "mz_and_charge", "window": "Unrestricted"}},
+                "mobility": {"fit": {"kind": "fitted", "window": "Unrestricted"}},
                 "ms2_intensity_per_count": null,
             })
         );

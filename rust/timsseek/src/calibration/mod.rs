@@ -24,6 +24,7 @@ mod intensity_scale;
 mod link;
 mod measure;
 mod mobility;
+mod mobility_peak;
 mod mz;
 mod selection;
 mod table;
@@ -51,7 +52,7 @@ pub use measure::{
 pub use mobility::{
     MobilityCalibration,
     MobilityFit,
-    MzAndChargeModel,
+    MobilityModel,
 };
 pub use mz::{
     FailedMzFit,
