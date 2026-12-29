@@ -5,11 +5,8 @@ use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
 };
+use timsquery::models::MzMajorIntensityArray;
 use timsquery::models::tolerance::RtTolerance;
-use timsquery::models::{
-    FlatIdx,
-    MzMajorIntensityArray,
-};
 use timsquery::{
     ChromatogramCollector,
     ExtractionQuery,
@@ -30,10 +27,12 @@ use crate::data_sources::reference_library::{
 };
 use crate::scoring::timings::TimedStep;
 
+use super::measure::CalibrantApex;
+
 pub(super) fn measure_ms2_intensity_per_count<I: ScorerQueriable>(
     index: &I,
     library: &ReferenceLibrary,
-    accepted: &[(FlatIdx, ResolvedRt)],
+    accepted: &[CalibrantApex],
     tolerance: &PeakTolerance,
 ) -> Option<f64> {
     if accepted.is_empty() {
@@ -45,10 +44,10 @@ pub(super) fn measure_ms2_intensity_per_count<I: ScorerQueriable>(
     let mut chromatograms =
         ChromatogramCollector::<IonAnnot, f32>::with_capacity(library.ion_limits(), mapping.len());
     let mut samples = Vec::with_capacity(accepted.len());
-    for &(row, rt) in accepted {
-        let window = intensity_scale_window(mapping, rt);
-        let item = library.item_at(row);
-        let query = ExtractionQuery::new(&item, window.rt);
+    for apex in accepted {
+        let window = intensity_scale_window(mapping, apex.rt);
+        let item = library.item_at(apex.flat);
+        let query = ExtractionQuery::new(&item, window.rt, apex.mobility);
         chromatograms
             .try_reset_with(&query, mapping)
             .expect("validated calibrant geometry");

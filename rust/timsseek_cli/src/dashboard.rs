@@ -35,7 +35,7 @@ fn mean_gain_per_feature(stats: &RescoreFeatureStats, feature_names: &[Arc<str>]
         .enumerate()
         .map(|(j, name)| (&**name, j))
         .collect();
-    for fold in stats {
+    for fold in &stats.folds {
         for (name, gain) in &fold.feature_importance {
             if let Some(&j) = index.get(&**name) {
                 sum[j] += gain;

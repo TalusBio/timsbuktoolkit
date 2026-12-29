@@ -23,6 +23,7 @@ use timsquery::models::tolerance::{
 };
 use timsquery::{
     PeakTolerance,
+    ResolvedMobility,
     ResolvedRt,
     RtSelection,
     Tolerance,
@@ -35,10 +36,9 @@ const REFINED_MOBILITY_PCT: f32 = 3.0;
 pub struct QueryBounds {
     rt: RtFit,
     mobility: MobilityFit,
-    /// Its mobility is [`MobilityFit::window`].
     peak: PeakTolerance,
-    /// Of the at-apex re-queries.
-    refined: PeakTolerance,
+    /// Around the observed mobility, for the at-apex re-queries.
+    refined_mobility: MobilityTolerance,
     /// `None` when the acquisition's RT range does not resolve.
     full_run: Option<ResolvedRt>,
 }
@@ -66,7 +66,6 @@ impl QueryBounds {
         Self::new(rt, mobility, tolerance.peak_tolerance(), cycles)
     }
 
-    /// `peak` gives every tolerance but the mobility one, which is `mobility`'s.
     /// Measured mobility narrows the refined window to ±[`REFINED_MOBILITY_PCT`].
     pub(crate) fn new(
         rt: RtFit,
@@ -74,11 +73,7 @@ impl QueryBounds {
         peak: PeakTolerance,
         cycles: &CycleToRTMapping<MS1CycleIndex>,
     ) -> Self {
-        let with_mobility = |mobility| PeakTolerance {
-            mobility,
-            ..peak.clone()
-        };
-        let refined = if mobility.is_measured() {
+        let refined_mobility = if mobility.is_measured() {
             MobilityTolerance::Pct((REFINED_MOBILITY_PCT, REFINED_MOBILITY_PCT))
         } else {
             mobility.window().clone()
@@ -86,10 +81,10 @@ impl QueryBounds {
         let full_run =
             ResolvedRt::from_mapping(RtSelection::FullRun, &RtTolerance::Unrestricted, cycles).ok();
         Self {
-            peak: with_mobility(mobility.window().clone()),
-            refined: with_mobility(refined),
             rt,
             mobility,
+            peak,
+            refined_mobility,
             full_run,
         }
     }
@@ -98,9 +93,14 @@ impl QueryBounds {
         &self.mobility
     }
 
-    /// The mobility a primary query is centered on, and its tolerances.
-    pub(crate) fn primary_peak(&self, query: &impl timsquery::Target) -> (f32, PeakTolerance) {
-        self.mobility.primary(&self.peak, query)
+    /// Where the primary extraction of `query` is in mobility.
+    pub(crate) fn primary_mobility(&self, query: &impl timsquery::Target) -> ResolvedMobility {
+        self.mobility.primary(query)
+    }
+
+    /// Where the at-apex re-queries are, once the primary one saw `observed`.
+    pub(crate) fn refined_mobility(&self, observed: f32) -> ResolvedMobility {
+        ResolvedMobility::resolve(observed, &self.refined_mobility)
     }
 
     /// The primary extraction window for a query at `library_rt`.
@@ -137,17 +137,10 @@ impl QueryBounds {
         Ok(resolved)
     }
 
-    /// Run-wide peak tolerance. Its mobility is around the library's; primary
-    /// queries use `primary_peak`.
+    /// The m/z and quadrupole tolerances of every query.
     #[must_use]
     pub fn peak(&self) -> &PeakTolerance {
         &self.peak
-    }
-
-    /// Peak tolerance of the refined and isotope re-queries.
-    #[must_use]
-    pub fn refined(&self) -> &PeakTolerance {
-        &self.refined
     }
 }
 
@@ -244,25 +237,20 @@ mod tests {
             assert_eq!(seconds(rt), (60.0, 900.0));
         }
         assert_eq!(bounds.peak(), &configured().peak_tolerance());
-        assert_eq!(bounds.refined(), bounds.peak());
+        assert_eq!(bounds.refined_mobility, configured().mobility);
     }
 
     #[test]
-    fn measured_mobility_sets_its_own_window_and_narrows_the_refined_one() {
-        let mobility = |mobility| PeakTolerance {
-            mobility,
-            ..configured().peak_tolerance()
+    fn measured_mobility_narrows_the_refined_window() {
+        let refined = MobilityTolerance::Pct((3.0, 3.0));
+        let run_wide = MobilityFit::RunWide {
+            window: MobilityTolerance::Pct((4.0, 5.0)),
         };
-        let run_wide = MobilityTolerance::Pct((4.0, 5.0));
-        let measured = calibrated(MobilityFit::RunWide {
-            window: run_wide.clone(),
-        });
-        assert_eq!(measured.peak(), &mobility(run_wide));
-        let refined = mobility(MobilityTolerance::Pct((3.0, 3.0)));
-        assert_eq!(measured.refined(), &refined);
-        assert_eq!(calibrated(MobilityFit::at(1.0)).refined(), &refined);
-        let unmeasured = calibrated(unmeasured());
-        assert_eq!(unmeasured.peak(), &configured().peak_tolerance());
-        assert_eq!(unmeasured.refined(), unmeasured.peak());
+        assert_eq!(calibrated(run_wide).refined_mobility, refined);
+        assert_eq!(calibrated(MobilityFit::at(1.0)).refined_mobility, refined);
+        assert_eq!(
+            calibrated(unmeasured()).refined_mobility,
+            configured().mobility
+        );
     }
 }

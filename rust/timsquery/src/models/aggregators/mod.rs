@@ -52,6 +52,7 @@ mod tests {
         ExtractionQuery,
         ObservedRTSeconds,
         OwnedTarget,
+        ResolvedMobility,
         ResolvedRt,
         RtSelection,
     };
@@ -97,7 +98,7 @@ mod tests {
         .unwrap();
         let (small, large) = (target(1, 2), target(3, 40));
         let mut collector = ChromatogramCollector::<_, f32>::with_capacity(LIMITS, 50);
-        let query = ExtractionQuery::new(&small, near);
+        let query = ExtractionQuery::new(&small, near, ResolvedMobility::unset());
         collector.try_reset_with(&query, &mapping).unwrap();
         assert!(collector.num_cycles() < 50);
         let buffers = |c: &ChromatogramCollector<usize, f32>| {
@@ -109,7 +110,7 @@ mod tests {
             )
         };
         let before = buffers(&collector);
-        let query = ExtractionQuery::new(&large, whole_run(&mapping));
+        let query = ExtractionQuery::new(&large, whole_run(&mapping), ResolvedMobility::unset());
         collector.try_reset_with(&query, &mapping).unwrap();
         assert_eq!(
             (collector.num_cycles(), collector.fragments.num_ions()),
@@ -124,7 +125,7 @@ mod tests {
         let mapping = cycles(5);
         let large = target(3, 41);
         let mut collector = ChromatogramCollector::<_, f32>::with_capacity(LIMITS, 5);
-        let query = ExtractionQuery::new(&large, whole_run(&mapping));
+        let query = ExtractionQuery::new(&large, whole_run(&mapping), ResolvedMobility::unset());
         let _ = collector.try_reset_with(&query, &mapping);
     }
 
@@ -134,7 +135,7 @@ mod tests {
         let long = cycles(50);
         let small = target(1, 2);
         let mut collector = ChromatogramCollector::<_, f32>::with_capacity(LIMITS, 5);
-        let query = ExtractionQuery::new(&small, whole_run(&long));
+        let query = ExtractionQuery::new(&small, whole_run(&long), ResolvedMobility::unset());
         let _ = collector.try_reset_with(&query, &long);
     }
 
@@ -151,9 +152,9 @@ mod tests {
                 std::ptr::from_ref(value),
             )
         };
-        collector.reset_with(&ExtractionQuery::new(&small, rt));
+        collector.reset_with(&ExtractionQuery::new(&small, rt, ResolvedMobility::unset()));
         let before = buffers(&collector);
-        collector.reset_with(&ExtractionQuery::new(&large, rt));
+        collector.reset_with(&ExtractionQuery::new(&large, rt, ResolvedMobility::unset()));
         assert_eq!(collector.iter_fragments().count(), 40);
         assert_eq!(buffers(&collector), before);
     }
@@ -163,6 +164,10 @@ mod tests {
     fn a_spectral_reset_with_more_precursors_than_the_limit_is_a_bug() {
         let mut collector = SpectralCollector::<usize, f32>::with_capacity(LIMITS);
         let large = target(4, 2);
-        collector.reset_with(&ExtractionQuery::new(&large, whole_run(&cycles(5))));
+        collector.reset_with(&ExtractionQuery::new(
+            &large,
+            whole_run(&cycles(5)),
+            ResolvedMobility::unset(),
+        ));
     }
 }

@@ -7,6 +7,7 @@ use timsquery::{
     ChromatogramCollector,
     IndexedTimstofPeaks,
     MzMobilityStatsCollector,
+    OwnedTarget,
     SpectralCollector,
     Tolerance,
 };
@@ -21,19 +22,21 @@ use crate::target::PyTarget;
 use crate::tolerance::PyTolerance;
 
 /// Python target `rt_seconds` is an explicit acquisition coordinate.
-pub(crate) fn resolve_query_rt(
+pub(crate) fn resolve_query<'q>(
+    target: &'q OwnedTarget<usize>,
     tol: &Tolerance,
-    rt_seconds: f32,
     handle: &IndexedTimstofPeaks,
-) -> PyResult<timsquery::ResolvedRt> {
-    timsquery::ResolvedRt::from_mapping(
-        timsquery::RtSelection::Centered(timsquery::ObservedRTSeconds(rt_seconds)),
+) -> PyResult<timsquery::ExtractionQuery<'q, OwnedTarget<usize>>> {
+    let rt = timsquery::ResolvedRt::from_mapping(
+        timsquery::RtSelection::Centered(timsquery::ObservedRTSeconds(target.rt_seconds())),
         &tol.rt,
         handle.ms1_cycle_mapping(),
     )
     .map_err(|e| {
         PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Invalid query RT: {e:?}"))
-    })
+    })?;
+    let mobility = timsquery::ResolvedMobility::from_library(target, &tol.mobility);
+    Ok(timsquery::ExtractionQuery::new(target, rt, mobility))
 }
 
 /// Resolved tolerances: either one shared or one per query.
@@ -119,14 +122,11 @@ impl PyTimsIndex {
     ) -> PyResult<PyChromatogramResult> {
         let target = &target.inner;
         let tol = &tolerance.inner;
-        let resolved_rt = resolve_query_rt(tol, target.rt_seconds(), &self.handle)?;
+        let query = resolve_query(target, tol, &self.handle)?;
         let ref_rt = self.handle.ms1_cycle_mapping();
 
-        let mut collector = ChromatogramCollector::<usize, f32>::new(
-            &timsquery::ExtractionQuery::new(target, resolved_rt),
-            ref_rt,
-        )
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
+        let mut collector = ChromatogramCollector::<usize, f32>::new(&query, ref_rt)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
 
         self.handle.add_query(&mut collector, &tol.peak_tolerance());
 
@@ -147,14 +147,11 @@ impl PyTimsIndex {
     ) -> PyResult<()> {
         let target = &target.inner;
         let tol = &tolerance.inner;
-        let resolved_rt = resolve_query_rt(tol, target.rt_seconds(), &self.handle)?;
+        let query = resolve_query(target, tol, &self.handle)?;
         let ref_rt = self.handle.ms1_cycle_mapping();
 
-        result.collector = ChromatogramCollector::new(
-            &timsquery::ExtractionQuery::new(target, resolved_rt),
-            ref_rt,
-        )
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
+        result.collector = ChromatogramCollector::new(&query, ref_rt)
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
 
         result.source_id.set_from(target.id());
         self.handle
@@ -177,10 +174,8 @@ impl PyTimsIndex {
     ) -> PyResult<PySpectralResult> {
         let target = &target.inner;
         let tol = &tolerance.inner;
-        let mut collector = SpectralCollector::<usize, f32>::new(&timsquery::ExtractionQuery::new(
-            target,
-            resolve_query_rt(tol, target.rt_seconds(), &self.handle)?,
-        ));
+        let mut collector =
+            SpectralCollector::<usize, f32>::new(&resolve_query(target, tol, &self.handle)?);
         self.handle.add_query(&mut collector, &tol.peak_tolerance());
         Ok(PySpectralResult::new(collector, target.id()))
     }
@@ -201,10 +196,7 @@ impl PyTimsIndex {
         let target = &target.inner;
         let tol = &tolerance.inner;
         let mut collector = SpectralCollector::<usize, MzMobilityStatsCollector>::new(
-            &timsquery::ExtractionQuery::new(
-                target,
-                resolve_query_rt(tol, target.rt_seconds(), &self.handle)?,
-            ),
+            &resolve_query(target, tol, &self.handle)?,
         );
         self.handle.add_query(&mut collector, &tol.peak_tolerance());
         Ok(PyMzMobilityResult::new(collector, target.id()))
@@ -235,12 +227,10 @@ impl PyTimsIndex {
             .map(|(i, target)| {
                 let inner = &target.inner;
                 let tol = tolerances.get(i);
-                let resolved_rt = resolve_query_rt(tol, inner.rt_seconds(), &self.handle)?;
-                ChromatogramCollector::<usize, f32>::new(
-                    &timsquery::ExtractionQuery::new(inner, resolved_rt),
-                    ref_rt,
-                )
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))
+                let query = resolve_query(inner, tol, &self.handle)?;
+                ChromatogramCollector::<usize, f32>::new(&query, ref_rt).map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e))
+                })
             })
             .collect::<PyResult<Vec<_>>>()?;
 

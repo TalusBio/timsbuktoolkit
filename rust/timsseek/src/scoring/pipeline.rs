@@ -494,13 +494,15 @@ impl<I: ScorerQueriable> Scorer<I> {
                 "score_calibrated::chromatogram_extraction"
             )
             .in_scope(|| {
-                let (center, peak) = bounds.primary_peak(query);
                 super::extraction::build_extraction_into(
                     &mut *extraction,
-                    &ExtractionQuery::new(query, bounds.primary(query.library_rt())?)
-                        .with_mobility(center),
+                    &ExtractionQuery::new(
+                        query,
+                        bounds.primary(query.library_rt())?,
+                        bounds.primary_mobility(query),
+                    ),
                     &self.index,
-                    &peak,
+                    bounds.peak(),
                 )
             })
         );
@@ -627,7 +629,8 @@ impl<I: ScorerQueriable> Scorer<I> {
     ) where
         I: BatchIndex,
     {
-        let Some(run) = ByIonRun::new(&self.index, library, calibration.bounds().refined()) else {
+        let bounds = calibration.bounds();
+        let Some(run) = ByIonRun::new(&self.index, library, bounds.peak()) else {
             return;
         };
         let apex = |row: &ScoredCandidate| row.apex.expect("main scoring located the apex");
@@ -642,7 +645,7 @@ impl<I: ScorerQueriable> Scorer<I> {
             row.scoring.by_ions = run.measure(
                 &library.item_at(at.flat),
                 at.cycle as usize,
-                row.scoring.mobility.obs_mobility,
+                bounds.refined_mobility(row.scoring.mobility.obs_mobility),
             );
         });
     }
@@ -716,7 +719,11 @@ impl<I: ScorerQueriable> Scorer<I> {
             tracing::span!(tracing::Level::TRACE, "prescore::extraction").in_scope(|| {
                 super::extraction::build_extraction_into(
                     &mut *extraction,
-                    &ExtractionQuery::new(query, bounds.primary(query.library_rt())?),
+                    &ExtractionQuery::new(
+                        query,
+                        bounds.primary(query.library_rt())?,
+                        bounds.primary_mobility(query),
+                    ),
                     &self.index,
                     bounds.peak(),
                 )

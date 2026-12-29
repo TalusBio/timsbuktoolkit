@@ -610,7 +610,11 @@ impl ViewerApp {
             index.ms1_cycle_mapping(),
         )
         .map_err(|e| format!("Invalid extraction RT: {e:?}"))?;
-        let query = timsquery::ExtractionQuery::new(&elution_group, rt);
+        let query = timsquery::ExtractionQuery::new(
+            &elution_group,
+            rt,
+            timsquery::ResolvedMobility::from_library(&elution_group, &settings.tolerance.mobility),
+        );
         let mut collector = ComputedState::build_collector(&index, &query)
             .map_err(|e| format!("Failed to build collector: {e:?}"))?;
 

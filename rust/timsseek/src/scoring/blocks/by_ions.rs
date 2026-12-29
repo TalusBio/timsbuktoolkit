@@ -39,6 +39,7 @@ use timsquery::models::tolerance::isolation_mzs;
 use timsquery::utils::constants::PROTON_MASS;
 use timsquery::{
     PeakTolerance,
+    ResolvedMobility,
     Target,
     TupleRange,
 };
@@ -69,7 +70,7 @@ const SAME_ION_MZ: f64 = 0.01;
 /// competition to follow.
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct ByIons {
-    #[feat(raw, optional)]
+    #[feat(raw, isna)]
     pub by_signal: f32,
     #[feat(raw, optional)]
     pub by_persistence: f32,
@@ -276,8 +277,13 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
             .unwrap_or(groups.len())
     }
 
-    /// `mobility` is the observed 1/K0, NaN without a mobility axis.
-    pub(crate) fn measure(&self, query: &RefQuery<'_>, apex: usize, mobility: f32) -> ByIons {
+    /// `mobility` is around the observed 1/K0. Not used without a mobility axis.
+    pub(crate) fn measure(
+        &self,
+        query: &RefQuery<'_>,
+        apex: usize,
+        mobility: ResolvedMobility,
+    ) -> ByIons {
         let Some(masses) = query
             .analyte()
             .peptide
@@ -299,8 +305,8 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         assert!(apex <= last_cycle, "apex={apex} last_cycle={last_cycle}");
         // The windows and mobilities the normal extraction reads for this query.
         let quad = self.peak.isolation_ranges(isolation_mzs(parent));
-        let mobility = if self.has_mobility && mobility.is_finite() {
-            self.peak.mobility_range_f16(mobility)
+        let mobility = if self.has_mobility {
+            mobility.window_f16()
         } else {
             Unrestricted
         };
@@ -583,7 +589,8 @@ mod tests {
         let peak = Tolerance::default().peak_tolerance();
         let run = ByIonRun::new(&index, library, &peak).expect("the index has MS2 peaks");
         let flat = library.geometry().flats().next().unwrap();
-        run.measure(&library.item_at(flat), APEX, f32::NAN)
+        let anywhere = ResolvedMobility::resolve(f32::NAN, &Tolerance::default().mobility);
+        run.measure(&library.item_at(flat), APEX, anywhere)
     }
 
     #[test]
@@ -613,7 +620,7 @@ mod tests {
             by.count()
         };
         assert_eq!(lanes(&library), 0, "the model does not see the lanes");
-        assert_eq!(lanes(&library_at(PEPTIDEK, 2)), 14);
+        assert_eq!(lanes(&library_at(PEPTIDEK, 2)), ByIons::LINEAR_LEN);
     }
 
     #[test]
@@ -655,8 +662,9 @@ mod tests {
 
     #[test]
     fn a_missing_measurement_reaches_the_model_as_missing() {
-        let lanes = ByIons::MISSING.linear_feature_array();
-        assert!(lanes.iter().all(|lane| lane.is_nan()));
+        let [signal, flag, rest @ ..] = ByIons::MISSING.linear_feature_array();
+        assert_eq!(flag, 1.0);
+        assert!(signal.is_nan() && rest.iter().all(|lane| lane.is_nan()));
     }
 
     #[test]

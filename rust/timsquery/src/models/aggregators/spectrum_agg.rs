@@ -1,5 +1,6 @@
 use crate::{
     ExtractionQuery,
+    ResolvedMobility,
     ResolvedRt,
 };
 use serde::Serialize;
@@ -9,6 +10,7 @@ use timscentroid::rt_mapping::RTIndex;
 use tinyvec::TinyVec;
 
 use super::IonLimits;
+use crate::models::extraction_query::serialize_expected_mobility;
 use crate::traits::Target;
 use crate::traits::queriable_data::{
     HasQueryData,
@@ -38,7 +40,11 @@ const SPEC_INLINE_CAP: usize = 13;
 #[derive(Debug, Clone, Serialize)]
 pub struct SpectralCollector<T: KeyLike, V: Default + ValueLike> {
     // Query scalars carried from eg at construction / reset.
-    pub mobility_ook0: f32,
+    #[serde(
+        rename = "mobility_ook0",
+        serialize_with = "serialize_expected_mobility"
+    )]
+    pub mobility: ResolvedMobility,
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
     pub precursor_charge: u8,
@@ -57,7 +63,7 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
     /// An empty collector with room for any query of up to `limits` ions.
     pub fn with_capacity(limits: IonLimits) -> Self {
         Self {
-            mobility_ook0: 0.0,
+            mobility: ResolvedMobility::unset(),
             rt: ResolvedRt::unset(),
             precursor_mono_mz: 0.0,
             precursor_charge: 0,
@@ -85,7 +91,7 @@ impl<T: KeyLike, V: ValueLike + Default> SpectralCollector<T, V> {
     pub fn reset_with(&mut self, query: &ExtractionQuery<'_, impl Target<Label = T>>) {
         let eg = query.source();
         self.limits.assert_holds(eg);
-        self.mobility_ook0 = query.mobility_center();
+        self.mobility = query.mobility();
         self.rt = query.rt();
         self.precursor_mono_mz = eg.mono_precursor_mz();
         self.precursor_charge = eg.precursor_charge();
@@ -149,8 +155,8 @@ impl<T: KeyLike, V: Default + ValueLike> HasQueryData<T> for SpectralCollector<T
         self.precursor_mono_mz
     }
 
-    fn mobility_ook0(&self) -> f32 {
-        self.mobility_ook0
+    fn mobility(&self) -> ResolvedMobility {
+        self.mobility
     }
 
     fn rt(&self) -> ResolvedRt {

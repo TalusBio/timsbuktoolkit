@@ -14,9 +14,9 @@ use super::cv::{
     GBMConfig,
     GbmFoldModel,
     PrecomputedFeatures,
+    RawRows,
     RescoreFeatureStats,
     StreamingDataset,
-    fold_feature_stats,
 };
 use super::lda::{
     LdaConfig,
@@ -268,29 +268,12 @@ fn finalize(
 /// A cross-fit (leak-free) model over the canonical rescore fold partition.
 ///
 /// See `crossfit` for the partition contract.
-struct CrossFit<M: FoldModel> {
+struct CrossFit<M> {
     /// Held-out score per row, row-aligned with the input matrix.
     scores: Vec<f64>,
     /// The per-fold fitted models, indexed by fold. Always
     /// `N_RESCORE_FOLDS` long -- a `CrossFit` only exists if every fold fit.
     models: Vec<M>,
-    /// `fold_rows[f]` = the rows `models[f]` SCORED (ascending), i.e. exactly
-    /// fold `f`. Kept so the sidecar stats summarize exactly those rows without
-    /// re-deriving the partition a second time.
-    fold_rows: Vec<Vec<usize>>,
-}
-
-impl<M: FoldModel> CrossFit<M> {
-    /// Per-fold sidecar stats, on the GBM path's shared implementation
-    /// ([`fold_feature_stats`]): for fold `f` the means / NaN ratios cover the
-    /// rows `models[f]` scored, and the importance is that model's own
-    /// per-column measurement.
-    ///
-    /// `data` must be the dataset this was cross-fit over.
-    fn feature_stats<D: FoldDataset>(&self, data: &D) -> RescoreFeatureStats {
-        let models: Vec<Option<&M>> = self.models.iter().map(Some).collect();
-        fold_feature_stats(data, &self.fold_rows, &models)
-    }
 }
 
 /// Cross-fit a [`FoldModel`] over the canonical rescore fold partition and
@@ -307,7 +290,7 @@ impl<M: FoldModel> CrossFit<M> {
 /// Returns an error if any fold cannot fit or score all of its held-out rows.
 /// Callers therefore cannot accidentally consume a partially filled score
 /// column.
-fn crossfit<D: FoldDataset, M: FoldModel>(
+fn crossfit<D: FoldDataset, M: FoldModel<D>>(
     data: &D,
     cfg: &M::Config,
     what: &'static str,
@@ -319,7 +302,6 @@ where
     let nrows = data.nrows();
     let mut scores = vec![0.0f64; nrows];
     let mut models = Vec::with_capacity(n_folds);
-    let mut fold_rows: Vec<Vec<usize>> = Vec::with_capacity(n_folds);
     debug_assert!(
         (0..nrows).all(|i| data.get_fold(i) < n_folds),
         "dataset partitions into more folds than the cross-fit walks"
@@ -362,15 +344,10 @@ where
         for (&i, s) in held.iter().zip(preds) {
             scores[i] = s;
         }
-        fold_rows.push(held);
         models.push(model);
     }
 
-    Ok(CrossFit {
-        scores,
-        models,
-        fold_rows,
-    })
+    Ok(CrossFit { scores, models })
 }
 
 /// Cross-fit an [`LdaModel`] on [`LdaConfig::default`] -- see `crossfit` for
@@ -378,7 +355,7 @@ where
 ///
 /// `N_RESCORE_FOLDS` fits instead of 1 is affordable precisely because the LDA
 /// is closed-form and cheap.
-fn crossfit_lda<D: FoldDataset>(data: &D) -> Result<CrossFit<LdaModel>, RescoreError> {
+fn crossfit_lda<D: RawRows>(data: &D) -> Result<CrossFit<LdaModel>, RescoreError> {
     crossfit::<D, LdaModel>(data, &LdaConfig::default(), "LDA")
 }
 
@@ -388,6 +365,7 @@ fn ensure_tree_splits(
     stats: &RescoreFeatureStats,
 ) -> Result<(), RescoreError> {
     let folds: Vec<u8> = stats
+        .folds
         .iter()
         .filter(|fs| fs.feature_importance.is_empty())
         .map(|fs| fs.fold)
@@ -411,7 +389,7 @@ fn gbm(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt) ->
     let precomputed = PrecomputedFeatures::from_row_major(feat, plan.width(), responses);
 
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
+        CrossValidatedScorer::<ScoredCandidate, _, GbmFoldModel>::new_from_shuffled_with_precomputed(
             N_RESCORE_FOLDS,
             data,
             config,
@@ -436,9 +414,7 @@ fn gbm(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt) ->
 /// Scores each row with an LDA model fitted without that row. `data` is in
 /// fold order.
 ///
-/// Returns per-fold `FoldStats`: feature
-/// means/NaN ratios over each fold's held-out rows, `|coef|` importance from
-/// that fold's model.
+/// The reported importance is each fold's `|coef|`.
 ///
 /// Selected via the `rescore_model` config field / `--rescore-model` CLI flag
 /// ([`crate::ml::RescoreModel::Lda`]).
@@ -456,7 +432,7 @@ fn lda(mut data: Vec<ScoredCandidate>, plan: &RunPlan<'_>) -> RescoreResult {
 
     let cf = crossfit_lda(&dataset)?;
     debug!("LDA cross-fit scored {nrows} candidates across {N_RESCORE_FOLDS} folds");
-    let stats = cf.feature_stats(&dataset);
+    let stats = RescoreFeatureStats::new(&dataset, &cf.models);
     let scores = cf.scores;
     drop(dataset);
     for (cand, s) in data.iter_mut().zip(scores) {
@@ -550,7 +526,7 @@ fn hybrid(data: Vec<ScoredCandidate>, plan: &RunPlan<'_>, salt: RescoreSeedSalt)
     let (precomputed, names) = hybrid_frame(plan, &data, responses, "lda_score", lda_score);
 
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
+        CrossValidatedScorer::<ScoredCandidate, _, GbmFoldModel>::new_from_shuffled_with_precomputed(
             N_RESCORE_FOLDS,
             data,
             config,
@@ -588,20 +564,22 @@ fn mlp(
         ..config
     };
 
-    // Fold assignment remains positional after the shuffle. There is no raw
-    // candidate matrix on this path: each fold model projects its own rows
-    // through its fitted transform while it trains (see `mlp_fold::FoldMatrix`)
-    // and again for the rows it scores.
+    // Fold assignment remains positional after the shuffle. The features
+    // are projected and scaled once, into a table every fold reads.
     let write_row =
         |candidate: &ScoredCandidate, out: &mut [f64]| plan.write_all_row(candidate, out);
     let mut scorer =
-        CrossValidatedScorer::<ScoredCandidate, MlpFoldModel>::new_from_shuffled_streaming(
+        CrossValidatedScorer::<ScoredCandidate, _, MlpFoldModel>::new_from_shuffled_table(
             N_MLP_FOLDS,
             data,
             config,
             plan.names().to_vec(),
             &write_row,
-        );
+        )
+        .map_err(|e| RescoreError::Model {
+            model: "MLP",
+            reason: e.to_string(),
+        })?;
     scorer.fit_parallel().map_err(|e| RescoreError::Model {
         model: "MLP",
         reason: e.to_string(),
@@ -616,9 +594,9 @@ fn mlp(
 // Retained lane matrices (GBM, hybrid, dashboard)
 // ---------------------------------------------------------------------------
 //
-// GBM consumers retain a flat row-major `Vec<f64>`; LDA and MLP project the
-// same rows into one-row scratch through `RunPlan::write_linear_row` /
-// `write_all_row` and retain no raw frame. Every value comes from the run
+// GBM consumers retain a flat row-major `Vec<f64>`; LDA projects the same rows
+// into one-row scratch through `RunPlan::write_linear_row`, and the MLP keeps
+// them scaled in a `FeatureTable`. Every value comes from the run
 // plan's selection, so column `j` and `plan` name `j` are the same feature.
 //
 // `ResultMeta` is not walked: it is the model's output, `None` on every row
@@ -859,10 +837,11 @@ mod feature_tests {
     fn only_a_sweep_adds_transmission_to_the_model() {
         let sweep = RunPlan::with_transmission(library(), true);
         let ordinary = plan();
-        assert_eq!(sweep.width(), ordinary.width() + 10);
+        assert_eq!(sweep.width(), ordinary.width() + 11);
         for name in [
             "quad_signed",
             "quad_error",
+            "quad_error_isna",
             "quad_local",
             "quad_compact",
             "quad_spread",
@@ -1294,7 +1273,7 @@ mod feature_tests {
         assert_eq!(actual, expected);
         let (out, stats) = rescore_lda(data, &library, RescoreSeedSalt::default()).unwrap();
         assert_eq!(out.len(), 90);
-        assert!(!stats.is_empty());
+        assert!(!stats.features.is_empty());
         assert!(
             out.iter()
                 .all(|r| r.rescored().discriminant_score.is_finite()
@@ -1312,13 +1291,10 @@ mod feature_tests {
 
         assert_eq!(out_a.len(), n as usize);
 
-        assert_eq!(stats_a.len(), N_RESCORE_FOLDS as usize);
-        for (f, fs) in stats_a.iter().enumerate() {
+        assert!(!stats_a.features.is_empty());
+        assert_eq!(stats_a.folds.len(), N_RESCORE_FOLDS as usize);
+        for (f, fs) in stats_a.folds.iter().enumerate() {
             assert_eq!(fs.fold, f as u8);
-            assert!(
-                !fs.feature_stats.is_empty(),
-                "fold {f} has no feature stats"
-            );
             assert!(
                 !fs.feature_importance.is_empty(),
                 "fold {f} has no importance"
@@ -1464,9 +1440,9 @@ mod feature_tests {
             RescoreSeedSalt::default(),
         )
         .unwrap();
-        assert_eq!(stats.len(), N_RESCORE_FOLDS as usize);
+        assert_eq!(stats.folds.len(), N_RESCORE_FOLDS as usize);
 
-        for fs in &stats {
+        for fs in &stats.folds {
             assert_eq!(
                 fs.feature_importance.len(),
                 LINEAR_NCOLS,
@@ -1488,7 +1464,7 @@ mod feature_tests {
 
         let lane: std::collections::HashSet<Arc<str>> =
             plan().linear_names().to_vec().into_iter().collect();
-        let reported: std::collections::HashSet<Arc<str>> = stats[0]
+        let reported: std::collections::HashSet<Arc<str>> = stats.folds[0]
             .feature_importance
             .iter()
             .map(|(n, _)| n.clone())
@@ -1531,100 +1507,60 @@ mod feature_tests {
         acc / (t.len() * d.len()) as f64
     }
 
-    struct LabelRow {
-        y: f64,
-        score: f64,
-    }
-
-    impl FeatureLike for LabelRow {
-        fn get_y(&self) -> f64 {
-            self.y
-        }
-
-        fn assign_score(&mut self, score: f64) {
-            self.score = score;
-        }
-
-        fn get_score(&self) -> f64 {
-            self.score
-        }
-    }
-
+    /// A fold's own labels never reach the model that scores it.
     #[test]
     fn mlp_crossfit_scores_are_held_out() {
+        use crate::ml::feature_table::test::{
+            test_names,
+            test_rows,
+            write_test_row,
+        };
         const N: usize = 90;
         let n_folds = N_MLP_FOLDS as usize;
-        let is_target = |i: usize| i.is_multiple_of(2);
-
-        let mut feat = Vec::with_capacity(N * 3);
-        let mut responses = Vec::with_capacity(N);
-        for i in 0..N {
-            let label = if is_target(i) { 1.0 } else { 0.0 };
-            let in_fold0 = i % n_folds == 0;
-            feat.push(if in_fold0 { label } else { 0.0 }); // col0
-            feat.push(if in_fold0 { 0.0 } else { label }); // col1
-            feat.push(((i / (2 * n_folds)) % 5) as f64); // col2
-            responses.push(label);
-        }
-        let names: Vec<Arc<str>> = ["col0", "col1", "col2"].map(Arc::from).to_vec();
-
-        let fold0: Vec<usize> = (0..N).step_by(n_folds).collect();
-        let fold0_is_target: Vec<bool> = fold0.iter().map(|&i| is_target(i)).collect();
-        assert!(fold0_is_target.iter().any(|&b| b) && fold0_is_target.iter().any(|&b| !b));
-
-        for seed in [7u64, 13, 42, 1234] {
-            let rows: Vec<LabelRow> = responses
-                .iter()
-                .map(|&y| LabelRow { y, score: 0.0 })
-                .collect();
-            let mut scorer =
-                CrossValidatedScorer::<LabelRow, MlpFoldModel>::new_from_shuffled_with_precomputed(
-                    N_MLP_FOLDS,
-                    rows,
-                    mlp_test_cfg(seed),
-                    PrecomputedFeatures::from_row_major(feat.clone(), 3, responses.clone()),
-                    names.clone(),
-                );
-            scorer.fit().expect("cross-fit must succeed");
-            let scores = scorer.get_scores().unwrap();
-
-            let held: Vec<f64> = fold0.iter().map(|&i| scores[i]).collect();
-            let held_auc = pair_auc(&held, &fold0_is_target);
-            assert!(
-                (held_auc - 0.5).abs() < 1e-12,
-                "seed {seed}: held-out fold-0 rows must not separate -- the only \
-                 column that could separate them was culled from the model that \
-                 scores them. AUC={held_auc} scores={held:?}"
+        let labels: Vec<f64> = (0..N).map(|i| f64::from(u8::from(i % 2 == 0))).collect();
+        let feat: Vec<f64> = (0..N)
+            .flat_map(|i| [labels[i] * 3.0 + (i % 7) as f64, (i % 11) as f64])
+            .collect();
+        let with_flipped_fold = |flipped: usize| -> Vec<f64> {
+            (0..N)
+                .map(|i| {
+                    if i % n_folds == flipped {
+                        1.0 - labels[i]
+                    } else {
+                        labels[i]
+                    }
+                })
+                .collect()
+        };
+        for seed in [7u64, 13] {
+            let fold_0_scores = |y: &[f64]| -> Vec<f64> {
+                let mut scorer =
+                    CrossValidatedScorer::<_, _, MlpFoldModel>::new_from_shuffled_table(
+                        N_MLP_FOLDS,
+                        test_rows(&feat, 2, y),
+                        mlp_test_cfg(seed),
+                        test_names(2),
+                        &write_test_row,
+                    )
+                    .unwrap();
+                scorer.fit().unwrap();
+                scorer
+                    .get_scores()
+                    .unwrap()
+                    .into_iter()
+                    .step_by(n_folds)
+                    .collect()
+            };
+            let original = fold_0_scores(&labels);
+            assert_eq!(
+                fold_0_scores(&with_flipped_fold(0)),
+                original,
+                "seed {seed}"
             );
-
-            let dataset = RowMajorDataset::new(
-                PrecomputedFeatures::from_row_major(feat.clone(), 3, responses.clone()),
-                names.clone(),
-                n_folds,
-            );
-            let all: Vec<usize> = (0..N).collect();
-            let insample = MlpFoldModel::fit(&mlp_test_cfg(seed), &dataset, 0, &all, &[]).unwrap();
-            assert!(
-                insample.transform().culled().is_empty(),
-                "seed {seed}: col0 must survive the cull in sample, or the \
-                 control cannot separate and proves nothing"
-            );
-            let insample_auc = pair_auc(
-                &insample.predict(&dataset, &fold0).unwrap(),
-                &fold0_is_target,
-            );
-            assert!(
-                insample_auc > 0.99,
-                "seed {seed}: in-sample control must separate fold-0 rows \
-                 (AUC={insample_auc}); without it the hold-out assertion is vacuous"
-            );
-
-            let leaky = MlpFoldModel::fit(&mlp_test_cfg(seed), &dataset, 0, &fold0, &[]).unwrap();
-            let leaky_auc = pair_auc(&leaky.predict(&dataset, &fold0).unwrap(), &fold0_is_target);
-            assert!(
-                leaky_auc > 0.99,
-                "seed {seed}: a model trained ON fold 0 must separate fold 0 \
-                 (AUC={leaky_auc}), else (a) would hold even for a leaking scorer"
+            assert_ne!(
+                fold_0_scores(&with_flipped_fold(1)),
+                original,
+                "seed {seed}"
             );
         }
     }
@@ -1660,14 +1596,10 @@ mod feature_tests {
                 "seed {seed}: mlp rescore not deterministic"
             );
 
-            assert_eq!(stats_a.len(), 5);
-            for (f, fs) in stats_a.iter().enumerate() {
+            assert_eq!(stats_a.features.len(), ALL_NCOLS, "seed {seed}");
+            assert_eq!(stats_a.folds.len(), 5);
+            for (f, fs) in stats_a.folds.iter().enumerate() {
                 assert_eq!(fs.fold, f as u8);
-                assert_eq!(
-                    fs.feature_stats.len(),
-                    ALL_NCOLS,
-                    "seed {seed}: fold {f} stats must be all-feature width"
-                );
                 assert_eq!(
                     fs.feature_importance.len(),
                     ALL_NCOLS,
@@ -1718,8 +1650,8 @@ mod feature_tests {
         let (out_b, _stats_b) =
             rescore_hybrid(synthetic_competed(n), library(), RescoreSeedSalt::default()).unwrap();
 
-        assert_eq!(stats_a.len(), N_RESCORE_FOLDS as usize);
-        for fs in &stats_a {
+        assert_eq!(stats_a.folds.len(), N_RESCORE_FOLDS as usize);
+        for fs in &stats_a.folds {
             assert!(
                 !fs.feature_importance.is_empty(),
                 "fold {}: the GBM reported no importance at all, so it built no trees and \
@@ -1752,34 +1684,33 @@ mod feature_tests {
         );
     }
 
+    /// Scores each row with 1 + the fold whose model scored it. An unscored row stays 0.
     struct FoldSpy {
+        fold: usize,
         train: Vec<usize>,
         ncols: usize,
     }
 
-    impl FoldModel for FoldSpy {
+    impl<D: FoldDataset> FoldModel<D> for FoldSpy {
         type Config = ();
         type Error = std::convert::Infallible;
 
-        fn fit<D: FoldDataset>(
+        fn fit(
             _cfg: &(),
             data: &D,
-            _fold: usize,
+            fold: usize,
             train: &[usize],
             _val: &[usize],
         ) -> Result<Self, std::convert::Infallible> {
             Ok(FoldSpy {
+                fold,
                 train: train.to_vec(),
                 ncols: data.column_names().len(),
             })
         }
 
-        fn predict<D: FoldDataset>(
-            &self,
-            _data: &D,
-            rows: &[usize],
-        ) -> Result<Vec<f64>, std::convert::Infallible> {
-            Ok(vec![0.0; rows.len()])
+        fn predict(&self, _data: &D, rows: &[usize]) -> Result<Vec<f64>, std::convert::Infallible> {
+            Ok(vec![(self.fold + 1) as f64; rows.len()])
         }
 
         fn importance(&self) -> Vec<f32> {
@@ -1789,11 +1720,11 @@ mod feature_tests {
 
     struct ShortPredict;
 
-    impl FoldModel for ShortPredict {
+    impl<D: FoldDataset> FoldModel<D> for ShortPredict {
         type Config = ();
         type Error = std::convert::Infallible;
 
-        fn fit<D: FoldDataset>(
+        fn fit(
             _cfg: &(),
             _data: &D,
             _fold: usize,
@@ -1803,11 +1734,7 @@ mod feature_tests {
             Ok(Self)
         }
 
-        fn predict<D: FoldDataset>(
-            &self,
-            _data: &D,
-            rows: &[usize],
-        ) -> Result<Vec<f64>, Self::Error> {
+        fn predict(&self, _data: &D, rows: &[usize]) -> Result<Vec<f64>, Self::Error> {
             Ok(vec![0.0; rows.len().saturating_sub(1)])
         }
 
@@ -1849,10 +1776,18 @@ mod feature_tests {
         let lin_dataset = linear_dataset(plan(), &data, &write_row);
         let cf = crossfit::<_, FoldSpy>(&lin_dataset, &(), "spy").expect("the spy cannot fail");
 
+        let scored: Vec<Vec<usize>> = (0..N_RESCORE_FOLDS)
+            .map(|f| {
+                (0..N)
+                    .filter(|&i| cf.scores[i] == f64::from(f + 1))
+                    .collect()
+            })
+            .collect();
+
         let (precomputed, names) =
             hybrid_frame(plan(), &data, responses, "spy_score", cf.scores.clone());
         let scorer =
-            CrossValidatedScorer::<ScoredCandidate, GbmFoldModel>::new_from_shuffled_with_precomputed(
+            CrossValidatedScorer::<ScoredCandidate, _, GbmFoldModel>::new_from_shuffled_with_precomputed(
                 N_RESCORE_FOLDS,
                 data,
                 GBMConfig::default(),
@@ -1861,7 +1796,7 @@ mod feature_tests {
             );
 
         assert_eq!(
-            cf.fold_rows,
+            scored,
             scorer.fold_rows(),
             "the cross-fit and the GBM scorer partition the rows differently, so a \
              hybrid row's cross-fit column can come from a model trained on rows \
@@ -1869,7 +1804,7 @@ mod feature_tests {
         );
 
         for (f, model) in cf.models.iter().enumerate() {
-            let scored = &cf.fold_rows[f];
+            let scored = &scored[f];
             let expected: Vec<usize> = (0..N).filter(|i| !scored.contains(i)).collect();
             assert_eq!(model.train, expected, "fold {f} trained on the wrong rows");
             assert!(
@@ -1878,7 +1813,7 @@ mod feature_tests {
             );
         }
 
-        let mut seen: Vec<usize> = cf.fold_rows.iter().flatten().copied().collect();
+        let mut seen: Vec<usize> = scored.iter().flatten().copied().collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..N).collect::<Vec<_>>());
     }
@@ -1935,11 +1870,13 @@ mod feature_tests {
 
     #[test]
     fn untrained_gbm_folds_are_errors() {
-        let stats = vec![crate::ml::cv::FoldStats {
-            fold: 2,
-            feature_stats: Vec::new(),
-            feature_importance: Vec::new(),
-        }];
+        let stats = RescoreFeatureStats {
+            features: Vec::new(),
+            folds: vec![crate::ml::cv::FoldImportance {
+                fold: 2,
+                feature_importance: Vec::new(),
+            }],
+        };
 
         assert_eq!(
             ensure_tree_splits("GBM", &stats),
@@ -1975,6 +1912,7 @@ mod feature_tests {
         .unwrap();
 
         let split_on_it = stats
+            .folds
             .iter()
             .filter(|fs| {
                 fs.feature_importance

@@ -1,8 +1,7 @@
 //! Per-ion m/z and mobility error arrays. Array family: each `[f32; N]` field
-//! fans out to one feature per ion, and the `#[feat(..)]` list adds the
-//! linear-model companions -- `abs` (magnitude, since these errors are
-//! center-is-better) and `isna` (missing ion / mobility dim, not-missing-at-
-//! random). `columns` emits only the raw signed arrays.
+//! fans out to one feature per ion. An ion that was not seen has neither error,
+//! so the m/z arrays carry the `isna` flag for both. `columns` emits only the
+//! raw signed arrays.
 //!
 //! Changing an ion count means editing `NUM_MS*_IONS`; the array lengths and
 //! all `{field}_{i}` names flow from there. Column/feature names are `{field}_
@@ -21,11 +20,11 @@ use crate::scoring::{
 pub struct IonErrors {
     #[feat(raw, isna)]
     pub ms2_mz_errors: [f32; NUM_MS2_IONS],
-    #[feat(raw, isna)]
+    #[feat(raw, optional)]
     pub ms2_mobility_errors: [f32; NUM_MS2_IONS],
     #[feat(raw, isna)]
     pub ms1_mz_errors: [f32; NUM_MS1_IONS],
-    #[feat(raw, isna)]
+    #[feat(raw, optional)]
     pub ms1_mobility_errors: [f32; NUM_MS1_IONS],
 }
 

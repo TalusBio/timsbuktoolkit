@@ -1,16 +1,21 @@
 //! Library coordinates never become acquisition coordinates implicitly.
-use crate::models::tolerance::RtTolerance;
+use crate::models::tolerance::{
+    MobilityTolerance,
+    RtTolerance,
+};
 use crate::{
     ObservedRTSeconds,
     Target,
     TupleRange,
 };
+use half::f16;
 use serde::Serialize;
 use timscentroid::rt_mapping::{
     CycleToRTMapping,
     MS1CycleIndex,
     RTIndex,
 };
+use timscentroid::utils::OptionallyRestricted;
 
 /// The caller must establish acquisition provenance before centering a query.
 ///
@@ -168,20 +173,88 @@ impl ResolvedRt {
     }
 }
 
+/// Where a query is searched in mobility, in 1/K0 of the run.
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedMobility {
+    expected: f32,
+    window: OptionallyRestricted<TupleRange<f32>>,
+}
+
+impl ResolvedMobility {
+    /// `tolerance` around `expected`. The window starts at zero at the lowest: a
+    /// tolerance can be wider than its center. An `expected` that is
+    /// not a mobility (NaN, negative) gives nothing to center on, and every
+    /// mobility is searched.
+    pub fn resolve(expected: f32, tolerance: &MobilityTolerance) -> Self {
+        let around = |low: f32, high: f32| {
+            OptionallyRestricted::Restricted(
+                TupleRange::try_new((expected - low).max(0.0), expected + high)
+                    .expect("mobility tolerances are positive"),
+            )
+        };
+        let window = match *tolerance {
+            _ if !expected.is_finite() || expected < 0.0 => OptionallyRestricted::Unrestricted,
+            MobilityTolerance::Absolute((low, high)) => around(low, high),
+            MobilityTolerance::Pct((low, high)) => {
+                around(expected * (low / 100.0), expected * (high / 100.0))
+            }
+            MobilityTolerance::Unrestricted => OptionallyRestricted::Unrestricted,
+        };
+        Self { expected, window }
+    }
+
+    /// `tolerance` around the library's mobility, for a run that is not
+    /// calibrated.
+    pub fn from_library(source: &(impl Target + ?Sized), tolerance: &MobilityTolerance) -> Self {
+        Self::resolve(source.mobility_ook0(), tolerance)
+    }
+
+    /// The position of a collector before its first query.
+    pub(crate) fn unset() -> Self {
+        Self::resolve(0.0, &MobilityTolerance::Unrestricted)
+    }
+
+    /// Where the ions are expected. Mobility errors are relative to it.
+    pub fn expected(&self) -> f32 {
+        self.expected
+    }
+
+    pub fn window(&self) -> OptionallyRestricted<TupleRange<f32>> {
+        self.window
+    }
+
+    /// The window at the precision peaks are stored in.
+    pub fn window_f16(&self) -> OptionallyRestricted<TupleRange<f16>> {
+        self.window.map(|window| {
+            window
+                .map_elems(f16::from_f32)
+                .expect("rounding keeps the order")
+        })
+    }
+}
+
+/// Output formats carry the expected mobility alone.
+pub(crate) fn serialize_expected_mobility<S: serde::Serializer>(
+    mobility: &ResolvedMobility,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    mobility.expected.serialize(serializer)
+}
+
 /// Borrows source geometry only during collector construction or reset.
-/// Does not implement `Target`: source RT remains a library coordinate.
+/// Does not implement `Target`: source RT and mobility remain library coordinates.
 pub struct ExtractionQuery<'q, T: Target + ?Sized> {
     source: &'q T,
     rt: ResolvedRt,
-    mobility_center: f32,
+    mobility: ResolvedMobility,
 }
 
 impl<'q, T: Target + ?Sized> ExtractionQuery<'q, T> {
-    pub fn new(source: &'q T, rt: ResolvedRt) -> Self {
+    pub fn new(source: &'q T, rt: ResolvedRt, mobility: ResolvedMobility) -> Self {
         Self {
             source,
             rt,
-            mobility_center: source.mobility_ook0(),
+            mobility,
         }
     }
 
@@ -193,13 +266,8 @@ impl<'q, T: Target + ?Sized> ExtractionQuery<'q, T> {
         self.rt
     }
 
-    pub fn mobility_center(&self) -> f32 {
-        self.mobility_center
-    }
-
-    pub fn with_mobility(mut self, mobility: f32) -> Self {
-        self.mobility_center = mobility;
-        self
+    pub fn mobility(&self) -> ResolvedMobility {
+        self.mobility
     }
 }
 
@@ -297,6 +365,28 @@ mod tests {
     }
 
     #[test]
+    fn a_mobility_window_wider_than_its_center_starts_at_zero() {
+        for tolerance in [
+            MobilityTolerance::Absolute((1.2, 1.2)),
+            MobilityTolerance::Pct((150.0, 150.0)),
+        ] {
+            let mobility = ResolvedMobility::resolve(0.8, &tolerance);
+            let window = mobility.window_f16().to_option().expect("restricted");
+            assert_eq!(window.start(), f16::ZERO);
+            assert!(window.end() > f16::from_f32(1.9));
+        }
+    }
+
+    #[test]
+    fn a_library_without_mobility_does_not_restrict_it() {
+        let tolerance = MobilityTolerance::Pct((3.0, 3.0));
+        for placeholder in [f32::NAN, -1.0] {
+            let mobility = ResolvedMobility::resolve(placeholder, &tolerance);
+            assert!(mobility.window().to_option().is_none());
+        }
+    }
+
+    #[test]
     fn collector_owns_no_source_borrow_and_reset_changes_both_center_and_bounds() {
         use crate::{
             OwnedTarget,
@@ -310,7 +400,11 @@ mod tests {
                 acquisition(),
             )
             .unwrap();
-            SpectralCollector::new(&ExtractionQuery::new(&source, rt))
+            SpectralCollector::new(&ExtractionQuery::new(
+                &source,
+                rt,
+                ResolvedMobility::unset(),
+            ))
         };
         let source = OwnedTarget::empty_like();
         let rt = ResolvedRt::resolve(
@@ -319,7 +413,9 @@ mod tests {
             acquisition(),
         )
         .unwrap();
-        collector.reset_with(&ExtractionQuery::new(&source, rt));
+        let mobility = ResolvedMobility::resolve(0.8, &MobilityTolerance::Pct((3.0, 3.0)));
+        collector.reset_with(&ExtractionQuery::new(&source, rt, mobility));
+        assert_eq!(collector.mobility.expected(), 0.8);
         assert_eq!(collector.rt.center(), Some(ObservedRTSeconds(100.0)));
         assert_eq!(
             collector.rt.range_millis(),

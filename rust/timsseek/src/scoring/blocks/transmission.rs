@@ -32,7 +32,7 @@ const EDGE_BINS: usize = 2;
 
 #[derive(Debug, Clone, Copy, ScoreBlock)]
 pub struct Transmission {
-    #[feat(raw, optional)]
+    #[feat(raw, isna)]
     pub quad_error: f32,
     #[feat(raw, optional)]
     pub quad_signed: f32,

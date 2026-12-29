@@ -20,10 +20,10 @@ use timscentroid::rt_mapping::RTIndex;
 /// Exposes exactly what `query_ranges` and per-aggregator
 /// `add_query` impls read -- scalars for range building + iterators for
 /// precursor and fragment m/z windows. A fully immutable view, implemented
-/// by collectors with an explicitly resolved acquisition RT window.
+/// by collectors with explicitly resolved RT and mobility windows.
 pub trait HasQueryData<FH: KeyLike> {
     fn precursor_mono_mz(&self) -> f64;
-    fn mobility_ook0(&self) -> f32;
+    fn mobility(&self) -> crate::ResolvedMobility;
     /// The kind of mobility axis the LIBRARY entry carries. Defaults to `Ook0`
     /// (current behavior); the speclib layer overrides this once absent-vs-zero
     /// detection lands, feeding the combined run&&library mobility gate.
@@ -53,7 +53,7 @@ pub trait HasQueryData<FH: KeyLike> {
 ///
 /// The typical usage flow:
 ///
-/// 1. Resolve acquisition RT and borrow source geometry in an `ExtractionQuery`.
+/// 1. Resolve RT and mobility and borrow source geometry in an `ExtractionQuery`.
 /// 2. Construct or reset the collector from that query.
 /// 3. Call `add_query` with peak-domain tolerances.
 ///
@@ -61,7 +61,7 @@ pub trait HasQueryData<FH: KeyLike> {
 ///
 /// ```no_run
 /// use timsquery::{ChromatogramCollector, DataProcessingError, ExtractionQuery,
-///     OwnedTarget, QueriableData, ResolvedRt, RtSelection, Tolerance};
+///     OwnedTarget, QueriableData, ResolvedMobility, ResolvedRt, RtSelection, Tolerance};
 /// use timscentroid::IndexedTimstofPeaks;
 ///
 /// fn extract(index: &IndexedTimstofPeaks, source: &OwnedTarget<usize>)
@@ -70,7 +70,8 @@ pub trait HasQueryData<FH: KeyLike> {
 ///     let settings = Tolerance::default();
 ///     let mapping = index.ms1_cycle_mapping();
 ///     let rt = ResolvedRt::from_mapping(RtSelection::FullRun, &settings.rt, mapping)?;
-///     let query = ExtractionQuery::new(source, rt);
+///     let mobility = ResolvedMobility::from_library(source, &settings.mobility);
+///     let query = ExtractionQuery::new(source, rt, mobility);
 ///     let mut collector: ChromatogramCollector<usize, f32> =
 ///         ChromatogramCollector::new(&query, mapping)?;
 ///     index.add_query(&mut collector, &settings.peak_tolerance());
@@ -101,7 +102,7 @@ where
     /// # Arguments
     ///
     /// - `queriable_aggregator`: Mutable aggregator to accumulate results into
-    /// - `tolerance`: Defines search windows for m/z, mobility, and quadrupole
+    /// - `tolerance`: Defines search windows for m/z and quadrupole
     fn add_query(&self, queriable_aggregator: &mut QA, tolerance: &PeakTolerance);
 
     /// Execute multiple queries in parallel, one per aggregator.

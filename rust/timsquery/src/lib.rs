@@ -84,6 +84,7 @@ pub use crate::traits::Target;
 
 pub use models::extraction_query::{
     ExtractionQuery,
+    ResolvedMobility,
     ResolvedRt,
     RtSelection,
 };

@@ -1,9 +1,11 @@
+use crate::models::extraction_query::serialize_expected_mobility;
 use crate::models::target::OwnedTarget;
 use crate::traits::Target;
 use crate::traits::queriable_data::HasQueryData;
 use crate::{
     ExtractionQuery,
     KeyLike,
+    ResolvedMobility,
     ResolvedRt,
 };
 use serde::Serialize;
@@ -22,7 +24,11 @@ fn serialize_rt_center<S: serde::Serializer>(
 #[derive(Debug, Clone, Serialize)]
 pub struct PointIntensityAggregator<T: KeyLike> {
     pub id: crate::models::OwnedSourceId,
-    pub mobility_ook0: f32,
+    #[serde(
+        rename = "mobility_ook0",
+        serialize_with = "serialize_expected_mobility"
+    )]
+    pub mobility: ResolvedMobility,
     #[serde(rename = "rt_seconds", serialize_with = "serialize_rt_center")]
     pub rt: ResolvedRt,
     pub precursor_mono_mz: f64,
@@ -51,7 +57,7 @@ impl<T: KeyLike> PointIntensityAggregator<T> {
         }
         Self {
             id: eg.output_id().to_owned_id(),
-            mobility_ook0: query.mobility_center(),
+            mobility: query.mobility(),
             rt: query.rt(),
             precursor_mono_mz: eg.mono_precursor_mz(),
             precursor_charge: eg.precursor_charge(),
@@ -69,8 +75,8 @@ impl<T: KeyLike> HasQueryData<T> for PointIntensityAggregator<T> {
         self.precursor_mono_mz
     }
 
-    fn mobility_ook0(&self) -> f32 {
-        self.mobility_ook0
+    fn mobility(&self) -> ResolvedMobility {
+        self.mobility
     }
 
     fn rt(&self) -> ResolvedRt {

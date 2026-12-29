@@ -3,4 +3,8 @@
 - Format with `task fmt`. It runs nightly rustfmt plus ruff. Plain `cargo fmt`
   on stable silently drops the nightly-only options in `rustfmt.toml` and
   reports hundreds of spurious diffs. CI checks with nightly.
+- Improving the code matters more than matching the patterns already in it. If a
+  pattern is unclear or no longer fits (an unnamed tuple, a type whose fields no
+  longer belong together), fix it where you touch it instead of copying it. If
+  the fix is too large for the change, say so and propose it separately.
 - Everything else: `docs/development.md`.

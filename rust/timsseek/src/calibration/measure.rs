@@ -12,11 +12,11 @@ use timsquery::models::aggregators::spectrum_agg::{
     ObservedSpectrum,
 };
 use timsquery::models::tolerance::RtTolerance;
-use timsquery::traits::Target;
 use timsquery::{
     ExtractionQuery,
     MzMobilityStatsCollector,
     PeakTolerance,
+    ResolvedMobility,
     ResolvedRt,
     RtSelection,
     SpectralCollector,
@@ -138,13 +138,19 @@ where
     let mut table = CalibrantTable::new(library, picks, fit.as_ref().ok());
     let half_width = config.calibration_query_rt_window_minutes;
     let around_apex = RtTolerance::Minutes((half_width, half_width));
-    let apexes: Vec<(FlatIdx, ResolvedRt)> = picks
+    let apexes: Vec<CalibrantApex> = picks
         .iter()
         .map(|pick| {
             let apex = RtSelection::Centered(pick.apex_rt);
-            let window = ResolvedRt::from_mapping(apex, &around_apex, index.ms1_cycle_mapping())
-                .expect("calibrant apex inside acquisition");
-            (pick.flat, window)
+            CalibrantApex {
+                flat: pick.flat,
+                rt: ResolvedRt::from_mapping(apex, &around_apex, index.ms1_cycle_mapping())
+                    .expect("calibrant apex inside acquisition"),
+                mobility: ResolvedMobility::from_library(
+                    &library.item_at(pick.flat),
+                    &searched.mobility,
+                ),
+            }
         })
         .collect();
 
@@ -169,7 +175,7 @@ where
         &searched.mobility,
         config.mobility_sigma,
     );
-    let real_apexes: Vec<(FlatIdx, ResolvedRt)> = real.iter().map(|&row| apexes[row]).collect();
+    let real_apexes: Vec<CalibrantApex> = real.iter().map(|&row| apexes[row]).collect();
     let ms2_intensity_per_count =
         measure_ms2_intensity_per_count(index, library, &real_apexes, &peak);
 
@@ -213,6 +219,16 @@ where
     }
 }
 
+/// Where a calibrant is read.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CalibrantApex {
+    pub(super) flat: FlatIdx,
+    /// A few seconds around the picked apex.
+    pub(super) rt: ResolvedRt,
+    /// Around the library's mobility: nothing is calibrated yet.
+    pub(super) mobility: ResolvedMobility,
+}
+
 type ApexSpectrum = SpectralCollector<IonAnnot, MzMobilityStatsCollector>;
 
 /// The m/z errors of the peaks of every calibrant in its RT window; their means
@@ -220,7 +236,7 @@ type ApexSpectrum = SpectralCollector<IonAnnot, MzMobilityStatsCollector>;
 fn read_mz_errors<I>(
     index: &I,
     library: &ReferenceLibrary,
-    apexes: &[(FlatIdx, ResolvedRt)],
+    apexes: &[CalibrantApex],
     tolerance: &PeakTolerance,
     table: &mut CalibrantTable,
 ) -> MzErrorSamples
@@ -229,12 +245,12 @@ where
 {
     let mut samples = MzErrorSamples::default();
     let mut spectrum = ApexSpectrum::with_capacity(library.ion_limits());
-    for (row, &(flat, rt)) in apexes.iter().enumerate() {
+    for (row, apex) in apexes.iter().enumerate() {
         if !table.in_rt_window[row] {
             continue;
         }
-        let item = library.item_at(flat);
-        let query = ExtractionQuery::new(&item, rt);
+        let item = library.item_at(apex.flat);
+        let query = ExtractionQuery::new(&item, apex.rt, apex.mobility);
         spectrum.reset_with(&query);
         index.add_query(
             &mut ObservedSpectrum {
@@ -246,7 +262,7 @@ where
             tolerance,
         );
         samples.finish_calibrant();
-        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(item.mobility_ook0()));
+        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(apex.mobility.expected()));
         table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_ppm;
         table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_ppm;
     }
@@ -258,7 +274,7 @@ where
 fn read_mobility<I>(
     index: &I,
     library: &ReferenceLibrary,
-    apexes: &[(FlatIdx, ResolvedRt)],
+    apexes: &[CalibrantApex],
     rows: &[usize],
     tolerance: &PeakTolerance,
     table: &mut CalibrantTable,
@@ -276,9 +292,9 @@ where
         let Some(library_mobility) = table.library_mobility[row].map(f64::from) else {
             continue;
         };
-        let (flat, rt) = apexes[row];
-        let item = library.item_at(flat);
-        let query = ExtractionQuery::new(&item, rt);
+        let apex = &apexes[row];
+        let item = library.item_at(apex.flat);
+        let query = ExtractionQuery::new(&item, apex.rt, apex.mobility);
         spectrum.reset_with(&query);
         index.add_query(
             &mut ObservedSpectrum {

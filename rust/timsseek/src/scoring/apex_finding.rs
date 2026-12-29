@@ -449,13 +449,17 @@ pub(crate) mod tests {
         TraceSpec,
     };
     use timscentroid::rt_mapping::CycleToRTMapping;
-    use timsquery::models::tolerance::RtTolerance;
+    use timsquery::models::tolerance::{
+        MobilityTolerance,
+        RtTolerance,
+    };
     use timsquery::models::{
         Array2D,
         MzMajorIntensityArray,
     };
     use timsquery::{
         IonLimits,
+        ResolvedMobility,
         ResolvedRt,
         RtSelection,
     };
@@ -471,7 +475,7 @@ pub(crate) mod tests {
             expected_intensities: ExpectedIntensities::try_from_pairs([(0_u8, 1.0)], [(0, 1.0)])
                 .unwrap(),
             chromatograms: ChromatogramCollector {
-                mobility_ook0: 1.0,
+                mobility: ResolvedMobility::resolve(1.0, &MobilityTolerance::Unrestricted),
                 rt: window,
                 precursor_mono_mz: 500.0,
                 precursor_charge: 2,

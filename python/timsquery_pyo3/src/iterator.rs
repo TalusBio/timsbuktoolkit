@@ -9,7 +9,7 @@ use timsquery::{
     Tolerance,
 };
 
-use crate::index::resolve_query_rt;
+use crate::index::resolve_query;
 use crate::numpy_utils::array2d_to_numpy;
 use crate::target::PyTarget;
 use crate::tolerance::PyTolerance;
@@ -156,15 +156,12 @@ impl PyChromatogramIterator {
                         }
                     };
 
-                    let resolved_rt = resolve_query_rt(&tol, target.rt_seconds(), &self.handle)?;
+                    let query = resolve_query(target, &tol, &self.handle)?;
 
-                    let collector = ChromatogramCollector::<usize, f32>::new(
-                        &timsquery::ExtractionQuery::new(target, resolved_rt),
-                        ref_rt,
-                    )
-                    .map_err(|e| {
-                        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:?}"))
-                    })?;
+                    let collector = ChromatogramCollector::<usize, f32>::new(&query, ref_rt)
+                        .map_err(|e| {
+                            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e:?}"))
+                        })?;
                     collectors.push(collector);
                     source_ids.push(target.id().to_owned_id());
                     self.chunk_tolerances.push(tol.peak_tolerance());

@@ -384,17 +384,10 @@ fn write_feature_stats_sidecar(
 
     write_tsv(
         &parquet_path.with_file_name(FEATURE_STATS_TSV),
-        "name\tmean\tmissing\tfold",
+        "name\tmean\tmissing",
         |buf| {
-            for fold in stats.iter() {
-                for fs in fold.feature_stats.iter() {
-                    writeln!(
-                        buf,
-                        "{}\t{}\t{}\t{}",
-                        fs.name, fs.mean, fs.nan_ratio, fold.fold
-                    )
-                    .unwrap();
-                }
+            for fs in &stats.features {
+                writeln!(buf, "{}\t{}\t{}", fs.name, fs.mean, fs.nan_ratio).unwrap();
             }
         },
         "feature stats",
@@ -404,7 +397,7 @@ fn write_feature_stats_sidecar(
         &parquet_path.with_file_name(FEATURE_IMPORTANCE_TSV),
         "name\tgain\tfold",
         |buf| {
-            for fold in stats.iter() {
+            for fold in &stats.folds {
                 for (name, gain) in fold.feature_importance.iter() {
                     writeln!(buf, "{}\t{}\t{}", name, gain, fold.fold).unwrap();
                 }

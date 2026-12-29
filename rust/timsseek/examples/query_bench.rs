@@ -129,9 +129,12 @@ fn main() {
         let mut total_peaks = 0u64;
         for _ in 0..iters {
             for item in &items {
-                let mut agg = SpectralCollector::<IonAnnot, NoOpSink>::new(
-                    &timsquery::ExtractionQuery::new(item, rt),
-                );
+                let mut agg =
+                    SpectralCollector::<IonAnnot, NoOpSink>::new(&timsquery::ExtractionQuery::new(
+                        item,
+                        rt,
+                        timsquery::ResolvedMobility::from_library(item, &tolerance.mobility),
+                    ));
                 index.add_query(&mut agg, &tolerance.peak_tolerance());
                 for (_, s) in agg.iter_precursors() {
                     total_peaks += s.0 as u64;
@@ -158,9 +161,12 @@ fn main() {
         let mut total_intensity = 0.0f64;
         for _ in 0..iters {
             for item in &items {
-                let mut agg = PointIntensityAggregator::<IonAnnot>::new(
-                    &timsquery::ExtractionQuery::new(item, rt),
-                );
+                let mut agg =
+                    PointIntensityAggregator::<IonAnnot>::new(&timsquery::ExtractionQuery::new(
+                        item,
+                        rt,
+                        timsquery::ResolvedMobility::from_library(item, &tolerance.mobility),
+                    ));
                 index.add_query(&mut agg, &tolerance.peak_tolerance());
                 total_intensity += agg.intensity;
             }
@@ -182,7 +188,11 @@ fn main() {
         for _ in 0..iters {
             for item in &items {
                 let Ok(mut agg) = ChromatogramCollector::<IonAnnot, f32>::new(
-                    &timsquery::ExtractionQuery::new(item, rt),
+                    &timsquery::ExtractionQuery::new(
+                        item,
+                        rt,
+                        timsquery::ResolvedMobility::from_library(item, &tolerance.mobility),
+                    ),
                     cycle_mapping,
                 ) else {
                     continue;

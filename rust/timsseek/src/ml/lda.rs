@@ -9,8 +9,8 @@
 //! column mean, i.e. 0 post-standardization -- LDA cannot take missing natively.
 
 use crate::ml::cv::{
-    FoldDataset,
     FoldModel,
+    RawRows,
 };
 use crate::utils::math::solve_gauss;
 use crate::utils::maybe_par::chunked_fold_reduce;
@@ -301,7 +301,7 @@ impl std::error::Error for LdaError {}
 /// scored rows once. Neither path retains a row matrix or touches a row outside
 /// the index slice it was handed, so leak-freedom is entirely the caller's
 /// partition and never this impl's.
-impl FoldModel for LdaModel {
+impl<D: RawRows> FoldModel<D> for LdaModel {
     type Config = LdaConfig;
     type Error = LdaError;
 
@@ -315,7 +315,7 @@ impl FoldModel for LdaModel {
     /// deterministic linear solve with no initialization to seed, so the fold's
     /// identity would have nothing to change. Two folds differ because they are
     /// fitted on different rows, and a rerun of one is bit-identical.
-    fn fit<D: FoldDataset>(
+    fn fit(
         cfg: &LdaConfig,
         data: &D,
         fold: usize,
@@ -334,7 +334,7 @@ impl FoldModel for LdaModel {
         .ok_or(LdaError::SingularOrEmptyClass)
     }
 
-    fn predict<D: FoldDataset>(&self, data: &D, rows: &[usize]) -> Result<Vec<f64>, LdaError> {
+    fn predict(&self, data: &D, rows: &[usize]) -> Result<Vec<f64>, LdaError> {
         let mut row = vec![0.0f64; self.ncols];
         Ok(rows
             .iter()

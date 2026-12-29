@@ -109,10 +109,10 @@ impl MzMobilityOffsets {
         let mut ms2 = TopNArray::new();
 
         // Guard the percent-error divide: a zero/absent reference mobility
-        // (no-IM library, or an mzML sentinel) would yield `inf`, which slips
+        // (no-IM library, or a 0 or -1 placeholder) would yield `inf`, which slips
         // past the `is_nan()`-only accumulator guards in `MeanErrors::of`. NaN is the correct "no information" sentinel.
         let ref_mob_f32 = ref_mobility as f32;
-        let ref_mob_valid = ref_mob_f32.is_finite() && ref_mob_f32 != 0.0;
+        let ref_mob_valid = ref_mob_f32.is_finite() && ref_mob_f32 > 0.0;
 
         for ((key, ref_mz), val) in item.iter_precursors() {
             if key < 0i8 {

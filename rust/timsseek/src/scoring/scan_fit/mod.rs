@@ -266,8 +266,9 @@ impl ScanFitRun<'_> {
         let apex_cycle = global_apex(offset, local);
         assert!(apex_cycle < self.n_cycles);
         let mobility = if self.windows.mobility {
-            let (center, peak) = self.mobility.primary(&self.tolerance, query);
-            peak.mobility_range_f16(center)
+            self.mobility
+                .primary(query)
+                .window_f16()
                 .map(|range| [range.start().to_f32(), range.end().to_f32()])
                 .unwrap_or([f32::NEG_INFINITY, f32::INFINITY])
         } else {
@@ -1077,8 +1078,7 @@ mod tests {
         let run = scorer.prepare_scan_fit(&bounds).unwrap();
         let context = run.context(&query, flat, 0, 0, 1.).unwrap();
         assert_eq!(context.group, 1);
-        let (center, peak) = bounds.primary_peak(&query);
-        let range = peak.mobility_range_f16(center).unwrap();
+        let range = bounds.primary_mobility(&query).window_f16().unwrap();
         assert_eq!(
             context.mobility,
             [range.start().to_f32(), range.end().to_f32()]
