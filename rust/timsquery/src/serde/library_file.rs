@@ -738,7 +738,9 @@ mod tests {
                     match cell {
                         Some(cell) if row > 0 => cells[column] = cell,
                         Some(_) => {}
-                        None => drop(cells.remove(column)),
+                        None => {
+                            cells.remove(column);
+                        }
                     }
                     cells.join("\t") + "\n"
                 });

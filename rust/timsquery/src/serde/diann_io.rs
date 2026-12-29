@@ -770,7 +770,7 @@ struct BatchColumns<'a> {
     stripped_sequences: StringColumn<'a>,
     precursor_charges: IntColumn<'a>,
     rts: FloatColumn<'a>,
-    /// Not every library has the column.
+    /// `None` without the column, or when it is all null.
     ims: Option<FloatColumn<'a>>,
     precursor_mzs: FloatColumn<'a>,
     product_mzs: FloatColumn<'a>,
@@ -793,6 +793,7 @@ impl<'a> BatchColumns<'a> {
             rts: FloatColumn::of(batch, "RT")?,
             ims: batch
                 .column_by_name("IM")
+                .filter(|column| !column.data_type().is_null())
                 .map(|_| FloatColumn::of(batch, "IM"))
                 .transpose()?,
             precursor_mzs: FloatColumn::of(batch, "Precursor.Mz")?,
