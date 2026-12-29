@@ -96,25 +96,17 @@ impl MobilityFit {
     }
 
     /// Where `query` is searched: around the model's prediction where it has one,
-    /// else around the library's mobility.
+    /// else around the library's mobility, and everywhere when it has none.
     pub(crate) fn primary(&self, query: &impl timsquery::Target) -> ResolvedMobility {
-        let library_mobility = query.mobility_ook0();
         let predicted = match self {
-            Self::MzAndCharge { model, window: _ }
-                if library_mobility.is_finite() && library_mobility > 0. =>
-            {
+            Self::MzAndCharge { model, window: _ } => {
                 model.window(query.mono_precursor_mz(), query.precursor_charge())
             }
-            Self::MzAndCharge {
-                model: _,
-                window: _,
-            }
-            | Self::RunWide { window: _ }
-            | Self::Configured { window: _ } => None,
+            Self::RunWide { window: _ } | Self::Configured { window: _ } => None,
         };
         match predicted {
             Some((center, half)) => {
-                ResolvedMobility::resolve(center, &MobilityTolerance::Absolute((half, half)))
+                ResolvedMobility::resolve(Some(center), &MobilityTolerance::Absolute((half, half)))
             }
             None => ResolvedMobility::from_library(query, self.window()),
         }

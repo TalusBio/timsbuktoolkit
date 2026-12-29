@@ -341,7 +341,7 @@ pub fn build(params: &SimParams) -> SimData {
     };
     let chromatograms = ChromatogramCollector::<String, f32> {
         mobility: timsquery::ResolvedMobility::resolve(
-            1.0,
+            Some(1.0),
             &timsquery::models::tolerance::MobilityTolerance::Unrestricted,
         ),
         rt: timsquery::ResolvedRt::resolve(

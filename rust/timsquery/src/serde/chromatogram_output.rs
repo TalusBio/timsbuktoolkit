@@ -21,7 +21,7 @@ type UnzippedFragmentTraces = ((Vec<f64>, Vec<Vec<f32>>), Vec<String>);
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChromatogramOutput {
     pub id: crate::models::OwnedSourceId,
-    pub mobility_ook0: f32,
+    pub mobility_ook0: Option<f32>,
     pub rt_seconds: f32,
     pub precursor_mzs: Vec<f64>,
     pub fragment_mzs: Vec<f64>,

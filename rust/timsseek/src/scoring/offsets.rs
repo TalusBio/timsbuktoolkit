@@ -31,7 +31,7 @@ pub struct MzMobilityOffsets {
     pub(crate) ms2: TopNArray<FRAGMENT_TOP_N, ObsIonWithError>,
 
     /// Reference mobility used for error calculation.
-    pub(crate) ref_mobility: f64,
+    pub(crate) ref_mobility: Option<f32>,
 }
 
 /// Intensity-weighted mean errors over an MS level's ions; `None` where no ion
@@ -103,16 +103,19 @@ impl Default for ObsIonWithError {
 impl MzMobilityOffsets {
     pub fn new(
         item: &SpectralCollector<IonAnnot, MzMobilityStatsCollector>,
-        ref_mobility: f64,
+        ref_mobility: Option<f32>,
     ) -> Self {
         let mut ms1 = TopNArray::new();
         let mut ms2 = TopNArray::new();
 
-        // Guard the percent-error divide: a zero/absent reference mobility
-        // (no-IM library, or a 0 or -1 placeholder) would yield `inf`, which slips
-        // past the `is_nan()`-only accumulator guards in `MeanErrors::of`. NaN is the correct "no information" sentinel.
-        let ref_mob_f32 = ref_mobility as f32;
-        let ref_mob_valid = ref_mob_f32.is_finite() && ref_mob_f32 > 0.0;
+        // NaN without a reference or a measurement.
+        let mobility_error_pct = |ions: &MzMobilityStatsCollector| match ref_mobility {
+            Some(ook0) => {
+                let observed = ions.mean_mobility().unwrap_or(f64::NAN);
+                (observed - f64::from(ook0)) as f32 / ook0 * 1e2
+            }
+            None => f32::NAN,
+        };
 
         for ((key, ref_mz), val) in item.iter_precursors() {
             if key < 0i8 {
@@ -122,18 +125,10 @@ impl MzMobilityOffsets {
             let mz_error_ppm = (val.mean_mz().unwrap_or(f64::NAN) - ref_mz) as f32;
             // Convert to PPM
             let mz_error_ppm = mz_error_ppm / (ref_mz as f32) * 1e6;
-            let mobility_error_pct =
-                (val.mean_mobility().unwrap_or(f64::NAN) - ref_mobility) as f32;
-            // Convert to percentage
-            let mobility_error_pct = if ref_mob_valid {
-                mobility_error_pct / ref_mob_f32 * 1e2
-            } else {
-                f32::NAN
-            };
             ms1.push(ObsIonWithError {
                 intensity,
                 mz_error_ppm,
-                mobility_error_pct,
+                mobility_error_pct: mobility_error_pct(val),
             });
         }
 
@@ -141,17 +136,10 @@ impl MzMobilityOffsets {
             let intensity = val.weight();
             let mz_error_ppm = (val.mean_mz().unwrap_or(f64::NAN) - ref_mz) as f32;
             let mz_error_ppm = mz_error_ppm / (*ref_mz as f32) * 1e6;
-            let mobility_error_pct =
-                (val.mean_mobility().unwrap_or(f64::NAN) - ref_mobility) as f32;
-            let mobility_error_pct = if ref_mob_valid {
-                mobility_error_pct / ref_mob_f32 * 1e2
-            } else {
-                f32::NAN
-            };
             ms2.push(ObsIonWithError {
                 intensity,
                 mz_error_ppm,
-                mobility_error_pct,
+                mobility_error_pct: mobility_error_pct(val),
             });
         }
 
@@ -215,7 +203,7 @@ impl MzMobilityOffsets {
     pub fn avg_delta_mobs(&self) -> (MzMobilityStatsCollector, MzMobilityStatsCollector) {
         let mut ms1 = MzMobilityStatsCollector::default();
         let mut ms2 = MzMobilityStatsCollector::default();
-        let pct_to_abs = self.ref_mobility / 100.0;
+        let pct_to_abs = self.ref_mobility.map_or(f64::NAN, f64::from) / 100.0;
 
         for v in self
             .ms2

@@ -24,12 +24,6 @@ use timscentroid::rt_mapping::RTIndex;
 pub trait HasQueryData<FH: KeyLike> {
     fn precursor_mono_mz(&self) -> f64;
     fn mobility(&self) -> crate::ResolvedMobility;
-    /// The kind of mobility axis the LIBRARY entry carries. Defaults to `Ook0`
-    /// (current behavior); the speclib layer overrides this once absent-vs-zero
-    /// detection lands, feeding the combined run&&library mobility gate.
-    fn mobility_kind(&self) -> timscentroid::MobilityKind {
-        timscentroid::MobilityKind::Ook0
-    }
     fn rt(&self) -> crate::ResolvedRt;
     fn iter_precursors(&self) -> impl Iterator<Item = (i8, f64)> + '_;
     /// Borrowed label + copied mz. Named `iter_fragments` (not `_refs`)

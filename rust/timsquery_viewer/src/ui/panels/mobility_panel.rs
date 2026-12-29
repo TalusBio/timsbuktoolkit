@@ -77,11 +77,13 @@ impl MobilityPanel {
             );
 
             // Reference mobility -- thin dashed
-            plot_ui.hline(
-                HLine::new("ref mobility", data.ref_mobility)
-                    .color(Color32::from_rgb(255, 60, 60))
-                    .style(egui_plot::LineStyle::dashed_loose()),
-            );
+            if let Some(ook0) = data.ref_mobility {
+                plot_ui.hline(
+                    HLine::new("ref mobility", f64::from(ook0))
+                        .color(Color32::from_rgb(255, 60, 60))
+                        .style(egui_plot::LineStyle::dashed_loose()),
+                );
+            }
 
             for ion in &data.ions {
                 let frac = if max_intensity > 0.0 {

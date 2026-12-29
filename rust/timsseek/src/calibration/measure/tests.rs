@@ -130,7 +130,7 @@ fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
         builder.push_row(Row {
             precursor_mz: 500.0,
             charge: 2,
-            mobility: 1.0,
+            mobility: Some(1.0),
             rt: Some(timsquery::RtCoordinate::seconds(10.0)),
             frags: &[(ion, mz)],
             ..Default::default()
@@ -273,7 +273,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         builder.push_row(Row {
             precursor_mz: 500.0,
             charge: 2,
-            mobility: 1.0,
+            mobility: Some(1.0),
             rt: library_rt.map(timsquery::RtCoordinate::seconds),
             frags: &fragments,
             ..Default::default()
@@ -386,6 +386,71 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 1 + usize::from(has_mobility)
             );
         }
+    }
+}
+
+/// The run has mobility and the library has none: the calibrants show where the
+/// peptides are, so scoring does not search every mobility.
+#[test]
+fn a_library_without_mobility_is_searched_where_the_calibrants_were_seen() {
+    use crate::traits::MappableRTCycles;
+    use timsquery::models::tolerance::MobilityTolerance;
+    use timsquery::models::{
+        Row,
+        TargetCapabilities,
+        TargetColumnsBuilder,
+    };
+
+    let fragments = ["y3", "y4", "y5"].map(|label| (IonAnnot::try_from(label).unwrap(), 300.0));
+    let mut builder = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+    for i in 0..80 {
+        builder.push_row(Row {
+            precursor_mz: 400.0 + 5.0 * f64::from(i),
+            charge: 2 + (i % 2) as u8,
+            frags: &fragments,
+            ..Default::default()
+        });
+    }
+    let library = ReferenceLibrary::try_from(timsquery::serde::TargetTable::Mzpaf {
+        geom: builder
+            .seal(timsquery::models::capabilities::DecoyPolicy::Never)
+            .unwrap(),
+        frag_intens: Some(vec![1.0; 240]),
+    })
+    .unwrap();
+    let index = TestIndex {
+        rt: timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 30_000, 60_000]),
+        queries: Default::default(),
+        mobility_kind: timscentroid::MobilityKind::Ook0,
+        fragment_trace: None,
+    };
+    let searched = timsquery::Tolerance {
+        mobility: MobilityTolerance::Pct((5.0, 5.0)),
+        ..Default::default()
+    };
+    let calibrants = Calibrants {
+        picks: library
+            .geometry()
+            .flats()
+            .map(|flat| CalibrantPick {
+                flat,
+                library_rt: LibraryRT(f32::NAN),
+                apex_rt: ObservedRTSeconds(30.0),
+                rank: crate::scoring::RankScore::for_tests(20.0),
+                linked_rt: None,
+            })
+            .collect(),
+        fit: Err(NoCurve::NoFit),
+        timings: PrescoreTimings::default(),
+    };
+    let config = CalibrationConfig::default();
+    let calibration = measure_calibrants(&index, &library, &calibrants, &searched, &config);
+    let scoring = calibration.scoring(&searched, index.ms1_cycle_mapping());
+    for query in library.iter() {
+        let mobility = scoring.bounds().primary_mobility(&query);
+        // `TestIndex` puts every peak at 1.01.
+        assert!((mobility.expected().unwrap() - 1.01).abs() < 1e-3);
+        assert!(mobility.window().to_option().is_some());
     }
 }
 

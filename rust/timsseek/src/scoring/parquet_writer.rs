@@ -397,7 +397,7 @@ mod tests {
                 precursor_mz: 900.4,
                 charge: 2,
                 rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-                mobility: 1.0,
+                mobility: Some(1.0),
                 frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
                 analyte: timsquery::chemistry::analyte::Analyte::from_sequence(seq).as_input(),
                 id: id.map(Into::into),

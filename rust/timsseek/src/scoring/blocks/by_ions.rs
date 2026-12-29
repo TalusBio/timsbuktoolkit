@@ -540,7 +540,7 @@ mod tests {
             precursor_mz,
             charge,
             rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[(IonAnnot::try_from("y5").unwrap(), Y5)],
             analyte: timsquery::chemistry::analyte::Analyte::from_sequence(sequence).as_input(),
             ..Default::default()
@@ -589,7 +589,7 @@ mod tests {
         let peak = Tolerance::default().peak_tolerance();
         let run = ByIonRun::new(&index, library, &peak).expect("the index has MS2 peaks");
         let flat = library.geometry().flats().next().unwrap();
-        let anywhere = ResolvedMobility::resolve(f32::NAN, &Tolerance::default().mobility);
+        let anywhere = ResolvedMobility::resolve(None, &Tolerance::default().mobility);
         run.measure(&library.item_at(flat), APEX, anywhere)
     }
 

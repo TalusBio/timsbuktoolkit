@@ -645,7 +645,9 @@ impl<I: ScorerQueriable> Scorer<I> {
             row.scoring.by_ions = run.measure(
                 &library.item_at(at.flat),
                 at.cycle as usize,
-                bounds.refined_mobility(row.scoring.mobility.obs_mobility),
+                bounds.refined_mobility(
+                    Some(row.scoring.mobility.obs_mobility).filter(|ook0| ook0.is_finite()),
+                ),
             );
         });
     }
@@ -777,7 +779,7 @@ mod tests {
             precursor_mz: 900.4,
             charge: 2,
             rt: Some(timsquery::models::RtCoordinate::seconds(1.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[
                 (IonAnnot::try_from("y3").unwrap(), 300.0),
                 (IonAnnot::try_from("y8").unwrap(), 800.0),
@@ -960,7 +962,7 @@ mod tests {
             geom.push_row(Row {
                 precursor_mz,
                 charge: 2,
-                mobility: 1.0,
+                mobility: Some(1.0),
                 frags: &frags,
                 ..Default::default()
             });

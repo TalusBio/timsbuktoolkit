@@ -34,7 +34,8 @@ pub enum ElutionGroupInputError {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ElutionGroupInput<T: KeyLike> {
     pub id: u64,
-    pub mobility: f32,
+    #[serde(default)]
+    pub mobility: Option<f32>,
     pub rt_seconds: f32,
     #[serde(default = "legacy_rt_axis")]
     pub rt_axis: crate::RtAxis,
@@ -115,7 +116,7 @@ impl<T: KeyLike, U: TryInto<T> + KeyLike> TryFrom<ElutionGroupInput<U>> for Owne
     fn try_from(val: ElutionGroupInput<U>) -> Result<Self, Self::Error> {
         let builder = OwnedTarget::builder()
             .id(val.id)
-            .mobility_ook0(val.mobility)
+            .maybe_mobility_ook0(val.mobility)
             .rt_value(val.rt_seconds)
             .rt_axis(val.rt_axis)
             .precursor(val.precursor, val.precursor_charge)

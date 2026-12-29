@@ -421,7 +421,11 @@ impl ElutionGroupData {
             );
         });
         table_row.col(|ui| {
-            add_col(ui, &format!("{:.4}", q.mobility_ook0()));
+            let mobility = q.mobility_ook0();
+            add_col(
+                ui,
+                &mobility.map_or("-".into(), |ook0| format!("{ook0:.4}")),
+            );
         });
         table_row.col(|ui| {
             add_col(ui, &format!("{:.4}", q.mono_precursor_mz()));
@@ -459,7 +463,7 @@ mod tests {
             precursor_mz: 600.0,
             charge: 1,
             rt: Some(timsquery::models::RtCoordinate::seconds(10.0)),
-            mobility: 1.0,
+            mobility: Some(1.0),
             frags: &[
                 (IonAnnot::try_from("y3").unwrap(), 300.0),
                 (IonAnnot::try_from("y5").unwrap(), 500.0),

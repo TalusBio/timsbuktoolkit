@@ -160,7 +160,7 @@ pub struct DecoyGroups {
 ///     precursor_mz: 900.4,
 ///     charge: 2,
 ///     rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-///     mobility: 0.8,
+///     mobility: Some(0.8),
 ///     frags: &frags,
 ///     analyte: Default::default(),
 ///     ..Default::default()
@@ -171,7 +171,7 @@ pub struct Row<'a, L: KeyLike> {
     pub precursor_mz: f64,
     pub charge: u8,
     pub rt: Option<crate::models::RtCoordinate<'a>>,
-    pub mobility: f32,
+    pub mobility: Option<f32>,
     pub frags: &'a [(L, f64)],
     pub analyte: AnalyteInput<'a>,
     pub entry_name: Option<&'a str>,
@@ -204,7 +204,7 @@ impl<L: KeyLike> Default for Row<'_, L> {
             precursor_mz: 0.0,
             charge: 0,
             rt: None,
-            mobility: 0.0,
+            mobility: None,
             frags: &[],
             analyte: AnalyteInput::default(),
             entry_name: None,
@@ -246,6 +246,8 @@ pub struct TargetColumns<L: KeyLike> {
     pub(crate) rt_values: Vec<f32>,
     pub(crate) rt_axis: crate::models::RtAxis,
     pub(crate) rt_error: Option<String>,
+    /// NaN without one: half the size of an `Option`. Read it through
+    /// [`Self::mobility`].
     pub(crate) mobility: Vec<f32>,
     // per-row decoy flag (len = n_rows)
     pub(crate) is_decoy: Vec<bool>,
@@ -465,7 +467,11 @@ impl<L: KeyLike> TargetColumns<L> {
             self.scope.cover_rt(rt.value.0);
         }
         self.rt_values.push(rt.map_or(0.0, |r| r.value.0));
-        self.mobility.push(mobility);
+        self.mobility.push(
+            mobility
+                .and_then(crate::models::target::measured_mobility)
+                .unwrap_or(f32::NAN),
+        );
         self.pending_ids.push(id);
         self.pending_groups.push(decoy_group);
         for (lab, mz) in frags {
@@ -681,8 +687,9 @@ impl<L: KeyLike> TargetColumns<L> {
         self.rt(tgt).map(|r| r.value)
     }
 
-    pub fn mobility(&self, tgt: RowIdx) -> f32 {
-        self.mobility[tgt.get()]
+    pub fn mobility(&self, tgt: RowIdx) -> Option<f32> {
+        let ook0 = self.mobility[tgt.get()];
+        (!ook0.is_nan()).then_some(ook0)
     }
 
     pub fn is_decoy(&self, tgt: RowIdx) -> bool {
@@ -1097,7 +1104,7 @@ mod tests {
                 precursor_mz: 500.0,
                 charge: spec.charge,
                 rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-                mobility: 0.8,
+                mobility: Some(0.8),
                 frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
                 analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
                 is_decoy: spec.is_decoy,
@@ -1193,7 +1200,7 @@ mod tests {
                 precursor_mz: 500.0,
                 charge: 2,
                 rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-                mobility: 0.8,
+                mobility: Some(0.8),
                 frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
                 analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
                 is_decoy,
@@ -1248,7 +1255,7 @@ mod tests {
             precursor_mz: 500.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 0.8,
+            mobility: Some(0.8),
             frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
             analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
             ..Default::default()
@@ -1271,7 +1278,7 @@ mod tests {
             precursor_mz: 500.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 0.8,
+            mobility: Some(0.8),
             frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
             analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
             ..Default::default()
@@ -1280,7 +1287,7 @@ mod tests {
             precursor_mz: 510.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 0.8,
+            mobility: Some(0.8),
             frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
             analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
             is_decoy: true,
@@ -1304,7 +1311,7 @@ mod tests {
             precursor_mz: 500.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 0.8,
+            mobility: Some(0.8),
             frags: &[
                 (IonAnnot::try_from("y3").unwrap(), 300.0),
                 (IonAnnot::try_from("y4").unwrap(), 400.0),
@@ -1316,7 +1323,7 @@ mod tests {
             precursor_mz: 600.0,
             charge: 3,
             rt: Some(crate::models::RtCoordinate::seconds(2.0)),
-            mobility: 0.9,
+            mobility: Some(0.9),
             frags: &[
                 (IonAnnot::try_from("y2").unwrap(), 200.0),
                 (IonAnnot::try_from("y5").unwrap(), 500.0),
@@ -1355,7 +1362,7 @@ mod tests {
             precursor_mz: 500.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 0.8,
+            mobility: Some(0.8),
             frags: &[(Arc::<str>::from("frag_a"), 300.0)],
             analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
             ..Default::default()
@@ -1364,7 +1371,7 @@ mod tests {
             precursor_mz: 600.0,
             charge: 2,
             rt: Some(crate::models::RtCoordinate::seconds(1.0)),
-            mobility: 0.8,
+            mobility: Some(0.8),
             frags: &[(Arc::<str>::from("frag_b"), 400.0)],
             analyte: crate::chemistry::analyte::Analyte::from_sequence("TIDE").as_input(),
             is_decoy: true,

@@ -791,7 +791,7 @@ mod tests {
             builder.push_row(Row {
                 precursor_mz: 500.0,
                 charge: 2,
-                mobility,
+                mobility: Some(mobility),
                 frags: &fragments,
                 ..Default::default()
             });
@@ -1115,7 +1115,7 @@ mod tests {
             builder.push_row(Row {
                 precursor_mz,
                 charge: 2,
-                mobility: 1.0,
+                mobility: Some(1.0),
                 frags,
                 ..Default::default()
             });

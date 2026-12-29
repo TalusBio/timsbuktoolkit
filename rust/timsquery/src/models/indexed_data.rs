@@ -135,34 +135,6 @@ pub fn isolated_mobility(
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
-/// Whether the mobility axis may be used to filter peaks for this query.
-///
-/// The combined gate: mobility is only searchable when BOTH the run index and
-/// the library carry a TIMS 1/K0 axis. If either side is `Absent`/`Unsupported`
-/// the axis is unrestricted -- this is what prevents the H2 trap where a TIMS run
-/// against a no-IM library would filter the 1/K0 window around a library sentinel
-/// and silently return zero IDs.
-///
-/// The asymmetric case (exactly one side `Ook0`) is the dangerous one, so it
-/// fires a loud one-time warning; two non-`Ook0` sides is the expected mzML path
-/// and stays quiet.
-fn im_axis_filterable(run: &MobilityKind, lib: &MobilityKind) -> bool {
-    match (run.is_filterable(), lib.is_filterable()) {
-        (true, true) => true,
-        (true, false) | (false, true) => {
-            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-            WARN_ONCE.call_once(|| {
-                eprintln!(
-                    "WARNING: mobility-axis mismatch between run ({run:?}) and library ({lib:?}); \
-                     unrestricting the mobility filter for all such queries."
-                );
-            });
-            false
-        }
-        (false, false) => false,
-    }
-}
-
 /// Compute query ranges from query data + tolerance.
 fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
     query: &Q,
@@ -170,7 +142,7 @@ fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
     run_mobility: &MobilityKind,
     rt_ms_to_cycle: F,
 ) -> QueryRanges<impl Iterator<Item = TupleRange<f32>> + Clone + use<FH, Q, F>> {
-    let im_range = if im_axis_filterable(run_mobility, &query.mobility_kind()) {
+    let im_range = if run_mobility.is_filterable() {
         query.mobility().window_f16()
     } else {
         Unrestricted
@@ -573,49 +545,10 @@ fn ms1_to_ms2_cycle_range(
 
 #[cfg(test)]
 mod mobility_gate_tests {
-    use super::im_axis_filterable;
     use timscentroid::MobilityKind;
 
     #[test]
-    fn both_ook0_is_filterable() {
-        assert!(im_axis_filterable(&MobilityKind::Ook0, &MobilityKind::Ook0));
-    }
-
-    #[test]
-    fn absent_run_unrestricts() {
-        assert!(!im_axis_filterable(
-            &MobilityKind::Absent,
-            &MobilityKind::Ook0
-        ));
-    }
-
-    #[test]
-    fn absent_lib_unrestricts() {
-        // The H2 trap: a TIMS run against a no-IM library must NOT filter.
-        assert!(!im_axis_filterable(
-            &MobilityKind::Ook0,
-            &MobilityKind::Absent
-        ));
-    }
-
-    #[test]
-    fn both_absent_unrestricts() {
-        assert!(!im_axis_filterable(
-            &MobilityKind::Absent,
-            &MobilityKind::Absent
-        ));
-    }
-
-    #[test]
-    fn unsupported_run_unrestricts() {
-        assert!(!im_axis_filterable(
-            &MobilityKind::Unsupported("FAIMS".into()),
-            &MobilityKind::Ook0
-        ));
-    }
-
-    #[test]
-    fn ctor_unrestricts_im_range_for_non_ook0_run() {
+    fn only_a_run_with_mobility_filters_on_it() {
         use crate::PeakTolerance;
         use crate::models::aggregators::PointIntensityAggregator;
         use crate::models::indexed_data::query_ranges;
@@ -653,13 +586,16 @@ mod mobility_gate_tests {
         ));
         let tol = PeakTolerance::default();
 
-        // Ook0 run against the default Ook0 library => mobility filter is applied.
         let r = query_ranges(&agg, &tol, &MobilityKind::Ook0, |_| MS1CycleIndex::new(0));
         assert!(matches!(r.im_range, OptionallyRestricted::Restricted(_)));
 
-        // Absent run => the combined gate unrestricts the mobility filter.
-        let r = query_ranges(&agg, &tol, &MobilityKind::Absent, |_| MS1CycleIndex::new(0));
-        assert!(matches!(r.im_range, OptionallyRestricted::Unrestricted));
+        for run in [
+            MobilityKind::Absent,
+            MobilityKind::Unsupported("FAIMS".into()),
+        ] {
+            let r = query_ranges(&agg, &tol, &run, |_| MS1CycleIndex::new(0));
+            assert!(matches!(r.im_range, OptionallyRestricted::Unrestricted));
+        }
     }
     #[test]
     fn index_uses_resolved_bounds_even_when_source_seconds_differ() {

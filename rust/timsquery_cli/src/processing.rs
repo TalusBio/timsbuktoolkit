@@ -43,7 +43,7 @@ use tracing::{
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SpectrumOutput {
     id: timsquery::models::OwnedSourceId,
-    mobility_ook0: f32,
+    mobility_ook0: Option<f32>,
     rt_seconds: f32,
     precursor_mz: f64,
     precursor_charge: i8,

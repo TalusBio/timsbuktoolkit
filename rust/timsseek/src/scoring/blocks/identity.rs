@@ -49,7 +49,7 @@ impl Identity {
             group: handles.group,
             precursor_mz: query.mono_precursor_mz(),
             precursor_charge: query.precursor_charge(),
-            precursor_mobility: query.mobility_ook0(),
+            precursor_mobility: query.mobility_ook0().unwrap_or(f32::NAN),
             is_target: query.is_target(),
         }
     }

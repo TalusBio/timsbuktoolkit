@@ -364,7 +364,7 @@ impl ArenaRows {
                     &row.rt_axis
                 },
             }),
-            mobility: row.mobility,
+            mobility: Some(row.mobility),
             frags: &row.frags,
             analyte: row.analyte.as_input(),
             entry_name: Some(&row.id),
@@ -1102,7 +1102,7 @@ mod tests {
                 from_file.library_rt(mirror).map(|rt| rt.0).unwrap(),
             );
             assert!(
-                (sunk.mobility(row) - from_file.mobility(mirror)).abs() < 1e-6,
+                (sunk.mobility(row).unwrap() - from_file.mobility(mirror).unwrap()).abs() < 1e-6,
                 "mobility of {id}",
             );
 

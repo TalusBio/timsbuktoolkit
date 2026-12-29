@@ -475,7 +475,7 @@ pub(crate) mod tests {
             expected_intensities: ExpectedIntensities::try_from_pairs([(0_u8, 1.0)], [(0, 1.0)])
                 .unwrap(),
             chromatograms: ChromatogramCollector {
-                mobility: ResolvedMobility::resolve(1.0, &MobilityTolerance::Unrestricted),
+                mobility: ResolvedMobility::resolve(Some(1.0), &MobilityTolerance::Unrestricted),
                 rt: window,
                 precursor_mono_mz: 500.0,
                 precursor_charge: 2,

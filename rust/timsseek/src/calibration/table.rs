@@ -56,10 +56,6 @@ impl CalibrantTable {
                 error.abs() <= window.half_width_seconds
             }
         };
-        let library_mobility = |pick: &CalibrantPick| {
-            let mobility = library.item_at(pick.flat).mobility_ook0();
-            (mobility.is_finite() && mobility > 0.0).then_some(mobility)
-        };
         let rows = || picks.iter();
         let n = picks.len();
         Self {
@@ -70,7 +66,9 @@ impl CalibrantTable {
                 .map(|pick| library.item_at(pick.flat).precursor_charge())
                 .collect(),
             library_rt: rows().map(|pick| pick.linked_rt).collect(),
-            library_mobility: rows().map(library_mobility).collect(),
+            library_mobility: rows()
+                .map(|pick| library.item_at(pick.flat).mobility_ook0())
+                .collect(),
             apex_seconds: rows().map(|pick| pick.apex_rt.0).collect(),
             ms1_mz_error_ppm: vec![None; n],
             ms2_mz_error_ppm: vec![None; n],

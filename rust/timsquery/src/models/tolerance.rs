@@ -345,7 +345,7 @@ impl Tolerance {
     ///     .with_mobility_tolerance(MobilityTolerance::Absolute((0.05, 0.05)));
     ///
     /// // Verify mobility tolerance is applied
-    /// match ResolvedMobility::resolve(1.0, &tol.mobility).window() {
+    /// match ResolvedMobility::resolve(Some(1.0), &tol.mobility).window() {
     ///     OptionallyRestricted::Restricted(range) => {
     ///         assert_eq!(range.start(), 0.95);
     ///         assert_eq!(range.end(), 1.05);

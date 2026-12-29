@@ -521,7 +521,7 @@ struct SpectrumRow {
     id: String,
     entry_name: Option<String>,
     charge: u8,
-    mobility: f32,
+    mobility: Option<f32>,
     is_decoy: bool,
     declared_group: Option<DeclaredGroup>,
     analyte: crate::chemistry::analyte::Analyte,
@@ -858,10 +858,8 @@ fn normalized_rt_axis(header: HeaderView<'_>) -> RtAxis {
 /// `MS:1002815|inverse reduced ion mobility` first, because that is the axis a
 /// timsTOF search filters on. `MS:1002476|ion mobility drift time` is the
 /// drift-tube spelling both vendor exports happen to use.
-fn mobility(spectrum: &Spectrum) -> f32 {
-    let Some(scan) = spectrum.description.acquisition.scans.first() else {
-        return 0.0;
-    };
+fn mobility(spectrum: &Spectrum) -> Option<f32> {
+    let scan = spectrum.description.acquisition.scans.first()?;
     let read = |accession: u32| {
         scan.params
             .iter()
@@ -869,9 +867,7 @@ fn mobility(spectrum: &Spectrum) -> f32 {
             .find(|p| is_ms_term(p, accession))
             .and_then(|p| p.value.to_f32().ok())
     };
-    read(INVERSE_REDUCED_MOBILITY)
-        .or_else(|| read(ION_MOBILITY_DRIFT_TIME))
-        .unwrap_or(0.0)
+    read(INVERSE_REDUCED_MOBILITY).or_else(|| read(ION_MOBILITY_DRIFT_TIME))
 }
 
 /// Whether the library shipped this entry as a decoy.
@@ -1733,7 +1729,7 @@ mod tests {
         assert!((spectronaut.precursor_mz(first) - 405.763_44).abs() < 1e-3);
         assert_eq!(spectronaut.charge(first), 2);
         assert!(
-            (spectronaut.mobility(first) - 0.762_965_5).abs() < 1e-6,
+            (spectronaut.mobility(first).unwrap() - 0.762_965_5).abs() < 1e-6,
             "ion mobility drift time, the spelling both exports use"
         );
         assert!(
@@ -2010,7 +2006,7 @@ mod tests {
         assert_eq!(geom.charge(first), 2);
         assert!((geom.precursor_mz(first) - 543.301_11).abs() < 1e-4);
         assert!(
-            (geom.mobility(first) - 1.182_379_6).abs() < 1e-6,
+            (geom.mobility(first).unwrap() - 1.182_379_6).abs() < 1e-6,
             "the timsTOF mobility axis, which neither vendor export uses"
         );
         assert_eq!(

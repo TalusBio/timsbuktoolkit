@@ -18,8 +18,9 @@ use tinyvec::TinyVec;
 pub struct OwnedTarget<T: KeyLike> {
     #[builder(into)]
     id: crate::models::OwnedSourceId,
-    #[serde(alias = "mobility")]
-    mobility_ook0: f32,
+    /// `None` when the source has none, see [`measured_mobility`].
+    #[serde(default, alias = "mobility", deserialize_with = "deserialize_mobility")]
+    mobility_ook0: Option<f32>,
     #[serde(rename = "rt_seconds")]
     rt_value: f32,
     #[serde(default = "legacy_rt_axis")]
@@ -60,7 +61,8 @@ pub struct OwnedTarget<T: KeyLike> {
 
 impl<T: KeyLike + Default, S: owned_target_builder::IsComplete> OwnedTargetBuilder<T, S> {
     pub fn try_build(self) -> Result<OwnedTarget<T>, crate::errors::DataProcessingError> {
-        let candidate = self.try_build_internal();
+        let mut candidate = self.try_build_internal();
+        candidate.mobility_ook0 = candidate.mobility_ook0.and_then(measured_mobility);
         if candidate.fragment_labels.is_empty() | candidate.precursor_labels.is_empty() {
             return Err(crate::DataProcessingError::ExpectedNonEmptyData);
         }
@@ -95,7 +97,7 @@ impl<T: KeyLike + Default> OwnedTarget<T> {
     pub fn empty_like() -> Self {
         Self {
             id: crate::models::OwnedSourceId::placeholder(),
-            mobility_ook0: 0.0,
+            mobility_ook0: None,
             rt_value: 0.0,
             rt_axis: crate::models::RtAxis::Absent,
             precursor_mono_mz: 0.0,
@@ -178,7 +180,7 @@ impl<T: KeyLike> OwnedTarget<T> {
             .extend(src.iter_precursors().map(|(iso, _mz)| iso));
     }
 
-    pub fn mobility_ook0(&self) -> f32 {
+    pub fn mobility_ook0(&self) -> Option<f32> {
         self.mobility_ook0
     }
 
@@ -234,6 +236,17 @@ impl<T: KeyLike> OwnedTarget<T> {
             precursor_labels: self.precursor_labels.clone(),
         }
     }
+}
+
+/// Files write 0, a negative number or NaN where they have no mobility.
+pub(crate) fn measured_mobility(ook0: f32) -> Option<f32> {
+    (ook0.is_finite() && ook0 > 0.0).then_some(ook0)
+}
+
+fn deserialize_mobility<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f32>, D::Error> {
+    Ok(Option::deserialize(deserializer)?.and_then(measured_mobility))
 }
 
 pub(crate) fn legacy_rt_axis() -> crate::models::RtAxis {

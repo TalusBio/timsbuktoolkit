@@ -24,8 +24,8 @@ impl Mobility {
     pub fn compute(offsets: &MzMobilityOffsets) -> Self {
         let (ms1_err, ms2_err) = offsets.avg_delta_mobs();
         let cum_err = ms1_err + ms2_err;
-        let obs_mobility =
-            (offsets.ref_mobility + cum_err.mean_mobility().unwrap_or(f64::NAN)) as f32;
+        let obs_mobility = (offsets.ref_mobility.map_or(f64::NAN, f64::from)
+            + cum_err.mean_mobility().unwrap_or(f64::NAN)) as f32;
         let d_err = match (ms1_err.mean_mobility(), ms2_err.mean_mobility()) {
             (Ok(ms1_mob), Ok(ms2_mob)) => ms1_mob - ms2_mob,
             _ => f64::NAN,

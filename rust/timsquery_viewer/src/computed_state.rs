@@ -99,7 +99,7 @@ pub struct IonMobilityStats {
 #[derive(Debug, Clone)]
 pub struct MobilityData {
     pub ions: Vec<IonMobilityStats>,
-    pub ref_mobility: f64,
+    pub ref_mobility: Option<f32>,
     /// 1x tolerance window (for integration box overlay)
     pub mobility_range: (f64, f64),
     /// 2x tolerance window (the actual query range)
@@ -372,7 +372,7 @@ impl ComputedState {
             let user_msg = match &x {
                 DataProcessingError::ExpectedNonEmptyData { context: err_context } => {
                     tracing::warn!(
-                        "collector id={} rt={} mob={} prec_mz={}",
+                        "collector id={} rt={} mob={:?} prec_mz={}",
                         source_id,
                         context.chromatograms.rt.center().map_or(f32::NAN, |r| r.0),
                         context.chromatograms.mobility.expected(),
@@ -572,7 +572,7 @@ impl ComputedState {
             };
             (
                 result.elution_group.clone(),
-                result.output.mobility_ook0 as f64,
+                result.output.mobility_ook0,
                 rt_seconds as f32,
             )
         };

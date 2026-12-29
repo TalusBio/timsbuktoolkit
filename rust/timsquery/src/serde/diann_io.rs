@@ -1059,12 +1059,12 @@ AAAAAAALQAK\tAAAAAAALQAK\t478.7\t2\t11.0\t0.9\tP2\t0\t300.0\ty\t3\t1\tnoloss\t1.
         let mgrysgk = &elution_groups[1].0;
         assert_eq!(mgrysgk.fragment_count(), 5);
         assert!((mgrysgk.rt_seconds() - 3.78 * 60.).abs() < 0.01);
-        assert!((mgrysgk.mobility_ook0() - 0.7825).abs() < 0.001);
+        assert!((mgrysgk.mobility_ook0().unwrap() - 0.7825).abs() < 0.001);
 
         let hgdtgrr = &elution_groups[0].0;
         assert_eq!(hgdtgrr.fragment_count(), 4);
         assert!((hgdtgrr.rt_seconds() - 3.51 * 60.).abs() < 0.01);
-        assert!((hgdtgrr.mobility_ook0() - 0.7709).abs() < 0.001);
+        assert!((hgdtgrr.mobility_ook0().unwrap() - 0.7709).abs() < 0.001);
     }
 
     #[test]

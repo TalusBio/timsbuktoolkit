@@ -262,7 +262,7 @@ where
             tolerance,
         );
         samples.finish_calibrant();
-        let offsets = MzMobilityOffsets::new(&spectrum, f64::from(apex.mobility.expected()));
+        let offsets = MzMobilityOffsets::new(&spectrum, apex.mobility.expected());
         table.ms1_mz_error_ppm[row] = offsets.mean_ms1().mz_ppm;
         table.ms2_mz_error_ppm[row] = offsets.mean_ms2().mz_ppm;
     }
@@ -270,7 +270,8 @@ where
 }
 
 /// The mobility of the calibrants in `rows`, into `table`. Returns the MS1 errors
-/// relative to the library, in percent. Nothing without a mobility axis.
+/// relative to the library, in percent: none when it has no mobility. Nothing is
+/// read without a mobility axis.
 fn read_mobility<I>(
     index: &I,
     library: &ReferenceLibrary,
@@ -289,9 +290,7 @@ where
     let mut fragments = FragmentConsensus::new();
     let mut spectrum = ApexSpectrum::with_capacity(library.ion_limits());
     for &row in rows {
-        let Some(library_mobility) = table.library_mobility[row].map(f64::from) else {
-            continue;
-        };
+        let library_mobility = table.library_mobility[row];
         let apex = &apexes[row];
         let item = library.item_at(apex.flat);
         let query = ExtractionQuery::new(&item, apex.rt, apex.mobility);
@@ -307,8 +306,9 @@ where
             .mean_ms1()
             .mobility_pct;
         ms1_errors_pct.extend(ms1_error_pct);
-        table.ms1_mobility[row] =
-            ms1_error_pct.map(|pct| library_mobility * (1. + f64::from(pct) / 100.));
+        table.ms1_mobility[row] = ms1_error_pct
+            .zip(library_mobility)
+            .map(|(pct, library)| f64::from(library) * (1. + f64::from(pct) / 100.));
         // MS2 is measured independently of precursor visibility.
         table.ms2_mobility[row] = fragments.consensus(
             spectrum
