@@ -26,7 +26,7 @@ pub(in crate::calibration) struct TestIndex {
     pub(in crate::calibration) rt:
         timscentroid::rt_mapping::CycleToRTMapping<timscentroid::rt_mapping::MS1CycleIndex>,
     pub(in crate::calibration) queries: std::sync::Mutex<Vec<(f32, timsquery::PeakTolerance)>>,
-    pub(in crate::calibration) mobility_kind: timscentroid::MobilityKind,
+    pub(in crate::calibration) mobility_axis: timscentroid::MobilityAxis,
     /// Intensity by fragment m/z and global MS1 cycle. `None` adds nothing.
     pub(in crate::calibration) fragment_trace: Option<fn(f64, usize) -> f32>,
 }
@@ -38,8 +38,8 @@ impl crate::traits::MappableRTCycles for TestIndex {
         &self.rt
     }
 
-    fn mobility_kind(&self) -> &timscentroid::MobilityKind {
-        &self.mobility_kind
+    fn mobility_axis(&self) -> timscentroid::MobilityAxis {
+        self.mobility_axis
     }
 }
 impl timsquery::QueriableData<timsquery::ChromatogramCollector<IonAnnot, f32>> for TestIndex {
@@ -149,7 +149,7 @@ fn flat_and_spike_candidates() -> (ReferenceLibrary, Scorer<TestIndex>) {
                 (0..=20).map(|cycle| cycle * 1000).collect(),
             ),
             queries: Default::default(),
-            mobility_kind: timscentroid::MobilityKind::Absent,
+            mobility_axis: timscentroid::MobilityAxis::Absent,
             fragment_trace: Some(|mz, cycle| {
                 if mz < 325.0 {
                     return 100.0;
@@ -167,6 +167,7 @@ fn broad_bounds(scorer: &Scorer<TestIndex>) -> QueryBounds {
     use crate::traits::MappableRTCycles;
     QueryBounds::broad(
         &timsquery::Tolerance::default(),
+        scorer.index.mobility_axis(),
         scorer.index.ms1_cycle_mapping(),
     )
 }
@@ -257,16 +258,16 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         TargetCapabilities,
         TargetColumnsBuilder,
     };
-    for (library_rt, mobility_kind) in [
-        (None, timscentroid::MobilityKind::Ook0),
-        (Some(10.0), timscentroid::MobilityKind::Ook0),
-        (None, timscentroid::MobilityKind::Absent),
+    for (library_rt, mobility_axis) in [
+        (None, timscentroid::MobilityAxis::Ook0),
+        (Some(10.0), timscentroid::MobilityAxis::Ook0),
+        (None, timscentroid::MobilityAxis::Absent),
         (
             Some(10.0),
-            timscentroid::MobilityKind::Unsupported("FAIMS".into()),
+            timscentroid::MobilityAxis::Unread(timscentroid::UnreadAxis::FaimsVoltage),
         ),
     ] {
-        let has_mobility = mobility_kind.is_scoreable();
+        let has_mobility = mobility_axis == timscentroid::MobilityAxis::Ook0;
         let mut builder =
             TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
         let fragments = [(IonAnnot::try_from("y1").unwrap(), 300.0)];
@@ -295,7 +296,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             index: TestIndex {
                 rt: timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 30_000, 60_000]),
                 queries: Default::default(),
-                mobility_kind,
+                mobility_axis,
                 fragment_trace: None,
             },
             fragmented_range: timsquery::utils::TupleRange::try_new(100.0, 1000.0).unwrap(),
@@ -311,7 +312,11 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
         let config = CalibrationConfig::default();
         let broad = {
             use crate::traits::MappableRTCycles;
-            QueryBounds::broad(&configured, scorer.index.ms1_cycle_mapping())
+            QueryBounds::broad(
+                &configured,
+                scorer.index.mobility_axis(),
+                scorer.index.ms1_cycle_mapping(),
+            )
         };
         let identity = RtLink::identity();
         let inputs = CalibrantInputs {
@@ -326,7 +331,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             fit: Err(NoCurve::NoFit),
             timings: PrescoreTimings::default(),
         };
-        let measured = measure_calibrants(&scorer.index, &lib, &calibrants, &configured, &config);
+        let measured = measure_calibrants(&scorer.index, &lib, &calibrants, &broad, &config);
         assert_eq!(
             measured.rt.fit,
             RtFit::WholeRun {
@@ -357,11 +362,11 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 assert_eq!(left, 0.1);
                 assert!((right - 1.0).abs() < 0.01);
             }
-            MobilityFit::Configured { window } => {
+            MobilityFit::Absent => {
                 assert!(!has_mobility);
                 assert_eq!(table.ms1_mobility, [None]);
-                assert_eq!(window, MobilityTolerance::Unrestricted);
             }
+            MobilityFit::Configured { .. } => panic!("the calibrant's mobility was seen"),
             MobilityFit::MzAndCharge { .. } => panic!("one calibrant gives no model"),
         }
         let queries = scorer.index.queries.lock().unwrap();
@@ -421,7 +426,7 @@ fn a_library_without_mobility_is_searched_where_the_calibrants_were_seen() {
     let index = TestIndex {
         rt: timscentroid::rt_mapping::CycleToRTMapping::new(vec![0, 30_000, 60_000]),
         queries: Default::default(),
-        mobility_kind: timscentroid::MobilityKind::Ook0,
+        mobility_axis: timscentroid::MobilityAxis::Ook0,
         fragment_trace: None,
     };
     let searched = timsquery::Tolerance {
@@ -444,7 +449,8 @@ fn a_library_without_mobility_is_searched_where_the_calibrants_were_seen() {
         timings: PrescoreTimings::default(),
     };
     let config = CalibrationConfig::default();
-    let calibration = measure_calibrants(&index, &library, &calibrants, &searched, &config);
+    let broad = QueryBounds::broad(&searched, index.mobility_axis(), index.ms1_cycle_mapping());
+    let calibration = measure_calibrants(&index, &library, &calibrants, &broad, &config);
     let scoring = calibration.scoring(&searched, index.ms1_cycle_mapping());
     for query in library.iter() {
         let mobility = scoring.bounds().primary_mobility(&query);

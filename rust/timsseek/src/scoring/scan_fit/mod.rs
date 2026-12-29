@@ -232,7 +232,7 @@ impl<I: ScorerQueriable + Ms2WindowAccess> Scorer<I> {
         &self,
         query_bounds: &QueryBounds,
     ) -> Result<ScanFitRun<'_>, TimsSeekError> {
-        let windows = WindowMap::new(&self.index)?;
+        let windows = WindowMap::new(&self.index, query_bounds.mobility())?;
         let n_cycles = u32::try_from(self.index.ms1_cycle_mapping().len())
             .map_err(|_| bounds("too many MS1 cycles"))?;
         let n_groups = u32::try_from(windows.group_count()).expect("checked group count");
@@ -736,7 +736,8 @@ mod tests {
     use timscentroid::rt_mapping::CycleToRTMapping;
     use timscentroid::{
         IndexedTimstofPeaks,
-        MobilityKind,
+        MobilityAxis,
+        UnreadAxis,
     };
     use timsquery::models::{
         Row,
@@ -746,6 +747,13 @@ mod tests {
     use timsquery::serde::TargetTable;
 
     const ABS: MzTolerance = MzTolerance::Absolute((0.010, 0.010));
+
+    fn before_calibration(index: &IndexedTimstofPeaks) -> MobilityFit {
+        MobilityFit::before_calibration(
+            index.mobility_axis(),
+            &timsquery::Tolerance::default().mobility,
+        )
+    }
 
     fn peaks(
         values: &[(f32, f32, f32, u32)],
@@ -810,7 +818,7 @@ mod tests {
             QuadrupoleIsolationScheme,
             IndexedPeakGroup<WindowCycleIndex>,
         )>,
-        mobility: MobilityKind,
+        mobility: MobilityAxis,
     ) -> IndexedTimstofPeaks {
         let ms1 = [IndexedPeak {
             mz: 500.0,
@@ -823,7 +831,7 @@ mod tests {
             CycleToRTMapping::new(vec![0, 100, 200, 300]),
             4,
         );
-        IndexedTimstofPeaks::from_parts(ms1, groups).with_mobility_kind(mobility)
+        IndexedTimstofPeaks::from_parts(ms1, groups).with_mobility_axis(mobility)
     }
 
     const ANY_MOBILITY: Span = (f64::NEG_INFINITY, f64::INFINITY);
@@ -834,7 +842,7 @@ mod tests {
             .map(|(primary, _)| primary)
     }
 
-    fn windows(bounds: &[(f64, f64, f64, f64)], mobility: MobilityKind) -> IndexedTimstofPeaks {
+    fn windows(bounds: &[(f64, f64, f64, f64)], mobility: MobilityAxis) -> IndexedTimstofPeaks {
         let groups = bounds
             .iter()
             .map(|&window| {
@@ -850,14 +858,14 @@ mod tests {
     #[test]
     fn static_group_covers_each_interval_without_filling_gaps() {
         for kind in [
-            MobilityKind::Absent,
-            MobilityKind::Unsupported("FAIMS".into()),
+            MobilityAxis::Absent,
+            MobilityAxis::Unread(UnreadAxis::FaimsVoltage),
         ] {
             let window = QuadrupoleIsolationScheme::from_xxyy(
                 [(490.0, 510.0, 0.0, 0.5), (530.0, 550.0, 1.0, 1.5)].into_iter(),
             );
             let index = index(vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))], kind);
-            let map = WindowMap::new(&index).unwrap();
+            let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
             assert_eq!(nearest(&map, 500.0), Some(0));
             assert_eq!(nearest(&map, 520.0), None);
             assert_eq!(nearest(&map, 540.0), Some(0));
@@ -874,8 +882,8 @@ mod tests {
             .into_iter()
             .map(|window| (window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0])))
             .collect();
-        let index = index(groups, MobilityKind::Absent);
-        let map = WindowMap::new(&index).unwrap();
+        let index = index(groups, MobilityAxis::Absent);
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         assert_eq!(nearest(&map, 500.0), Some(0));
         assert_eq!(nearest(&map, 502.0), Some(1));
     }
@@ -892,9 +900,9 @@ mod tests {
         .unwrap();
         let index = index(
             vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))],
-            MobilityKind::Absent,
+            MobilityAxis::Absent,
         );
-        let map = WindowMap::new(&index).unwrap();
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         for mz in [480.0, 495.0, 510.0, 530.0, 540.0, 550.0] {
             assert_eq!(nearest(&map, mz), Some(0));
         }
@@ -908,9 +916,9 @@ mod tests {
         );
         let index = index(
             vec![(window, peaks(&[(300.0, 1.0, 1.0, 0)], &[0]))],
-            MobilityKind::Ook0,
+            MobilityAxis::Ook0,
         );
-        let map = WindowMap::new(&index).unwrap();
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         let (primary, groups) = map.holding(520.0, [(495.0, 545.0)], (0.4, 1.2), 0).unwrap();
         assert_eq!(primary, 0);
         assert_eq!(groups.as_slice(), &[0]);
@@ -930,9 +938,9 @@ mod tests {
                 (450.0, 550.0, 0.0, 2.0),
                 (490.0, 530.0, 0.0, 2.0),
             ],
-            MobilityKind::Absent,
+            MobilityAxis::Absent,
         );
-        let map = WindowMap::new(&index).unwrap();
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         // 505: groups 1-4 contain it, 1-3 centred at 500 tie with 4 (510).
         assert_eq!(nearest(&map, 505.0), Some(1));
         // 515: group 4 (centre 510) is nearest.
@@ -946,9 +954,9 @@ mod tests {
     fn an_uneven_tolerance_does_not_move_the_precursor() {
         let index = windows(
             &[(490.0, 510.0, 0.0, 2.0), (496.0, 516.0, 0.0, 2.0)],
-            MobilityKind::Absent,
+            MobilityAxis::Absent,
         );
-        let map = WindowMap::new(&index).unwrap();
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         // 501 is nearer to 500 than to 506; the middle of its band, 504.5, is not.
         let (primary, _) = map
             .holding(501.0, [(501.0, 508.0)], ANY_MOBILITY, 0)
@@ -964,8 +972,8 @@ mod tests {
             (490.0, 510.0, 1.05, 1.08),
             (490.0, 510.0, 2.00, 2.10),
         ];
-        let index = windows(&bounds, MobilityKind::Ook0);
-        let map = WindowMap::new(&index).unwrap();
+        let index = windows(&bounds, MobilityAxis::Ook0);
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         // Query mobility 0.92-1.07: overlaps groups 0 (0.08), 1 (0.12), 2 (0.02).
         let (primary, groups) = map
             .holding(500.0, [(499.0, 501.0)], (0.92, 1.07), 0)
@@ -979,8 +987,8 @@ mod tests {
 
         bounds.truncate(3);
         bounds.extend([(490.0, 510.0, 0.80, 1.20); 2]);
-        let index = windows(&bounds, MobilityKind::Ook0);
-        let map = WindowMap::new(&index).unwrap();
+        let index = windows(&bounds, MobilityAxis::Ook0);
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         let (primary, groups) = map
             .holding(500.0, [(499.0, 501.0)], (0.92, 1.07), 0)
             .unwrap();
@@ -1010,7 +1018,7 @@ mod tests {
         let scorer = Scorer {
             index: index(
                 vec![(window(490.0, 510.0), even), (window(498.0, 518.0), odd)],
-                MobilityKind::Absent,
+                MobilityAxis::Absent,
             ),
             fragmented_range: (490.0, 518.0).try_into().unwrap(),
             scoring: crate::scoring::params::ScoringParams::default(),
@@ -1019,7 +1027,11 @@ mod tests {
             ms2: ABS,
             ..Default::default()
         };
-        let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
+        let bounds = QueryBounds::broad(
+            &tolerance,
+            scorer.index.mobility_axis(),
+            scorer.index.ms1_cycle_mapping(),
+        );
         let run = scorer.prepare_scan_fit(&bounds).unwrap();
         for rival_apex in 0..4 {
             let mut rows = [(0, 1, 1.0), (1, rival_apex, 2.0)].map(|(row, apex, score)| {
@@ -1044,9 +1056,9 @@ mod tests {
         let odd = peaks(&[], &rts).with_frame_presence(vec![false, true, false, false]);
         let index = index(
             vec![(window(490.0, 510.0), even), (window(498.0, 518.0), odd)],
-            MobilityKind::Absent,
+            MobilityAxis::Absent,
         );
-        let map = WindowMap::new(&index).unwrap();
+        let map = WindowMap::new(&index, &before_calibration(&index)).unwrap();
         let groups = |apex| {
             let (primary, groups) = map
                 .holding(500.0, [(500.0, 500.0)], ANY_MOBILITY, apex)
@@ -1068,7 +1080,7 @@ mod tests {
         let scorer = Scorer {
             index: windows(
                 &[(490., 510., 0.95, 1.05), (490., 510., 1.15, 1.25)],
-                MobilityKind::Ook0,
+                MobilityAxis::Ook0,
             ),
             fragmented_range: (490.0, 510.0).try_into().unwrap(),
             scoring: crate::scoring::params::ScoringParams::default(),
@@ -1160,7 +1172,7 @@ mod tests {
                     (quadrupole(498.0, 518.0), window(1)),
                 ],
             )
-            .with_mobility_kind(MobilityKind::Absent),
+            .with_mobility_axis(MobilityAxis::Absent),
             fragmented_range: (490.0, 518.0).try_into().unwrap(),
             scoring: crate::scoring::params::ScoringParams::default(),
         };
@@ -1168,7 +1180,11 @@ mod tests {
             ms2: ABS,
             ..Default::default()
         };
-        let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
+        let bounds = QueryBounds::broad(
+            &tolerance,
+            scorer.index.mobility_axis(),
+            scorer.index.ms1_cycle_mapping(),
+        );
         let run = scorer.prepare_scan_fit(&bounds).unwrap();
         let mut rows: Vec<_> = library
             .geometry()
@@ -1259,7 +1275,7 @@ mod tests {
                 &[0, 100, 200],
             );
             let scorer = Scorer {
-                index: index(vec![(window, found)], MobilityKind::Ook0),
+                index: index(vec![(window, found)], MobilityAxis::Ook0),
                 fragmented_range: (490.0, 510.0).try_into().unwrap(),
                 scoring: crate::scoring::params::ScoringParams::default(),
             };
@@ -1267,7 +1283,11 @@ mod tests {
                 ms2: ABS,
                 ..Default::default()
             };
-            let bounds = QueryBounds::broad(&tolerance, scorer.index.ms1_cycle_mapping());
+            let bounds = QueryBounds::broad(
+                &tolerance,
+                scorer.index.mobility_axis(),
+                scorer.index.ms1_cycle_mapping(),
+            );
             let run = scorer.prepare_scan_fit(&bounds).unwrap();
             let mut rows: Vec<_> = library
                 .geometry()

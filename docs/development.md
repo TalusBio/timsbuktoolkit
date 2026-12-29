@@ -90,9 +90,12 @@ prediction/residual features, and retains decoy competition, rescoring and q-val
 when decoys are available. RT, m/z and mobility calibrate independently. Without
 an RT fit, score-selected apexes still supply m/z and mobility measurements,
 all of them, since nothing says which are real. RT-free prescoring retains
-bounded candidates across observed RT bands. Mobility calibration requires a searchable run axis; FAIMS and
-absent mobility leave it out of the calibration, the search, the scores, the model
-and the result columns. A library without mobility is first searched at every
+bounded candidates across observed RT bands. Whether a search uses mobility is decided
+once, by the run alone, in
+[`MobilityFit::before_calibration`](../rust/timsseek/src/calibration/mobility.rs): a run
+whose peaks carry no 1/K0 (none declared, FAIMS, or an axis that is not read)
+leaves it out of the calibration, the search, the scores, the model and the
+result columns. A library without mobility is first searched at every
 mobility, then where the calibrants say. Without measurements,
 mobility keeps its configured tolerance in primary and secondary extraction. A
 failed RT fit never reinterprets an index

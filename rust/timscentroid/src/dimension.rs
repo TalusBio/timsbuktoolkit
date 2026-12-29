@@ -1,69 +1,51 @@
-//! Axis-kind carriers for the run index and speclib.
-//!
-//! `MobilityKind` records the one fact the query engine needs about the mobility
-//! axis: whether it is a searchable TIMS 1/K0 axis (`Ook0`) or not. Non-TIMS
-//! sources (mzML, no-IM libraries, FAIMS) all collapse to "not searchable" and
-//! take the identical mobility-less fallback path.
+//! What the mobility values of a run are.
 
-/// The [`MobilityKind::Unsupported`] label of a FAIMS compensation-voltage axis.
-pub const FAIMS_CV_LABEL: &str = "FAIMS compensation voltage";
+use serde::{
+    Deserialize,
+    Serialize,
+};
 
-/// The kind of mobility axis a run index or speclib carries.
+/// The mobility axis of a run. Its peaks carry a mobility only on [`Self::Ook0`].
 ///
-/// Only `Ook0` (TIMS inverse-reduced mobility) is searchable. `Absent` (no IM
-/// axis at all) and `Unsupported` (an axis present but not modeled, e.g. FAIMS
-/// compensation voltage) both mean "the stored mobility scalar is a sentinel"
-/// and take the mobility-less fallback path.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum MobilityKind {
-    /// TIMS 1/K0 -- the only searchable kind (current behavior).
-    Ook0,
-    /// No IM axis (mzML, no-IM library); the stored scalar is a sentinel.
+/// The serialized names are those saved indices already have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MobilityAxis {
+    /// The instrument separates no ions by mobility, or the file does not say so.
     Absent,
-    /// Axis present but not modeled (e.g. FAIMS CV); the String labels the warning.
-    Unsupported(String),
+    /// Inverse reduced mobility, 1/K0, read with every peak.
+    Ook0,
+    /// The file declares an axis that is not read.
+    #[serde(rename = "Unsupported")]
+    Unread(UnreadAxis),
 }
 
-/// Defaults to `Ook0` so existing serialized indices (which predate this field)
-/// deserialize to the current TIMS behavior via `#[serde(default)]`.
-impl Default for MobilityKind {
-    fn default() -> Self {
-        MobilityKind::Ook0
+/// An axis a file declares and its reader leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnreadAxis {
+    #[serde(rename = "FAIMS compensation voltage")]
+    FaimsVoltage,
+    #[serde(rename = "drift time")]
+    DriftTime,
+    /// 1/K0 in an mzML file.
+    #[serde(rename = "1/K0", alias = "1/K0, which is not read from mzML")]
+    Ook0,
+}
+
+impl MobilityAxis {
+    /// Indices saved before the axis was recorded all came from timsTOF runs.
+    pub(crate) fn of_older_indices() -> Self {
+        Self::Ook0
     }
 }
 
-impl MobilityKind {
-    /// Whether the mobility axis can be used to filter peaks in the query engine.
-    pub fn is_filterable(&self) -> bool {
-        matches!(self, MobilityKind::Ook0)
-    }
-
-    /// Whether the mobility axis can contribute a scoring feature / calibration.
-    pub fn is_scoreable(&self) -> bool {
-        matches!(self, MobilityKind::Ook0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ook0_is_filterable_and_scoreable() {
-        assert!(MobilityKind::Ook0.is_filterable());
-        assert!(MobilityKind::Ook0.is_scoreable());
-    }
-
-    #[test]
-    fn absent_is_neither_filterable_nor_scoreable() {
-        assert!(!MobilityKind::Absent.is_filterable());
-        assert!(!MobilityKind::Absent.is_scoreable());
-    }
-
-    #[test]
-    fn unsupported_is_neither_filterable_nor_scoreable() {
-        let k = MobilityKind::Unsupported(crate::dimension::FAIMS_CV_LABEL.to_string());
-        assert!(!k.is_filterable());
-        assert!(!k.is_scoreable());
+impl std::fmt::Display for MobilityAxis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "none",
+            Self::Ook0 => "1/K0",
+            Self::Unread(UnreadAxis::FaimsVoltage) => "FAIMS compensation voltage, not read",
+            Self::Unread(UnreadAxis::DriftTime) => "drift time, not read",
+            Self::Unread(UnreadAxis::Ook0) => "1/K0, not read from mzML",
+        })
     }
 }

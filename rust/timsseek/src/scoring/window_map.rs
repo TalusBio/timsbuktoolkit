@@ -1,12 +1,14 @@
 //! Stable index group IDs with an m/z lookup and exact mobility projections.
 
 use super::scan_fit::bounds;
+use crate::calibration::MobilityFit;
 use crate::errors::TimsSeekError;
 use crate::traits::Ms2WindowAccess;
 use smallvec::SmallVec;
 use timscentroid::geometry::{
     QuadrupoleIsolationScheme,
     RingShape,
+    ramp_mobility_span,
 };
 use timscentroid::indexing::{
     IndexedPeakGroup,
@@ -41,7 +43,10 @@ pub(super) struct WindowMap<'a> {
 }
 
 impl<'a> WindowMap<'a> {
-    pub(super) fn new(index: &'a impl Ms2WindowAccess) -> Result<Self, TimsSeekError> {
+    pub(super) fn new(
+        index: &'a impl Ms2WindowAccess,
+        searched: &MobilityFit,
+    ) -> Result<Self, TimsSeekError> {
         let groups = index.ms2_window_groups();
         if groups.is_empty() {
             return Err(bounds("no MS2 window groups"));
@@ -49,7 +54,7 @@ impl<'a> WindowMap<'a> {
         if groups.len() > usize::from(u16::MAX) {
             return Err(bounds("too many MS2 groups"));
         }
-        let mobility = index.mobility_kind().is_filterable();
+        let mobility = searched.run_has_mobility();
         let mut by_mz = Vec::with_capacity(groups.len());
         for (id, (geometry, _)) in groups.iter().enumerate() {
             let shapes = geometry.shapes();
@@ -195,11 +200,8 @@ fn project(geometry: &QuadrupoleIsolationScheme, mz: Span, mobility: Span, spans
                 }
             }
             RingShape::Trapezoid { im, mz_lo, mz_hi } => {
-                // Clip the ramp parameter to left <= query upper and right >= query lower.
-                if let Some(t) = clip_upper((0.0, 1.0), *mz_lo, mz.1)
-                    .and_then(|t| clip_upper(t, (-mz_hi.0, -mz_hi.1), -mz.0))
-                {
-                    push_span(spans, (lerp(*im, t.0), lerp(*im, t.1)), mobility);
+                if let Some(span) = ramp_mobility_span(*im, *mz_lo, *mz_hi, mz) {
+                    push_span(spans, span, mobility);
                 }
             }
             RingShape::Polygon(poly) => {
@@ -224,15 +226,6 @@ fn project(geometry: &QuadrupoleIsolationScheme, mz: Span, mobility: Span, spans
 fn intersection(left: Span, right: Span) -> Option<Span> {
     let span = (left.0.max(right.0), left.1.min(right.1));
     (span.0 <= span.1).then_some(span)
-}
-
-fn clip_upper(t: Span, x: Span, upper: f64) -> Option<Span> {
-    match (x.0 <= upper, x.1 <= upper) {
-        (true, true) => Some(t),
-        (false, false) => None,
-        (true, false) => intersection(t, (0.0, (upper - x.0) / (x.1 - x.0))),
-        (false, true) => intersection(t, ((upper - x.0) / (x.1 - x.0), 1.0)),
-    }
 }
 
 fn lerp(values: Span, t: f64) -> f64 {
@@ -265,11 +258,8 @@ fn project_polygon(
     for ((x0, y0), (x1, y1)) in edges {
         let x = (x0, x1);
         let y = (y0, y1);
-        if let Some(t) =
-            clip_upper((0.0, 1.0), x, mz.1).and_then(|t| clip_upper(t, (-x0, -x1), -mz.0))
-        {
-            let a = lerp(y, t.0);
-            let b = lerp(y, t.1);
+        // An edge is a ramp of no width.
+        if let Some((a, b)) = ramp_mobility_span(y, x, x, mz) {
             assert!(edge_spans.len() < MAX_EDGE_SPANS);
             edge_spans.push((a.min(b), a.max(b)));
         }

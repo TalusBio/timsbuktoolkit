@@ -72,7 +72,7 @@ pub enum RingShape {
     /// Axis-aligned rectangle. Matches static DIA isolation windows.
     Aabb { mz: (f64, f64), im: (f64, f64) },
     /// Quadrilateral with two horizontal edges (at `im.0` and `im.1`)
-    /// and two slanted sides. Matches diaPASEF ramped windows.
+    /// and two slanted sides. Matches diagonal scans (see `straight_ramp`).
     /// - `mz_lo = (mz at im.0, mz at im.1)` for the left slanted side.
     /// - `mz_hi = (mz at im.0, mz at im.1)` for the right slanted side.
     Trapezoid {
@@ -239,6 +239,10 @@ fn unique_sorted(xs: &[f64]) -> Vec<f64> {
     v
 }
 
+/// How far an edge of an isolation step may lie from the [`straight_ramp`] that
+/// stands in for it, as a share of the isolation width.
+const RAMP_TOLERANCE: f64 = 0.1;
+
 // ---------------------------------------------------------------------------
 // Intersection primitives
 // ---------------------------------------------------------------------------
@@ -248,35 +252,60 @@ fn overlap(a: (f64, f64), b: (f64, f64)) -> bool {
     !(a.1 < b.0 || b.1 < a.0)
 }
 
-/// Trapezoid–rect overlap. Clips the trapezoid's im range to the query im
-/// range, then checks the mz band at the clipped endpoints. Conservative:
-/// returns true iff the query rect overlaps the axis-aligned bounding band
-/// at either clipped endpoint. Pure scalar, no heap.
-fn trapezoid_rect_overlap(
-    trap_im: (f64, f64),
+/// The mobilities at which a ramp lets any of `mz` through.
+///
+/// ```text
+///   im.1 ┌─────────┐ mz_hi.1        `t` runs from 0 at im.0 to 1 at im.1.
+///         \      ▒▒▒\                A query reaches the ramp where the left
+///          \    ▒▒▒▒▒\               edge is at or below its upper m/z and the
+///           \   ▒▒▒▒▒ \              right edge at or above its lower m/z.
+///   im.0     └─────────┘ mz_hi.0
+///         mz_lo.0
+/// ```
+pub fn ramp_mobility_span(
+    im: (f64, f64),
     mz_lo: (f64, f64),
     mz_hi: (f64, f64),
-    rect_im: (f64, f64),
-    rect_mz: (f64, f64),
-) -> bool {
-    let im0 = trap_im.0.max(rect_im.0);
-    let im1 = trap_im.1.min(rect_im.1);
-    if im0 > im1 {
-        return false;
+    mz: (f64, f64),
+) -> Option<(f64, f64)> {
+    let t = clip_upper((0.0, 1.0), mz_lo, mz.1)?;
+    let t = clip_upper(t, (-mz_hi.0, -mz_hi.1), -mz.0)?;
+    Some((lerp(im, t.0), lerp(im, t.1)))
+}
+
+/// The part of `t` where the line from `x.0` at 0 to `x.1` at 1 is at most `upper`.
+fn clip_upper(t: (f64, f64), x: (f64, f64), upper: f64) -> Option<(f64, f64)> {
+    match (x.0 <= upper, x.1 <= upper) {
+        (true, true) => Some(t),
+        (false, false) => None,
+        (true, false) => intersection(t, (0.0, (upper - x.0) / (x.1 - x.0))),
+        (false, true) => intersection(t, ((upper - x.0) / (x.1 - x.0), 1.0)),
     }
-    let span = trap_im.1 - trap_im.0;
-    if span <= 0.0 {
-        return false;
+}
+
+fn intersection(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    let span = (a.0.max(b.0), a.1.min(b.1));
+    (span.0 <= span.1).then_some(span)
+}
+
+fn lerp(values: (f64, f64), t: f64) -> f64 {
+    if t == 1.0 {
+        values.1
+    } else {
+        values.0 + (values.1 - values.0) * t
     }
-    let t0 = (im0 - trap_im.0) / span;
-    let t1 = (im1 - trap_im.0) / span;
-    let lo0 = mz_lo.0 + (mz_lo.1 - mz_lo.0) * t0;
-    let lo1 = mz_lo.0 + (mz_lo.1 - mz_lo.0) * t1;
-    let hi0 = mz_hi.0 + (mz_hi.1 - mz_hi.0) * t0;
-    let hi1 = mz_hi.0 + (mz_hi.1 - mz_hi.0) * t1;
-    let trap_lo = lo0.min(lo1);
-    let trap_hi = hi0.max(hi1);
-    !(trap_hi < rect_mz.0 || rect_mz.1 < trap_lo)
+}
+
+/// `geo` finds no intersection when a coordinate is so large that its product
+/// with another overflows, as with a query over every mobility.
+fn query_rect(mz: (f64, f64), im: (f64, f64)) -> Rect<f64> {
+    // Far beyond any m/z or mobility.
+    const LIMIT: f64 = 1e6;
+    let clamp = |v: f64| v.clamp(-LIMIT, LIMIT);
+    Rect::new(
+        coord! { x: clamp(mz.0), y: clamp(im.0) },
+        coord! { x: clamp(mz.1), y: clamp(im.1) },
+    )
 }
 
 struct MinMax {
@@ -339,15 +368,10 @@ impl QuadrupoleIsolationScheme {
             let hit = match shape {
                 RingShape::Aabb { mz, im } => overlap(*mz, mz_range) && overlap(*im, im_range),
                 RingShape::Trapezoid { im, mz_lo, mz_hi } => {
-                    trapezoid_rect_overlap(*im, *mz_lo, *mz_hi, im_range, mz_range)
+                    ramp_mobility_span(*im, *mz_lo, *mz_hi, mz_range)
+                        .is_some_and(|span| overlap(span, im_range))
                 }
-                RingShape::Polygon(poly) => {
-                    let rect = Rect::new(
-                        coord! { x: mz_range.0, y: im_range.0 },
-                        coord! { x: mz_range.1, y: im_range.1 },
-                    );
-                    poly.intersects(&rect)
-                }
+                RingShape::Polygon(poly) => poly.intersects(&query_rect(mz_range, im_range)),
             };
             if hit {
                 return true;
@@ -357,7 +381,7 @@ impl QuadrupoleIsolationScheme {
     }
 
     /// Mobility bounds covering the intersection with all rings. This can
-    /// include gaps between rings and uses a conservative span for trapezoids.
+    /// include gaps between rings.
     pub fn intersects_ranges(
         &self,
         mz_range: (f64, f64),
@@ -373,16 +397,15 @@ impl QuadrupoleIsolationScheme {
                     }
                 }
                 RingShape::Trapezoid { im, mz_lo, mz_hi } => {
-                    if trapezoid_rect_overlap(*im, *mz_lo, *mz_hi, im_range, mz_range) {
-                        out.update(im.0.max(im_range.0));
-                        out.update(im.1.min(im_range.1));
+                    if let Some(span) = ramp_mobility_span(*im, *mz_lo, *mz_hi, mz_range)
+                        .and_then(|span| intersection(span, im_range))
+                    {
+                        out.update(span.0);
+                        out.update(span.1);
                     }
                 }
                 RingShape::Polygon(poly) => {
-                    let rect = Rect::new(
-                        coord! { x: mz_range.0, y: im_range.0 },
-                        coord! { x: mz_range.1, y: im_range.1 },
-                    );
+                    let rect = query_rect(mz_range, im_range);
                     if !poly.intersects(&rect) {
                         continue;
                     }
@@ -437,9 +460,8 @@ impl QuadrupoleIsolationScheme {
 
     pub(crate) fn from_quad(quad: &QuadrupoleSettings, ims_converter: impl Fn(f64) -> f64) -> Self {
         let xxyys = quad_to_xxyy(quad, ims_converter);
-        let mp = xxyys_to_geometry(&xxyys);
         Self {
-            ring_shapes: classify_rings(&mp),
+            ring_shapes: steps_to_shapes(&xxyys),
         }
     }
 
@@ -448,23 +470,9 @@ impl QuadrupoleIsolationScheme {
     /// a quadrupole window.
     pub fn from_xxyy<T: Iterator<Item = (f64, f64, f64, f64)>>(iter: T) -> Self {
         let xxyys: Vec<(f64, f64, f64, f64)> = iter.collect();
-        let mp = xxyys_to_geometry(&xxyys);
         Self {
-            ring_shapes: classify_rings(&mp),
+            ring_shapes: steps_to_shapes(&xxyys),
         }
-    }
-}
-
-fn connect_edges(left: &[(f64, f64)], right: &[(f64, f64)]) -> Polygon<f64> {
-    let mut all_points = left.to_vec();
-    all_points.extend(right.iter().rev());
-    let ring = Polygon::new(all_points.into(), vec![]);
-    // A single isolation rectangle is already exact. An area threshold can
-    // delete a corner when either dimension is narrow.
-    if left.len() == 2 {
-        ring
-    } else {
-        ring.simplify_vw_preserve(0.01)
     }
 }
 
@@ -487,63 +495,62 @@ fn quad_to_xxyy(
     result
 }
 
-// Join adjacent overlapping isolation steps before simplifying each ramp.
-fn xxyys_to_geometry(xxyys: &[(f64, f64, f64, f64)]) -> MultiPolygon<f64> {
-    if xxyys.is_empty() {
-        return MultiPolygon(vec![]);
+/// Steps that touch in mobility and overlap in m/z become one shape.
+fn steps_to_shapes(steps: &[(f64, f64, f64, f64)]) -> Vec<RingShape> {
+    steps
+        .chunk_by(|a, b| a.3 == b.2 && overlap((a.0, a.1), (b.0, b.1)))
+        .map(|joined| straight_ramp(joined).unwrap_or_else(|| classify_ring(&outline(joined))))
+        .collect()
+}
+
+/// A diagonal scan moves its window by a small, constant amount per step, so a
+/// straight ramp through the middle of its first and last step describes all of
+/// them:
+///
+/// ```text
+///   ┌───────┐
+///   └\┐    └\┐
+///     \───────\      The ramp crosses every step near its middle.
+///     └\┐    └\┐
+///       └───────┘
+/// ```
+///
+/// `None` when the window does not move, or when an edge of a step lies further
+/// from the ramp than [`RAMP_TOLERANCE`].
+fn straight_ramp(steps: &[(f64, f64, f64, f64)]) -> Option<RingShape> {
+    let (first, last) = (steps.first()?, steps.last()?);
+    if first.0 == last.0 && first.1 == last.1 {
+        return None;
     }
-    let mut polygons = Vec::new();
-    let mut curr_left_edge = Vec::new();
-    let mut curr_right_edge = Vec::new();
+    let middle = |step: &(f64, f64, f64, f64)| (step.2 + step.3) / 2.0;
+    let along = |im: f64| (im - middle(first)) / (middle(last) - middle(first));
+    let lo = |im: f64| lerp((first.0, last.0), along(im));
+    let hi = |im: f64| lerp((first.1, last.1), along(im));
+    let straight = steps.iter().all(|&(mz_lo, mz_hi, im_start, im_end)| {
+        let tolerance = RAMP_TOLERANCE * (mz_hi - mz_lo);
+        [im_start, im_end]
+            .into_iter()
+            .all(|im| (lo(im) - mz_lo).abs() <= tolerance && (hi(im) - mz_hi).abs() <= tolerance)
+    });
+    let im = (first.2.min(last.3), first.2.max(last.3));
+    straight.then(|| RingShape::Trapezoid {
+        im,
+        mz_lo: (lo(im.0), lo(im.1)),
+        mz_hi: (hi(im.0), hi(im.1)),
+    })
+}
 
-    let mut last_mobility_end: Option<f64> = None;
-    let mut last_quad_range: Option<(f64, f64)> = None;
-
-    for (mz_start, mz_end, im_start, im_end) in xxyys.iter().copied() {
-        let mut flush_polygon = false;
-
-        if let Some((last_mz_start, last_mz_end)) = last_quad_range {
-            // If the current mz range does not overlap with the last one,
-            // we need to flush the current polygon.
-            if mz_start > last_mz_end || mz_end < last_mz_start {
-                flush_polygon = true;
-            }
-        }
-
-        if let Some(last_end) = last_mobility_end {
-            // If the current im_start is less than the last_im_end,
-            // we have an overlap in the IMS dimension.
-            // We also need the quads to overlap in the mz dimension
-            if im_start != last_end {
-                flush_polygon = true;
-            }
-        }
-
-        if flush_polygon {
-            // We have a gap, close the previous polygon
-            if !curr_left_edge.is_empty() && !curr_right_edge.is_empty() {
-                // Close the polygon by connecting the last right edge to the first left edge
-                polygons.push(connect_edges(&curr_left_edge, &curr_right_edge));
-            }
-            curr_left_edge.clear();
-            curr_right_edge.clear();
-        }
-
-        curr_left_edge.push((mz_start, im_start));
-        curr_left_edge.push((mz_start, im_end));
-
-        curr_right_edge.push((mz_end, im_start));
-        curr_right_edge.push((mz_end, im_end));
-        last_mobility_end = Some(im_end);
-        last_quad_range = Some((mz_start, mz_end));
+fn outline(steps: &[(f64, f64, f64, f64)]) -> Polygon<f64> {
+    let left = steps.iter().flat_map(|s| [(s.0, s.2), (s.0, s.3)]);
+    let right = steps.iter().flat_map(|s| [(s.1, s.2), (s.1, s.3)]);
+    let ring = Polygon::new(left.chain(right.rev()).collect(), vec![]);
+    // A single isolation rectangle is already exact. An area threshold can
+    // delete a corner when either dimension is narrow.
+    if steps.len() == 1 {
+        ring
+    } else {
+        ring.simplify_vw_preserve(0.01)
     }
-
-    // Close the last polygon if needed
-    if !curr_left_edge.is_empty() && !curr_right_edge.is_empty() {
-        polygons.push(connect_edges(&curr_left_edge, &curr_right_edge));
-    }
-
-    MultiPolygon(polygons)
 }
 
 /// Counts the shape buffer only. A `Polygon` ring's `geo` vertex buffers are
@@ -654,12 +661,51 @@ mod tests {
             RingShape::Trapezoid { im, mz_lo, mz_hi } => {
                 assert!((im.0 - min_ims).abs() < 1e-9);
                 assert!((im.1 - max_ims).abs() < 1e-9);
-                assert!((mz_lo.0 - 85.0).abs() < 1e-3);
-                assert!((mz_lo.1 - 90.0).abs() < 1e-3);
-                assert!((mz_hi.0 - 105.0).abs() < 1e-3);
-                assert!((mz_hi.1 - 110.0).abs() < 1e-3);
+                // Half a step past the centres of the outer steps.
+                assert!((mz_lo.0 - 84.5).abs() < 1e-9);
+                assert!((mz_lo.1 - 90.5).abs() < 1e-9);
+                assert!((mz_hi.0 - 104.5).abs() < 1e-9);
+                assert!((mz_hi.1 - 110.5).abs() < 1e-9);
             }
             other => panic!("expected Trapezoid, got {:?}", other),
+        }
+        // The window's lower edge passes m/z 88 in the middle of scan 2.
+        let (low, high) = quad
+            .intersects_ranges((87.9, 88.0), (f64::MIN, f64::MAX))
+            .unwrap();
+        assert!((low - dummy_ims_converter(6.0)).abs() < 1e-9);
+        assert!((high - dummy_ims_converter(2.5)).abs() < 1e-9);
+        assert!(!quad.intersects((87.9, 88.0), (dummy_ims_converter(2.4), max_ims)));
+    }
+
+    #[test]
+    fn uneven_steps_answer_a_query_over_every_mobility() {
+        // Too far from a straight line, and nearly adjoining boxes are no ramp.
+        for steps in [
+            [
+                (400.0, 500.0, 1.2, 1.1),
+                (480.0, 560.0, 1.1, 1.0),
+                (490.0, 600.0, 1.0, 0.8),
+            ],
+            [
+                (400.0, 426.0, 1.2, 1.1),
+                (425.0, 451.0, 1.1, 1.0),
+                (450.0, 476.0, 1.0, 0.9),
+            ],
+        ] {
+            let scheme = QuadrupoleIsolationScheme::from_xxyy(steps.into_iter());
+            assert!(matches!(scheme.shapes(), [RingShape::Polygon(_)]));
+            for (mz_start, mz_end, ..) in steps {
+                let mz = (
+                    (mz_start + mz_end) / 2.0 - 0.01,
+                    (mz_start + mz_end) / 2.0 + 0.01,
+                );
+                assert!(scheme.intersects(mz, (f64::MIN, f64::MAX)));
+                assert_eq!(
+                    scheme.intersects_ranges(mz, (f64::MIN, f64::MAX)),
+                    scheme.intersects_ranges(mz, (0.0, 2.0)),
+                );
+            }
         }
     }
 

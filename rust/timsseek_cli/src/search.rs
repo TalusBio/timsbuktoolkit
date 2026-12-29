@@ -5,6 +5,7 @@ use tims_stage::{
     expand_local_uri,
     is_remote_uri,
 };
+use timscentroid::MobilityAxis;
 use timsquery::models::PrecursorFilter;
 use timsquery::utils::TupleRange;
 use timsquery::{
@@ -291,15 +292,19 @@ impl SearchSetup<'_> {
         })?;
         // Cache reuse vs raw build is otherwise invisible to the user.
         let load_index_ms = step.finish_with(format_args!("{index_source}")).as_millis() as u64;
-        match index.mobility_kind() {
-            timscentroid::MobilityKind::Ook0 => info!("Mobility axis: TIMS 1/K0 (searchable)"),
-            timscentroid::MobilityKind::Absent => {
-                info!("Mobility axis: none -- mobility filter + score features disabled")
+        let run_mobility = index.mobility_axis();
+        info!(
+            "Mobility: run {run_mobility}; library {}; {}",
+            if self.library.geometry().has_mobility() {
+                "1/K0"
+            } else {
+                "none"
+            },
+            match run_mobility {
+                MobilityAxis::Ook0 => "searched and scored",
+                MobilityAxis::Absent | MobilityAxis::Unread(_) => "not used",
             }
-            timscentroid::MobilityKind::Unsupported(label) => info!(
-                "Mobility axis: unsupported [{label}] -- mobility filter + score features disabled"
-            ),
-        }
+        );
         // Printed, not only logged: a user who never opens the log or the report
         // should still learn the run had acquisition gaps.
         if let Some(first) = index.dropped_cycles().first() {
@@ -350,11 +355,13 @@ impl SearchSetup<'_> {
         // Keep only the acquisition metadata needed by the summary after extraction.
         let acquisition = Acquisition::of(&scorer.index);
         let dropped_cycles = scorer.index.dropped_cycles().to_vec();
+        let rejected_peaks = scorer.index.rejected_peaks();
         let report = self
             .search_sample(scorer, &file_output_dir)
             .and_then(|mut report| {
                 report.load_index_ms = load_index_ms;
                 report.dropped_cycles = dropped_cycles;
+                report.rejected_peaks = rejected_peaks;
                 input.write(acquisition, &report, &file_output_dir)?;
                 Ok(report)
             })

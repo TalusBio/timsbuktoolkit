@@ -21,7 +21,11 @@ use std::path::{
 use http::Uri;
 use url::Url;
 
-use crate::centroiding::IndexingCentroidingConfig;
+use crate::calibration::read_calibration;
+use crate::centroiding::{
+    ConvertableDomain,
+    IndexingCentroidingConfig,
+};
 use crate::geometry::{
     QuadrupoleIsolationScheme,
     fragmented_range_of,
@@ -361,9 +365,8 @@ impl RawReader for BrukerTdfReader {
     /// index keeps (the ones some frame references). `analysis.tdf_bin` must
     /// exist but is never read.
     ///
-    /// Ion mobility is irrelevant to the m/z hull, so scan numbers stand in for
-    /// 1/K0 and no calibration is read: every ring's m/z vertices are the
-    /// windows' own isolation bounds whatever the mobility axis.
+    /// The calibration is read too: whether a moving window is stored as a ramp,
+    /// and where that ramp ends, depends on the 1/K0 of its scans.
     fn read_fragmented_range(&self, src: &ResolvedSource) -> Result<TupleRange<f64>, ReadError> {
         let path = src.entry_path();
         let path_str = path
@@ -371,9 +374,16 @@ impl RawReader for BrukerTdfReader {
             .ok_or_else(|| ReadError::Build(format!("path is not valid UTF-8: {path:?}")))?;
         let quads = timsrust::tdf::QuadrupoleSettingsReader::new(path_str)
             .map_err(|e| ReadError::Build(format!("{path:?}: DIA window table: {e}")))?;
+        let im_converter = read_calibration(path_str)
+            .and_then(|calibration| calibration.im_converter_median())
+            .map_err(|e| ReadError::Build(format!("{path:?}: {e}")))?;
         let schemes: Vec<QuadrupoleIsolationScheme> = quads
             .iter()
-            .map(|quad| QuadrupoleIsolationScheme::from_quad(quad, |scan| scan))
+            .map(|quad| {
+                QuadrupoleIsolationScheme::from_quad(quad, |scan| {
+                    ConvertableDomain::convert(&im_converter, scan)
+                })
+            })
             .collect();
         assert_eq!(schemes.len(), quads.len());
         fragmented_range_of(&schemes)

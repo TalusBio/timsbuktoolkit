@@ -13,6 +13,7 @@ use rt_calibration::{
     OutsideCurve,
     RtFit,
 };
+use timscentroid::MobilityAxis;
 use timscentroid::rt_mapping::{
     CycleToRTMapping,
     MS1CycleIndex,
@@ -48,10 +49,12 @@ impl QueryBounds {
     /// is never read: the full run needs none, and the at-apex window has its
     /// own.
     #[must_use]
-    pub fn broad(tolerance: &Tolerance, cycles: &CycleToRTMapping<MS1CycleIndex>) -> Self {
-        let mobility = MobilityFit::Configured {
-            window: tolerance.mobility.clone(),
-        };
+    pub fn broad(
+        tolerance: &Tolerance,
+        run_mobility: MobilityAxis,
+        cycles: &CycleToRTMapping<MS1CycleIndex>,
+    ) -> Self {
+        let mobility = MobilityFit::before_calibration(run_mobility, &tolerance.mobility);
         Self::whole_run(mobility, tolerance, cycles)
     }
 
@@ -216,7 +219,7 @@ mod tests {
         // Cycle RTs that run backwards give no acquisition range.
         let backwards = CycleToRTMapping::new(vec![900_000, 60_000]);
         let peak = configured().peak_tolerance();
-        let broad = QueryBounds::broad(&configured(), &backwards);
+        let broad = QueryBounds::broad(&configured(), MobilityAxis::Ook0, &backwards);
         let curve = QueryBounds::new(curve(), unmeasured(), peak, &backwards);
         for bounds in [&broad, &curve] {
             for library_rt in [None, Some(LibraryRT(200.0))] {
@@ -230,7 +233,7 @@ mod tests {
 
     #[test]
     fn raw_search_scores_the_full_run_with_configured_tolerances() {
-        let bounds = QueryBounds::broad(&configured(), &cycles());
+        let bounds = QueryBounds::broad(&configured(), MobilityAxis::Ook0, &cycles());
         for library_rt in [None, Some(LibraryRT(200.0)), Some(LibraryRT(-1000.0))] {
             let rt = bounds.primary(library_rt).unwrap();
             assert!(rt.center().is_none());

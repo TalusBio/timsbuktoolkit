@@ -9,17 +9,20 @@ use sha2::{
     Digest,
     Sha256,
 };
-use timscentroid::MobilityKind;
 use timscentroid::cycles::DroppedCycle;
-use timscentroid::dimension::FAIMS_CV_LABEL;
 use timscentroid::geometry::{
     QuadrupoleIsolationScheme,
     RingShape,
 };
+use timscentroid::rejected_peaks::RejectedPeaks;
 use timscentroid::rt_mapping::{
     MS1CycleIndex,
     RTIndex,
     WindowCycleIndex,
+};
+use timscentroid::{
+    MobilityAxis,
+    UnreadAxis,
 };
 use timsquery::models::PrecursorFilter;
 use timsquery::{
@@ -118,6 +121,7 @@ impl RunInput<'_> {
             cycle_count: acquisition.cycle_count,
             rt_range_seconds: acquisition.rt_range_seconds,
             dropped_cycles: &report.dropped_cycles,
+            rejected_peaks: report.rejected_peaks,
             timsseek_version: env!("CARGO_PKG_VERSION"),
             timsseek_git_sha: option_env!("TIMSSEEK_GIT_SHA"),
             config_hash: self.config_hash,
@@ -148,6 +152,8 @@ struct RunSummary<'a> {
     rt_range_seconds: [f64; 2],
     /// Incomplete acquisition cycles dropped while indexing.
     dropped_cycles: &'a [DroppedCycle],
+    /// Peaks the reader left out of the index.
+    rejected_peaks: RejectedPeaks,
     timsseek_version: &'static str,
     /// `None` for a build outside a git checkout.
     timsseek_git_sha: Option<&'static str>,
@@ -268,6 +274,7 @@ impl<'a> Outcome<'a> {
             targets_at_10pct_qval,
             phase3_skips,
             dropped_cycles: _,
+            rejected_peaks: _,
         } = report;
         assert_eq!(scored.total(), *total_scored);
         assert!(written.targets <= scored.targets);
@@ -374,8 +381,8 @@ impl Acquisition {
         Self {
             kind,
             faims_present: matches!(
-                index.mobility_kind(),
-                MobilityKind::Unsupported(label) if label == FAIMS_CV_LABEL
+                index.mobility_axis(),
+                MobilityAxis::Unread(UnreadAxis::FaimsVoltage)
             ),
             cycle_count,
             rt_range_seconds: [
@@ -408,10 +415,10 @@ impl AcquisitionKind {
                 RingShape::Aabb { im, mz: _ } => *im != (0.0, 2.0),
                 RingShape::Trapezoid { .. } | RingShape::Polygon(_) => true,
             });
-        match (index.mobility_kind(), mobility_bounded) {
-            (MobilityKind::Ook0, true) => Self::DiaPasef,
-            (MobilityKind::Ook0, false)
-            | (MobilityKind::Absent | MobilityKind::Unsupported(_), true | false) => {
+        match (index.mobility_axis(), mobility_bounded) {
+            (MobilityAxis::Ook0, true) => Self::DiaPasef,
+            (MobilityAxis::Ook0, false)
+            | (MobilityAxis::Absent | MobilityAxis::Unread(_), true | false) => {
                 if alternates_windows(index) {
                     Self::StaggeredDia
                 } else {
@@ -560,6 +567,10 @@ mod tests {
                 window_groups_expected: 2,
             }]
             .into(),
+            rejected_peaks: RejectedPeaks {
+                intensity_negative: 3,
+                ..RejectedPeaks::default()
+            },
             ..PipelineReport::default()
         };
         let phase3_timing = json!({
@@ -662,6 +673,11 @@ mod tests {
                 "first_frame": 7, "rt_seconds": 0.25, "has_ms1": true,
                 "window_groups_present": 1, "window_groups_expected": 2
             }],
+            "rejected_peaks": {
+                "mz_not_finite": 0, "intensity_not_finite": 0,
+                "intensity_negative": report.rejected_peaks.intensity_negative,
+                "intensity_zero": 0
+            },
             "timsseek_version": env!("CARGO_PKG_VERSION"),
             "timsseek_git_sha": option_env!("TIMSSEEK_GIT_SHA"),
             "config_hash": "config-digest",
@@ -729,7 +745,7 @@ mod tests {
                 QuadrupoleIsolationScheme::from_xxyy([(lower, lower + 12.0, 0.0, 2.0)].into_iter());
             ms2.push((isolation, peaks.with_frame_presence(present.to_vec())));
         }
-        IndexedTimstofPeaks::from_parts(ms1, ms2).with_mobility_kind(MobilityKind::Absent)
+        IndexedTimstofPeaks::from_parts(ms1, ms2).with_mobility_axis(MobilityAxis::Absent)
     }
 
     #[test]

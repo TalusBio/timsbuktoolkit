@@ -217,6 +217,8 @@ pub struct PipelineReport {
 
     /// Incomplete acquisition cycles dropped while indexing; empty for a clean run.
     pub dropped_cycles: Vec<timscentroid::cycles::DroppedCycle>,
+    /// Peaks the reader left out of the index.
+    pub rejected_peaks: timscentroid::rejected_peaks::RejectedPeaks,
 }
 
 /// Terminal state of a run. `Completed` is the normal happy path; `Aborted`

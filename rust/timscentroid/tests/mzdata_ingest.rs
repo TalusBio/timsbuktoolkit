@@ -8,7 +8,7 @@
 
 #![cfg(feature = "mzdata")]
 
-use timscentroid::MobilityKind;
+use timscentroid::MobilityAxis;
 use timscentroid::reader::mzdata::from_mzml_file;
 
 #[test]
@@ -21,9 +21,9 @@ fn ingests_real_thermo_dia_mzml() {
         .expect("from_mzml_file should succeed on a centroided DIA mzML");
 
     // Thermo Astral DIA carries FAIMS CV (value 0) → Unsupported, NOT Ook0.
-    println!("mobility_kind = {:?}", idx.mobility_kind());
+    println!("mobility_axis = {:?}", idx.mobility_axis());
     assert!(
-        !matches!(idx.mobility_kind(), MobilityKind::Ook0),
+        !matches!(idx.mobility_axis(), MobilityAxis::Ook0),
         "mzML must never resolve to a searchable TIMS axis"
     );
 

@@ -127,7 +127,7 @@ impl SearchSetup<'_> {
             &scorer.index,
             calibration_library,
             &calibrants,
-            &self.config.analysis.tolerance,
+            broad,
             &self.config.calibration,
         );
         report.phase1_detail = calibrants.timings;
@@ -146,11 +146,7 @@ impl SearchSetup<'_> {
             "  MS1 m/z: {}   MS2 m/z: {}   mobility: {}",
             mz_summary(&calibration.ms1_mz.fit),
             mz_summary(&calibration.ms2_mz.fit),
-            if scorer.index.mobility_kind().is_scoreable() {
-                mobility_summary(&calibration.mobility.fit)
-            } else {
-                "disabled (no searchable axis)".to_owned()
-            },
+            mobility_summary(&calibration.mobility.fit),
         );
 
         let calibration_path = output_dir.join("calibration.json");
@@ -206,6 +202,7 @@ fn mz_summary(fit: &MzFit) -> String {
 
 fn mobility_summary(fit: &MobilityFit) -> String {
     match fit {
+        MobilityFit::Absent => "not used, the run has no 1/K0".to_owned(),
         MobilityFit::MzAndCharge { model, window: _ } => {
             let widths = model
                 .summary()
