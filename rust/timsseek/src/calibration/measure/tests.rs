@@ -81,7 +81,17 @@ impl timsquery::QueriableData<ObservedSpectrum<'_, IonAnnot>> for TestIndex {
         query: &mut ObservedSpectrum<'_, IonAnnot>,
         tolerance: &timsquery::PeakTolerance,
     ) {
-        use timsquery::models::aggregators::spectrum_agg::MsLevel;
+        use timsquery::models::aggregators::spectrum_agg::{
+            MatchedPeak,
+            MsLevel,
+        };
+        let matched = |level, reference_mz, observed: f64| MatchedPeak {
+            level,
+            reference_mz,
+            mz: observed as f32,
+            mobility_ook0: 1.01,
+            intensity: 100.0,
+        };
 
         self.queries
             .lock()
@@ -92,7 +102,7 @@ impl timsquery::QueriableData<ObservedSpectrum<'_, IonAnnot>> for TestIndex {
                 let observed = mz * (1.0 + ppm * 1e-6);
                 values.add(100.0, observed, 1.01);
                 if label >= 0 {
-                    (query.observe_peak)(MsLevel::Ms1, mz, observed as f32);
+                    (query.observe_peak)(matched(MsLevel::Ms1, mz, observed));
                 }
             }
         }
@@ -100,7 +110,7 @@ impl timsquery::QueriableData<ObservedSpectrum<'_, IonAnnot>> for TestIndex {
             for ppm in [-12.0, 0.0, 6.0] {
                 let observed = mz * (1.0 + ppm * 1e-6);
                 values.add(100.0, observed, 1.01);
-                (query.observe_peak)(MsLevel::Ms2, mz, observed as f32);
+                (query.observe_peak)(matched(MsLevel::Ms2, mz, observed));
             }
         }
     }
@@ -331,7 +341,8 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
             fit: Err(NoCurve::NoFit),
             timings: PrescoreTimings::default(),
         };
-        let measured = measure_calibrants(&scorer.index, &lib, &calibrants, &broad, &config);
+        let measured =
+            measure_calibrants(&scorer.index, &lib, &identity, &calibrants, &broad, &config);
         assert_eq!(
             measured.rt.fit,
             RtFit::WholeRun {
@@ -367,7 +378,7 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 assert_eq!(table.ms1_mobility, [None]);
             }
             MobilityFit::Configured { .. } => panic!("the calibrant's mobility was seen"),
-            MobilityFit::MzAndCharge { .. } => panic!("one calibrant gives no model"),
+            MobilityFit::Fitted { .. } => panic!("one calibrant gives no model"),
         }
         let queries = scorer.index.queries.lock().unwrap();
         // The first query measures m/z errors at the configured tolerance. They
@@ -391,6 +402,11 @@ fn calibration_measures_at_observed_apex_without_library_rt_or_with_failed_rt_fi
                 1 + usize::from(has_mobility)
             );
         }
+        // Another library's 1/K0 cannot correct the main one's.
+        let to_main = RtLink::to_main(&lib);
+        let separate =
+            measure_calibrants(&scorer.index, &lib, &to_main, &calibrants, &broad, &config);
+        assert_eq!(separate.calibrants.library_mobility, [None]);
     }
 }
 
@@ -406,7 +422,8 @@ fn a_library_without_mobility_is_searched_where_the_calibrants_were_seen() {
         TargetColumnsBuilder,
     };
 
-    let fragments = ["y3", "y4", "y5"].map(|label| (IonAnnot::try_from(label).unwrap(), 300.0));
+    let fragments = [("y3", 300.0), ("y4", 350.0), ("y5", 400.0)]
+        .map(|(label, mz)| (IonAnnot::try_from(label).unwrap(), mz));
     let mut builder = TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
     for i in 0..80 {
         builder.push_row(Row {
@@ -450,7 +467,8 @@ fn a_library_without_mobility_is_searched_where_the_calibrants_were_seen() {
     };
     let config = CalibrationConfig::default();
     let broad = QueryBounds::broad(&searched, index.mobility_axis(), index.ms1_cycle_mapping());
-    let calibration = measure_calibrants(&index, &library, &calibrants, &broad, &config);
+    let link = RtLink::identity();
+    let calibration = measure_calibrants(&index, &library, &link, &calibrants, &broad, &config);
     let scoring = calibration.scoring(&searched, index.ms1_cycle_mapping());
     for query in library.iter() {
         let mobility = scoring.bounds().primary_mobility(&query);

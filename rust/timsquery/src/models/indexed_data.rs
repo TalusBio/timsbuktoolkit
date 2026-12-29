@@ -62,6 +62,7 @@
 //! This allows queries like "all retention times" while still filtering by m/z and mobility.
 
 use crate::models::aggregators::spectrum_agg::{
+    MatchedPeak,
     MsLevel,
     ObservedSpectrum,
 };
@@ -245,13 +246,13 @@ impl FragmentScan<'_> {
     fn add_spectrum<FH: KeyLike, V: PeakAddable<WindowCycleIndex>>(
         &self,
         spectrum: &mut SpectralCollector<FH, V>,
-        mut observe_peak: impl FnMut(MsLevel, f64, f32),
+        mut observe_peak: impl FnMut(MatchedPeak),
     ) {
         for ((_, mz), ion) in spectrum.iter_mut_fragments() {
             self.for_each_peak(*mz, |peak| {
                 *ion += *peak;
                 if peak.intensity > 0.0 {
-                    observe_peak(MsLevel::Ms2, *mz, peak.mz);
+                    observe_peak(MatchedPeak::new(MsLevel::Ms2, *mz, peak));
                 }
             });
         }
@@ -415,7 +416,7 @@ impl<FH: KeyLike, V: PeakAddable<MS1CycleIndex> + PeakAddable<WindowCycleIndex>>
     QueriableData<SpectralCollector<FH, V>> for IndexedTimstofPeaks
 {
     fn add_query(&self, aggregator: &mut SpectralCollector<FH, V>, tolerance: &PeakTolerance) {
-        add_spectral_query(self, aggregator, tolerance, |_, _, _| {});
+        add_spectral_query(self, aggregator, tolerance, |_| {});
     }
 }
 
@@ -460,7 +461,7 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
         });
         let apex_cycle = query.apex_cycle;
         assert!(matches!(core.ms2_cycle_range, Restricted(rt) if rt.contains(apex_cycle)));
-        add_spectral_precursors(self, spectrum, &core, tolerance, |_, _, _| {});
+        add_spectral_precursors(self, spectrum, &core, tolerance, |_| {});
 
         let profile = core.with_quad_ranges(std::iter::once(query.profile.quadrupole_mz_range()));
         let both = core.quad_ranges.clone().chain(profile.quad_ranges.clone());
@@ -486,7 +487,7 @@ impl<FH: KeyLike> QueriableData<ProfiledSpectrum<'_, FH>> for IndexedTimstofPeak
                     ),
                     (true, None) => {
                         scan.mobility = core.constrain_im_for_quadrupole(geometry);
-                        scan.add_spectrum(spectrum, |_, _, _| {});
+                        scan.add_spectrum(spectrum, |_| {});
                     }
                     (false, Some(sums)) => {
                         scan.mobility = profile.constrain_im_for_quadrupole(geometry);
@@ -505,7 +506,7 @@ fn add_spectral_query<
     index: &IndexedTimstofPeaks,
     aggregator: &mut SpectralCollector<FH, V>,
     tolerance: &PeakTolerance,
-    mut observe_peak: impl FnMut(MsLevel, f64, f32),
+    mut observe_peak: impl FnMut(MatchedPeak),
 ) {
     let ranges = query_ranges(&*aggregator, tolerance, index.mobility_axis(), |rt| {
         index.rt_ms_to_cycle_index(rt)
@@ -522,7 +523,7 @@ fn add_spectral_precursors<FH: KeyLike, V: PeakAddable<MS1CycleIndex>>(
     aggregator: &mut SpectralCollector<FH, V>,
     ranges: &QueryRanges<impl Clone>,
     tolerance: &PeakTolerance,
-    mut observe_peak: impl FnMut(MsLevel, f64, f32),
+    mut observe_peak: impl FnMut(MatchedPeak),
 ) {
     aggregator
         .iter_mut_precursors()
@@ -531,7 +532,7 @@ fn add_spectral_precursors<FH: KeyLike, V: PeakAddable<MS1CycleIndex>>(
             index.for_each_ms1_peak(mz_range, ranges.ms1_cycle_range, ranges.im_range, |peak| {
                 *ion += *peak;
                 if label >= 0 && peak.intensity > 0.0 {
-                    observe_peak(MsLevel::Ms1, mz, peak.mz);
+                    observe_peak(MatchedPeak::new(MsLevel::Ms1, mz, peak));
                 }
             });
         });
@@ -1118,7 +1119,9 @@ mod mz_tolerance_tests {
             index.add_query(
                 &mut ObservedSpectrum {
                     spectrum: &mut stats,
-                    observe_peak: &mut |level, reference, mz| observed.push((level, reference, mz)),
+                    observe_peak: &mut |peak| {
+                        observed.push((peak.level, peak.reference_mz, peak.mz))
+                    },
                 },
                 &tolerance,
             );

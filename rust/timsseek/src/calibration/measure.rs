@@ -32,11 +32,12 @@ use rt_calibration::RtFit;
 
 use super::CalibrationConfig;
 use super::intensity_scale::measure_ms2_intensity_per_count;
+use super::link::RtLink;
 use super::mobility::{
-    FragmentConsensus,
     MobilityCalibration,
     MobilityFit,
 };
+use super::mobility_peak::MobilityPeak;
 use super::mz::{
     MzCalibration,
     MzErrorSamples,
@@ -128,6 +129,7 @@ impl ScoringCalibration {
 pub fn measure_calibrants<I>(
     index: &I,
     library: &ReferenceLibrary,
+    link: &RtLink,
     calibrants: &Calibrants,
     searched: &QueryBounds,
     config: &CalibrationConfig,
@@ -140,7 +142,7 @@ where
         fit,
         timings: _,
     } = calibrants;
-    let mut table = CalibrantTable::new(library, picks, fit.as_ref().ok());
+    let mut table = CalibrantTable::new(library, link, picks, fit.as_ref().ok());
     let half_width = config.calibration_query_rt_window_minutes;
     let around_apex = RtTolerance::Minutes((half_width, half_width));
     let apexes: Vec<CalibrantApex> = picks
@@ -200,8 +202,8 @@ where
     );
     match &mobility.fit {
         MobilityFit::Absent => {}
-        MobilityFit::MzAndCharge { model, window: _ } => {
-            info!(?model, "Mobility is predicted from m/z and charge");
+        MobilityFit::Fitted { model, window: _ } => {
+            info!(?model, "Mobility is fitted to the calibrants");
         }
         MobilityFit::RunWide { window } | MobilityFit::Configured { window } => {
             if n_ms2_mobility > 0 {
@@ -237,6 +239,9 @@ pub(super) struct CalibrantApex {
     pub(super) mobility: ResolvedMobility,
 }
 
+/// Fewest fragments whose shared mobility is trusted.
+const MIN_FRAGMENTS_WITH_MOBILITY: usize = 3;
+
 type ApexSpectrum = SpectralCollector<IonAnnot, MzMobilityStatsCollector>;
 
 /// The m/z errors of the peaks of every calibrant in its RT window; their means
@@ -263,8 +268,8 @@ where
         index.add_query(
             &mut ObservedSpectrum {
                 spectrum: &mut spectrum,
-                observe_peak: &mut |level, reference, observed| {
-                    samples.observe_peak(level, reference, observed);
+                observe_peak: &mut |peak| {
+                    samples.observe_peak(peak.level, peak.reference_mz, peak.mz);
                 },
             },
             tolerance,
@@ -291,7 +296,8 @@ where
     I: ScorerQueriable + for<'a> timsquery::QueriableData<ObservedSpectrum<'a, IonAnnot>>,
 {
     let mut ms1_errors_pct = Vec::with_capacity(rows.len());
-    let mut fragments = FragmentConsensus::new();
+    let mut precursor = MobilityPeak::default();
+    let mut fragments = MobilityPeak::default();
     let mut spectrum = ApexSpectrum::with_capacity(library.ion_limits());
     for &row in rows {
         let library_mobility = table.library_mobility[row];
@@ -299,26 +305,27 @@ where
         let item = library.item_at(apex.flat);
         let query = ExtractionQuery::new(&item, apex.rt, apex.mobility);
         spectrum.reset_with(&query);
+        precursor.clear();
+        fragments.clear();
         index.add_query(
             &mut ObservedSpectrum {
                 spectrum: &mut spectrum,
-                observe_peak: &mut |_, _, _| {},
+                observe_peak: &mut |peak| match peak.level {
+                    MsLevel::Ms1 => precursor.add(peak),
+                    MsLevel::Ms2 => fragments.add(peak),
+                },
             },
             tolerance,
         );
-        let ms1_mobility = MzMobilityOffsets::new(&spectrum).mean_ms1().mobility;
+        let ms1_mobility = precursor.center(1);
         ms1_errors_pct.extend(
             ms1_mobility
                 .zip(library_mobility)
-                .map(|(observed, library)| (observed - library) / library * 100.),
+                .map(|(observed, library)| (observed as f32 - library) / library * 100.),
         );
-        table.ms1_mobility[row] = ms1_mobility.map(f64::from);
+        table.ms1_mobility[row] = ms1_mobility;
         // MS2 is measured independently of precursor visibility.
-        table.ms2_mobility[row] = fragments.consensus(
-            spectrum
-                .iter_fragments()
-                .filter_map(|(_, v)| Some((v.mean_mobility().ok()?, v.weight()))),
-        );
+        table.ms2_mobility[row] = fragments.center(MIN_FRAGMENTS_WITH_MOBILITY);
     }
     ms1_errors_pct
 }

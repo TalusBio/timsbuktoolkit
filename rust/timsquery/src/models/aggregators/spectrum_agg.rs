@@ -186,12 +186,39 @@ pub enum MsLevel {
     Ms2,
 }
 
-/// Collect spectral statistics and visit individual matched peaks with their
-/// reference m/z and observed m/z. MS1 control channels (negative isotopes)
-/// still accumulate statistics but are excluded from the observer.
+/// A peak that matched an ion of the query.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatchedPeak {
+    pub level: MsLevel,
+    /// The m/z of the ion it matched.
+    pub reference_mz: f64,
+    pub mz: f32,
+    pub mobility_ook0: f32,
+    pub intensity: f32,
+}
+
+impl MatchedPeak {
+    pub(crate) fn new<T: RTIndex>(
+        level: MsLevel,
+        reference_mz: f64,
+        peak: &IndexedPeak<T>,
+    ) -> Self {
+        Self {
+            level,
+            reference_mz,
+            mz: peak.mz,
+            mobility_ook0: peak.mobility_ook0.to_f32(),
+            intensity: peak.intensity,
+        }
+    }
+}
+
+/// Collect spectral statistics and visit individual matched peaks. MS1 control
+/// channels (negative isotopes) still accumulate statistics but are excluded from
+/// the observer.
 pub struct ObservedSpectrum<'a, T: KeyLike> {
     pub spectrum: &'a mut SpectralCollector<T, MzMobilityStatsCollector>,
-    pub observe_peak: &'a mut (dyn FnMut(MsLevel, f64, f32) + Send + Sync),
+    pub observe_peak: &'a mut (dyn FnMut(MatchedPeak) + Send + Sync),
 }
 
 #[derive(Debug, Clone, Copy, Default)]

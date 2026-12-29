@@ -36,6 +36,41 @@ pub fn lnmean(vals: &[f64]) -> f64 {
     (sum / vals.len() as f64).exp()
 }
 
+/// Sums of a weighted least-squares fit of `N` coefficients.
+///
+/// The rows of `gram` are separate arrays because LLVM 23 miscompiles these sums
+/// on Apple Silicon when they go into one flat `Vec`
+/// (<https://github.com/llvm/llvm-project/issues/237380>).
+pub(crate) struct NormalEquations<const N: usize> {
+    gram: [[f64; N]; N],
+    rhs: [f64; N],
+}
+
+impl<const N: usize> NormalEquations<N> {
+    pub(crate) fn new() -> Self {
+        Self {
+            gram: [[0.; N]; N],
+            rhs: [0.; N],
+        }
+    }
+
+    pub(crate) fn add(&mut self, inputs: &[f64; N], measured: f64, weight: f64) {
+        for i in 0..N {
+            self.rhs[i] += weight * inputs[i] * measured;
+            for j in 0..N {
+                self.gram[i][j] += weight * inputs[i] * inputs[j];
+            }
+        }
+    }
+
+    /// The coefficients, or `None` if the rows do not determine them.
+    pub(crate) fn solve(self) -> Option<[f64; N]> {
+        solve_gauss(self.gram.concat(), self.rhs.to_vec(), N)?
+            .try_into()
+            .ok()
+    }
+}
+
 /// Solve `A x = b` for a row-major `n x n` matrix `A` via Gaussian elimination
 /// with partial pivoting. Returns `None` if `A` is singular. `A` and `b` are
 /// consumed (used as scratch).
@@ -87,7 +122,66 @@ pub(crate) fn solve_gauss(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::solve_gauss;
+    use super::{
+        NormalEquations,
+        solve_gauss,
+    };
+    use std::hint::black_box;
+
+    const ROW: [f64; 5] = [1., 2., 3., 4., 5.];
+
+    #[inline(never)]
+    fn sums(rows: &[[f64; 5]], weight: f64) -> NormalEquations<5> {
+        let mut sums = NormalEquations::new();
+        for row in rows {
+            sums.add(row, 1., weight);
+        }
+        sums
+    }
+
+    #[test]
+    fn normal_equations_sum_the_right_products() {
+        let sums = sums(black_box(&[ROW]), black_box(1.));
+        assert_eq!(sums.rhs, ROW);
+        assert_eq!(sums.gram, ROW.map(|a| ROW.map(|b| a * b)));
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        not(debug_assertions)
+    ))]
+    #[inline(never)]
+    fn sums_in_flat_vecs(rows: &[[f64; 5]], weight: f64) -> (Vec<f64>, Vec<f64>) {
+        let mut gram = vec![0.; 25];
+        let mut rhs = vec![0.; 5];
+        for row in rows {
+            for i in 0..5 {
+                rhs[i] += weight * row[i];
+                for j in 0..5 {
+                    gram[5 * i + j] += weight * row[i] * row[j];
+                }
+            }
+        }
+        (gram, rhs)
+    }
+
+    /// Fails once the compiler gets the flat version right.
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_vendor = "apple",
+        not(debug_assertions)
+    ))]
+    #[test]
+    fn llvm_237380_still_miscompiles_flat_sums() {
+        let sums = sums_in_flat_vecs(black_box(&[ROW]), black_box(1.));
+        let right = (ROW.map(|a| ROW.map(|b| a * b)).concat(), ROW.to_vec());
+        assert_ne!(
+            sums, right,
+            "LLVM #237380 no longer shows. If the fix is in this Rust, drop the note on \
+             `NormalEquations` and turn this into an `assert_eq!`"
+        );
+    }
 
     #[test]
     fn solve_gauss_matches_hand_solved_2x2() {

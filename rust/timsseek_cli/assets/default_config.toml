@@ -116,7 +116,9 @@ dp_lookback = 30
 ## ± fallback_mz_ppm and a warning shows their histogram. Libraries without
 ## decoys are not calibrated and always use the fallback. It never widens the
 ## first-pass tolerance, and Absolute tolerances are used as set.
-## The MS2 mobility fit predicts 1/K0 from m/z and numeric charge.
+## The MS2 mobility fit predicts 1/K0 from m/z, numeric charge and the library's
+## 1/K0 times a fitted weight. Without a library 1/K0, or with a separate
+## --calib-lib, it uses m/z and charge alone.
 ## Fit log(half-width) = a + b / charge to log(mobility_sigma * 1.4826 * MAD)
 ## of residuals for charges with >=32 observations, weighted by count.
 ## All positive charges use this curve with a 0.001 1/K0 half-width floor.
