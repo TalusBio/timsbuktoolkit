@@ -116,8 +116,16 @@ struct QueryRanges<M> {
     /// Ranges of precursor m/z. A window that meets any of them is read.
     quad_ranges: M,
     im_range: OptionallyRestricted<TupleRange<f16>>,
+    /// [`searched_mobility`]; unrestricted only without a mobility axis.
+    ms2_im_range: OptionallyRestricted<TupleRange<f16>>,
     ms1_cycle_range: OptionallyRestricted<TupleRange<MS1CycleIndex>>,
     ms2_cycle_range: OptionallyRestricted<TupleRange<WindowCycleIndex>>,
+}
+
+/// The mobilities at which a query with this window may read fragments, before
+/// each isolation window clips them. Without a window, all of them.
+pub fn searched_mobility(window: OptionallyRestricted<TupleRange<f16>>) -> TupleRange<f16> {
+    window.unwrap_or(TupleRange::try_new(f16::ZERO, f16::MAX).expect("ordered bounds"))
 }
 
 /// The mobilities within `mobility` at which a window lets any of `mz_ranges`
@@ -142,10 +150,11 @@ fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
     run_mobility: &MobilityKind,
     rt_ms_to_cycle: F,
 ) -> QueryRanges<impl Iterator<Item = TupleRange<f32>> + Clone + use<FH, Q, F>> {
-    let im_range = if run_mobility.is_filterable() {
-        query.mobility().window_f16()
+    let (im_range, ms2_im_range) = if run_mobility.is_filterable() {
+        let window = query.mobility().window_f16();
+        (window, Restricted(searched_mobility(window)))
     } else {
-        Unrestricted
+        (Unrestricted, Unrestricted)
     };
     let ms1_cycle_range = Restricted(query.rt().cycle_range(rt_ms_to_cycle));
     let ms2_cycle_range = ms1_to_ms2_cycle_range(&ms1_cycle_range);
@@ -154,6 +163,7 @@ fn query_ranges<FH: KeyLike, Q: HasQueryData<FH>, F: Fn(u32) -> MS1CycleIndex>(
         ms2_mz: tolerance.ms2,
         quad_ranges: tolerance.isolation_ranges(isolation_mzs(query.precursor_mono_mz())),
         im_range,
+        ms2_im_range,
         ms1_cycle_range,
         ms2_cycle_range,
     }
@@ -166,6 +176,7 @@ impl<M: Iterator<Item = TupleRange<f32>> + Clone> QueryRanges<M> {
             ms2_mz: self.ms2_mz,
             quad_ranges,
             im_range: self.im_range,
+            ms2_im_range: self.ms2_im_range,
             ms1_cycle_range: self.ms1_cycle_range,
             ms2_cycle_range: self.ms2_cycle_range,
         }
@@ -173,7 +184,7 @@ impl<M: Iterator<Item = TupleRange<f32>> + Clone> QueryRanges<M> {
 
     fn intersects(&self, geometry: &QuadrupoleIsolationScheme) -> bool {
         let im_range = self
-            .im_range
+            .ms2_im_range
             .map(|r| (r.start().to_f64(), r.end().to_f64()))
             .unwrap_or((f64::MIN, f64::MAX));
         self.quad_ranges
@@ -190,7 +201,7 @@ impl<M: Iterator<Item = TupleRange<f32>> + Clone> QueryRanges<M> {
         mut visit: impl FnMut(&QuadrupoleIsolationScheme, FragmentScan<'_>),
     ) {
         for (geometry, peaks) in
-            index.filter_precursor_ranges(self.quad_ranges.clone(), self.im_range)
+            index.filter_precursor_ranges(self.quad_ranges.clone(), self.ms2_im_range)
         {
             let scan = FragmentScan {
                 peaks,
@@ -210,7 +221,7 @@ impl<M: Iterator<Item = TupleRange<f32>> + Clone> QueryRanges<M> {
         &self,
         quad_info: &QuadrupoleIsolationScheme,
     ) -> OptionallyRestricted<TupleRange<f16>> {
-        self.im_range.map(|x| {
+        self.ms2_im_range.map(|x| {
             let tmp = isolated_mobility(quad_info, self.quad_ranges.clone(), x);
             let tmp =
                 tmp.expect("Since we filtered based on the mz+ims there should always be a match");
@@ -835,6 +846,53 @@ mod mz_tolerance_tests {
         );
         assert_eq!(rows.values, [[16.0]]);
         assert_eq!(disjoint.iter_fragments().next().unwrap().1.weight(), 14.0);
+    }
+
+    /// One group steps over two isolation boxes. Only the lower one holds the
+    /// precursor, so a query without a mobility window reads that one alone.
+    #[test]
+    fn a_query_over_every_mobility_reads_only_where_its_precursor_was_isolated() {
+        let rts = || vec![0, 1000, 2000];
+        let precursors = vec![peak::<MS1CycleIndex>(500.0, 1.0)];
+        let (ms1, _) = IndexedPeakGroup::testing_new(precursors, CycleToRTMapping::new(rts()), 4);
+        let mut other_box = peak::<WindowCycleIndex>(300.0, 4.0);
+        other_box.mobility_ook0 = f16::from_f32(1.2);
+        let (ms2, _) = IndexedPeakGroup::testing_new(
+            vec![peak(300.0, 2.0), other_box],
+            CycleToRTMapping::new(rts()),
+            4,
+        );
+        let boxes = [(490.0, 510.0, 0.9, 1.1), (700.0, 720.0, 1.1, 1.3)];
+        let window = QuadrupoleIsolationScheme::from_xxyy(boxes.into_iter());
+        let index = IndexedTimstofPeaks::from_parts(ms1, vec![(window, ms2)]);
+        let source = OwnedTarget::<usize>::builder()
+            .id(1)
+            .rt_value(1.0)
+            .precursor(500.0, 2)
+            .precursor_labels(tinyvec::tiny_vec!(0))
+            .fragment_labels(tinyvec::tiny_vec!(0usize))
+            .fragment_mzs(vec![300.0])
+            .try_build()
+            .unwrap();
+        let rt = ResolvedRt::from_mapping(
+            RtSelection::FullRun,
+            &RtTolerance::Unrestricted,
+            index.ms1_cycle_mapping(),
+        )
+        .unwrap();
+        let every_mobility = ResolvedMobility::resolve(
+            None,
+            &crate::models::tolerance::MobilityTolerance::Unrestricted,
+        );
+        let query = ExtractionQuery::new(&source, rt, every_mobility);
+        let read = |index: &IndexedTimstofPeaks| {
+            let mut spectrum = SpectralCollector::<usize, MzMobilityStatsCollector>::new(&query);
+            index.add_query(&mut spectrum, &PeakTolerance::default());
+            spectrum.iter_fragments().next().unwrap().1.weight()
+        };
+        assert_eq!(read(&index), 2.0);
+        // Without a mobility axis there is nothing to tell the boxes apart by.
+        assert_eq!(read(&index.with_mobility_kind(MobilityKind::Absent)), 6.0);
     }
 
     #[test]

@@ -34,7 +34,10 @@ use timsquery::chemistry::analyte::{
 };
 use timsquery::chemistry::ontologies;
 use timsquery::models::capabilities::DecoyStrategy;
-use timsquery::models::indexed_data::isolated_mobility;
+use timsquery::models::indexed_data::{
+    isolated_mobility,
+    searched_mobility,
+};
 use timsquery::models::tolerance::isolation_mzs;
 use timsquery::utils::constants::PROTON_MASS;
 use timsquery::{
@@ -306,7 +309,7 @@ impl<'a, I: Ms2WindowAccess> ByIonRun<'a, I> {
         // The windows and mobilities the normal extraction reads for this query.
         let quad = self.peak.isolation_ranges(isolation_mzs(parent));
         let mobility = if self.has_mobility {
-            mobility.window_f16()
+            Restricted(searched_mobility(mobility.window_f16()))
         } else {
             Unrestricted
         };
