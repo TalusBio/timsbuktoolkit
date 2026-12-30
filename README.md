@@ -164,6 +164,8 @@ in a run where little passes can be most of it.
 
 Runs are told apart by name: the file's, or one given in front of it, as in
 `--raw-inputs plate2_A01::plate2/A01.d`. Two inputs of one name are an error.
+Text in front of `::` is a name only if it has no slash, so a file called
+`a::b.d` is passed as `./a::b.d`.
 
 A run searched with mass-shifted decoys (a library that has none) can be merged.
 Those that pass have no sequence to predict, so `merge` warns and leaves them out

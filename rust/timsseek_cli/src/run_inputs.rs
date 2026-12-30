@@ -226,6 +226,9 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
 
 /// Read each `[NAME::]URI`; an input without a name is named after its file.
 ///
+/// `::` is legal in a path, so only text without a separator before it is a name:
+/// `/data/a::b.d` is a path, and so is `./a::b.d`.
+///
 /// # Errors
 /// If a name cannot be a folder, or two inputs share one.
 fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
@@ -234,8 +237,10 @@ fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
     let mut seen: HashMap<String, String> = HashMap::with_capacity(inputs.len());
     for input in inputs {
         let (run_id, uri) = match input.split_once("::") {
-            Some((name, uri)) => (name.to_string(), expand_local_uri(uri)),
-            None => {
+            Some((name, uri)) if !name.contains(['/', '\\']) => {
+                (name.to_string(), expand_local_uri(uri))
+            }
+            Some(_) | None => {
                 let uri = expand_local_uri(input);
                 let name = sample_name_from_uri(&uri).ok_or_else(|| {
                     config_error(format!("cannot name a run after {uri}; pass NAME::{uri}"))
@@ -243,7 +248,7 @@ fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
                 (name, uri)
             }
         };
-        if matches!(run_id.as_str(), "" | "." | "..") || run_id.contains(['/', '\\']) {
+        if matches!(run_id.as_str(), "" | "." | "..") {
             return Err(config_error(format!(
                 "raw input {input:?}: the run name {run_id:?} cannot name a folder"
             )));
@@ -390,7 +395,11 @@ mod tests {
         assert_eq!(named[1].run_id, "d2");
         assert_eq!(named[1].uri, "s3://day=2/A01.d");
 
-        for bad in ["../b::A01.d", "::A01.d", "b::"] {
+        for path in ["/data/a::b.d", "./a::b.d", "s3://bucket/a::b.d"] {
+            assert_eq!(names(&[path]).unwrap()[0].uri, path);
+        }
+
+        for bad in ["..::A01.d", "::A01.d", "b::"] {
             assert!(names(&[bad]).is_err(), "{bad}");
         }
     }
