@@ -226,11 +226,12 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
 
 /// Read each `[NAME::]URI`; an input without a name is named after its file.
 ///
-/// `::` is legal in a path, so only text without a separator before it is a name:
-/// `/data/a::b.d` is a path, and so is `./a::b.d`.
+/// `::` is legal in a path. `a::b.d` names a run `a`; `file://a::b.d` and
+/// `/data/a::b.d` are paths.
 ///
 /// # Errors
-/// If a name cannot be a folder, or two inputs share one.
+/// If a given name has other characters than ASCII letters, digits, `-`, `_` and
+/// `.`, if a name cannot be a folder, or if two inputs share one.
 fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
     let config_error = |source| CliError::Config { source };
     let mut named = Vec::with_capacity(inputs.len());
@@ -238,6 +239,13 @@ fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
     for input in inputs {
         let (run_id, uri) = match input.split_once("::") {
             Some((name, uri)) if !name.contains(['/', '\\']) => {
+                let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+                if !name.chars().all(allowed) {
+                    return Err(config_error(format!(
+                        "raw input {input:?}: a run name takes ASCII letters, digits, '-', '_' and '.'; \
+                         if it is all one path, pass file://{input}"
+                    )));
+                }
                 (name.to_string(), expand_local_uri(uri))
             }
             Some(_) | None => {
@@ -395,11 +403,15 @@ mod tests {
         assert_eq!(named[1].run_id, "d2");
         assert_eq!(named[1].uri, "s3://day=2/A01.d");
 
-        for path in ["/data/a::b.d", "./a::b.d", "s3://bucket/a::b.d"] {
-            assert_eq!(names(&[path]).unwrap()[0].uri, path);
+        for (input, path) in [
+            ("file://a::b.d", "a::b.d"),
+            ("/data/a::b.d", "/data/a::b.d"),
+            ("s3://bucket/a::b.d", "s3://bucket/a::b.d"),
+        ] {
+            assert_eq!(names(&[input]).unwrap()[0].uri, path);
         }
 
-        for bad in ["..::A01.d", "::A01.d", "b::"] {
+        for bad in ["..::A01.d", "::A01.d", "b::", "my run::A01.d"] {
             assert!(names(&[bad]).is_err(), "{bad}");
         }
     }

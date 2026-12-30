@@ -61,9 +61,14 @@ pub fn is_remote_uri(uri: &str) -> bool {
 /// pass through unchanged. `Path::exists()` and `File::open()` don't
 /// recognise `~`; callers pulling paths from config files / non-shell
 /// sources should run this before any filesystem probe.
+///
+/// A `file://` prefix is dropped and the rest is the path, relative or not.
 pub fn expand_local_uri(uri: &str) -> String {
     if is_remote_uri(uri) {
         return uri.to_string();
+    }
+    if let Some(path) = uri.strip_prefix("file://") {
+        return path.to_string();
     }
     let home = std::env::var_os("HOME");
     match (uri, &home) {
@@ -252,6 +257,8 @@ mod tests {
         assert_eq!(expand_local_uri("~"), "/home/test");
         assert_eq!(expand_local_uri("/abs/path"), "/abs/path");
         assert_eq!(expand_local_uri("relative/path"), "relative/path");
+        assert_eq!(expand_local_uri("file:///abs/a::b.d"), "/abs/a::b.d");
+        assert_eq!(expand_local_uri("file://a::b.d"), "a::b.d");
         // Remote URIs pass through even if they start with ~ by accident.
         assert_eq!(expand_local_uri("s3://bkt/key"), "s3://bkt/key");
     }
