@@ -265,6 +265,7 @@ impl ReferenceLibrary {
                         charge: geom.charge(row),
                         rt: geom.rt(row),
                         mobility: geom.mobility(row),
+                        experiment_qvalue: geom.experiment_qvalue(row),
                         frags: &fragments,
                         analyte: analyte.as_input(),
                         entry_name: geom.entry_name(row),

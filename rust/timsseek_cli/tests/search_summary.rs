@@ -263,6 +263,32 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
     );
 }
 
+/// A library from `merge` says how sure the experiment is of each peptide.
+#[test]
+fn a_peptide_is_no_surer_in_a_run_than_in_its_experiment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (library, trace) = rescored_fixture();
+    let name = "MS:1003061|library spectrum name=PEPTIDAK\n";
+    let experiment = "[1]MS:1003275|other attribute name=timsseek:experiment_qvalue\n\
+                      [1]MS:1003276|other attribute value=0.25\n";
+    let library = library.replace(name, &format!("{name}{experiment}"));
+    write_search_inputs(dir.path(), &library, &trace);
+    let output = dir.path().join("out");
+    run_search(dir.path(), &output, "0.25", &["synthetic.mzML"]);
+
+    let results = open_results(&output.join("synthetic.mzML"), "rescored");
+    let rows: Result<Vec<_>, _> = results.get_row_iter(None).unwrap().collect();
+    let mut rows = rows.unwrap();
+    rows.retain(|row| column(row, "is_target") == &Field::Bool(true));
+    assert_eq!(rows.len(), 8);
+    for row in &rows {
+        let from_experiment = column(row, "sequence") == &Field::Str("PEPTIDAK".into());
+        let qvalue = if from_experiment { 0.25 } else { 0.125 };
+        assert_eq!(column(row, "qvalue"), &Field::Float(qvalue));
+        assert_eq!(column(row, "run_qvalue"), &Field::Float(0.125));
+    }
+}
+
 fn assert_rescored_counts(summary: &Value, targets_written: u32) {
     assert_eq!(summary["score_kind"], "rescored");
     assert_eq!(

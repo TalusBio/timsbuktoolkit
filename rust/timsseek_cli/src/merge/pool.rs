@@ -99,14 +99,6 @@ pub(super) struct Entry {
 }
 
 impl Entry {
-    /// The peptide's time: the mean of the runs that found it, else that of
-    /// its best run.
-    pub fn library_rt(&self) -> Option<f64> {
-        self.rt
-            .mean()
-            .or_else(|| self.best.library_rt.map(f64::from))
-    }
-
     fn combine(&mut self, other: Self) {
         if other.best.beats(&self.best) {
             self.best = other.best;
@@ -291,7 +283,7 @@ mod tests {
         let peptide = flat.entries.values().next().unwrap();
         assert_eq!(peptide.best.score, 5.0);
         assert_eq!(peptide.best.run_id.as_ref(), "b", "ties go by name");
-        assert_eq!(peptide.library_rt(), Some(13.0));
+        assert_eq!(peptide.rt.mean(), Some(13.0));
         assert_eq!(peptide.rt.deviation(), Some(3.0));
     }
 

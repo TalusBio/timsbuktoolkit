@@ -136,6 +136,10 @@ const ION_MOBILITY_DRIFT_TIME: u32 = 1_002_476;
 /// msspeculator's numeric competition group, carried as a project-defined
 /// name/value pair because no PSI-MS term identifies it.
 const MSSPECULATOR_DECOY_GROUP: &str = "msspeculator:decoy_group";
+/// Names the scale of normalized retention times.
+const RETENTION_SCALE: &str = "msspeculator:retention.normalized.scale";
+/// The q-value `timsseek merge` gives a peptide over its runs.
+const EXPERIMENT_QVALUE: &str = "timsseek:experiment_qvalue";
 const SELECTED_ION_MZ: mzcv::Curie = mzcv::curie!(MS:1000744);
 const EXPERIMENTAL_PRECURSOR_MZ: mzcv::Curie = mzcv::curie!(MS:1003208);
 const ISOLATION_WINDOW_TARGET_MZ: mzcv::Curie = mzcv::curie!(MS:1000827);
@@ -191,6 +195,15 @@ pub use filter::{
     FilterLibraryError,
     PrecursorMzRange,
     filter_mzspeclib,
+};
+mod write;
+pub use write::{
+    Fact,
+    LibraryEntry,
+    LibraryHeader,
+    LibraryPeak,
+    LibraryWriter,
+    SpectraOrigin,
 };
 
 /// Whether `accession` names a decoy spectrum.
@@ -375,6 +388,7 @@ fn read_counting_degradation(
             charge: row.charge,
             rt,
             mobility: row.mobility,
+            experiment_qvalue: row.experiment_qvalue,
             frags: &row.frags,
             analyte: row.analyte.as_input(),
             entry_name: row.entry_name.as_deref(),
@@ -522,6 +536,7 @@ struct SpectrumRow {
     entry_name: Option<String>,
     charge: u8,
     mobility: Option<f32>,
+    experiment_qvalue: Option<f32>,
     is_decoy: bool,
     declared_group: Option<DeclaredGroup>,
     analyte: crate::chemistry::analyte::Analyte,
@@ -649,6 +664,7 @@ impl SpectrumRow {
                 .then(|| spectrum.description.id.clone()),
             charge: charge(spectrum, peptidoform),
             mobility: mobility(spectrum),
+            experiment_qvalue: experiment_qvalue(spectrum)?,
             is_decoy: is_decoy(spectrum)?,
             declared_group: declared_group(spectrum)?,
             analyte,
@@ -848,7 +864,7 @@ fn normalized_rt_axis(header: HeaderView<'_>) -> RtAxis {
     let scale = header
         .attributes()
         .by_accession(mzcv::curie!(MS:1003275))
-        .find(|attr| attr.raw_value() == "msspeculator:retention.normalized.scale")
+        .find(|attr| attr.raw_value() == RETENTION_SCALE)
         .and_then(|attr| attr.group())
         .and_then(|group| group.by_accession(mzcv::curie!(MS:1003276)).next())
         .map(|value| value.raw_value().to_owned());
@@ -869,6 +885,20 @@ fn mobility(spectrum: &Spectrum) -> Option<f32> {
             .and_then(|p| p.value.to_f32().ok())
     };
     read(INVERSE_REDUCED_MOBILITY).or_else(|| read(ION_MOBILITY_DRIFT_TIME))
+}
+
+fn experiment_qvalue(spectrum: &Spectrum) -> Result<Option<f32>, TargetReadingError> {
+    let params = &spectrum.description.params;
+    let Some(param) = params.iter().find(|p| p.name == EXPERIMENT_QVALUE) else {
+        return Ok(None);
+    };
+    match param.value.to_f32() {
+        Ok(qvalue) if (0.0..=1.0).contains(&qvalue) => Ok(Some(qvalue)),
+        _ => Err(TargetReadingError::SpeclibParse(format!(
+            "spectrum {}: {EXPERIMENT_QVALUE} must be between 0 and 1, got {}",
+            spectrum.key, param.value
+        ))),
+    }
 }
 
 /// Whether the library shipped this entry as a decoy.

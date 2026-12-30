@@ -172,6 +172,8 @@ pub struct Row<'a, L: KeyLike> {
     pub charge: u8,
     pub rt: Option<crate::models::RtCoordinate<'a>>,
     pub mobility: Option<f32>,
+    /// The q-value a merge of several runs gave this entry.
+    pub experiment_qvalue: Option<f32>,
     pub frags: &'a [(L, f64)],
     pub analyte: AnalyteInput<'a>,
     pub entry_name: Option<&'a str>,
@@ -205,6 +207,7 @@ impl<L: KeyLike> Default for Row<'_, L> {
             charge: 0,
             rt: None,
             mobility: None,
+            experiment_qvalue: None,
             frags: &[],
             analyte: AnalyteInput::default(),
             entry_name: None,
@@ -249,6 +252,9 @@ pub struct TargetColumns<L: KeyLike> {
     /// NaN without one: half the size of an `Option`. Read it through
     /// [`Self::mobility`].
     pub(crate) mobility: Vec<f32>,
+    /// Empty when no row has one, else NaN on a row without. Read it through
+    /// [`Self::experiment_qvalue`].
+    pub(crate) experiment_qvalues: Vec<f32>,
     // per-row decoy flag (len = n_rows)
     pub(crate) is_decoy: Vec<bool>,
     /// Each row's id as pushed. Parallel to the row columns, so a shard merge
@@ -423,6 +429,7 @@ impl<L: KeyLike> TargetColumns<L> {
             rt_axis: crate::models::RtAxis::Absent,
             rt_error: None,
             mobility: Vec::new(),
+            experiment_qvalues: Vec::new(),
             is_decoy: Vec::new(),
             pending_ids: Vec::new(),
             pending_groups: Vec::new(),
@@ -445,6 +452,7 @@ impl<L: KeyLike> TargetColumns<L> {
             charge,
             rt,
             mobility,
+            experiment_qvalue,
             frags,
             analyte,
             entry_name,
@@ -472,6 +480,13 @@ impl<L: KeyLike> TargetColumns<L> {
                 .and_then(crate::models::target::measured_mobility)
                 .unwrap_or(f32::NAN),
         );
+        if experiment_qvalue.is_some() || !self.experiment_qvalues.is_empty() {
+            // The rows before the first one with a q-value have none.
+            self.experiment_qvalues
+                .resize(self.mobility.len() - 1, f32::NAN);
+            self.experiment_qvalues
+                .push(experiment_qvalue.unwrap_or(f32::NAN));
+        }
         self.pending_ids.push(id);
         self.pending_groups.push(decoy_group);
         for (lab, mz) in frags {
@@ -697,6 +712,13 @@ impl<L: KeyLike> TargetColumns<L> {
         (!ook0.is_nan()).then_some(ook0)
     }
 
+    /// The q-value a merge of several runs gave the entry, in a library that
+    /// carries them.
+    pub fn experiment_qvalue(&self, tgt: RowIdx) -> Option<f32> {
+        let qvalue = *self.experiment_qvalues.get(tgt.get())?;
+        (!qvalue.is_nan()).then_some(qvalue)
+    }
+
     pub fn is_decoy(&self, tgt: RowIdx) -> bool {
         self.is_decoy[tgt.get()]
     }
@@ -862,6 +884,7 @@ impl<L: KeyLike> TargetColumns<L> {
         self.charge.shrink_to_fit();
         self.rt_values.shrink_to_fit();
         self.mobility.shrink_to_fit();
+        self.experiment_qvalues.shrink_to_fit();
         self.is_decoy.shrink_to_fit();
         self.frag_off.shrink_to_fit();
         self.frag_labels.shrink_to_fit();
@@ -1024,6 +1047,7 @@ impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
             rt_axis: _,
             rt_error,
             mobility,
+            experiment_qvalues,
             is_decoy,
             pending_ids,
             pending_groups,
@@ -1040,6 +1064,7 @@ impl<L: KeyLike + Copy> alloc_track::HeapSize for TargetColumns<L> {
             + flat_vec_bytes(charge)
             + flat_vec_bytes(rt_values)
             + flat_vec_bytes(mobility)
+            + flat_vec_bytes(experiment_qvalues)
             + flat_vec_bytes(is_decoy);
         let ids = pending_ids.heap_bytes()
             + pending_groups.heap_bytes()

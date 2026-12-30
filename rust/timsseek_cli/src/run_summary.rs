@@ -2,7 +2,6 @@
 //! library as searched, the build and config), what came out (counts and
 //! skips), and how long each stage took.
 
-use std::fmt::Display;
 use std::path::Path;
 
 use serde::Serialize;
@@ -26,6 +25,7 @@ use timscentroid::{
     UnreadAxis,
 };
 use timsquery::models::PrecursorFilter;
+use timsquery::serde::Fact;
 use timsquery::{
     IndexedTimstofPeaks,
     InputChecksum,
@@ -197,26 +197,6 @@ impl RunInput<'_> {
             source,
             path: Some(path),
         })
-    }
-}
-
-/// One thing a file says about how it was made.
-pub(crate) struct Fact {
-    pub name: &'static str,
-    pub value: String,
-}
-
-impl Fact {
-    pub(crate) fn new(name: &'static str, value: impl Display) -> Self {
-        Self {
-            name,
-            value: value.to_string(),
-        }
-    }
-
-    /// As `low:high`.
-    pub(crate) fn range<T: Display>(name: &'static str, [low, high]: [T; 2]) -> Self {
-        Self::new(name, format_args!("{low}:{high}"))
     }
 }
 

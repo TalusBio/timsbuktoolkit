@@ -365,6 +365,7 @@ impl ArenaRows {
                 },
             }),
             mobility: Some(row.mobility),
+            experiment_qvalue: None,
             frags: &row.frags,
             analyte: row.analyte.as_input(),
             entry_name: Some(&row.id),

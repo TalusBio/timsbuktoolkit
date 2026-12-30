@@ -3,18 +3,20 @@
 //! mzSpecLib text, gzipped. Targets only, so a search of it derives its decoys.
 
 use std::ffi::OsString;
-use std::fmt::Display;
-use std::fs::File;
-use std::io::{
-    self,
-    BufWriter,
-    Write,
-};
+use std::io;
 use std::path::Path;
 
-use flate2::Compression;
-use flate2::write::GzEncoder;
-use timsquery::RtAxis;
+use timsquery::LibraryRT;
+use timsquery::chemistry::analyte::PeptideRef;
+use timsquery::models::SourceId;
+use timsquery::serde::{
+    Fact,
+    LibraryEntry,
+    LibraryHeader,
+    LibraryPeak,
+    LibraryWriter,
+    SpectraOrigin,
+};
 use timsseek::ReferenceLibrary;
 use timsseek::scoring::empirical::{
     EmpiricalSpectrum,
@@ -24,10 +26,7 @@ use timsseek::scoring::empirical::{
 };
 
 use crate::config::Config;
-use crate::run_summary::{
-    Fact,
-    RunInput,
-};
+use crate::run_summary::RunInput;
 
 /// What was searched, and with which settings.
 pub(crate) struct Search<'a> {
@@ -37,24 +36,11 @@ pub(crate) struct Search<'a> {
 }
 
 /// Write `spectra`, measured in `search`, to a new file at `path`.
+///
+/// The header tells where the entries come from and how they were made, without
+/// the files next to it.
 pub(crate) fn write(
     path: &Path,
-    search: &Search<'_>,
-    spectra: &[EmpiricalSpectrum],
-) -> io::Result<()> {
-    let file = BufWriter::new(File::create(path)?);
-    let mut out = GzEncoder::new(file, Compression::fast());
-    write_header(&mut out, search, spectra)?;
-    for (index, spectrum) in spectra.iter().enumerate() {
-        write_spectrum(&mut out, index + 1, search.library, spectrum)?;
-    }
-    out.finish()?.flush()
-}
-
-/// Everything needed to tell where the entries come from and how they were
-/// made, without the files next to it.
-fn write_header(
-    out: &mut impl Write,
     search: &Search<'_>,
     spectra: &[EmpiricalSpectrum],
 ) -> io::Result<()> {
@@ -63,24 +49,6 @@ fn write_header(
         config,
         library,
     } = search;
-    writeln!(out, "<mzSpecLib>")?;
-    writeln!(out, "MS:1003186|library format version=1.0")?;
-    writeln!(out, "MS:1003187|library identifier={}", input.identifier())?;
-    writeln!(out, "MS:1003188|library name={}", input.run_name)?;
-    writeln!(
-        out,
-        "MS:1003189|library description=Confident targets of a timsseek search, as measured in the searched run"
-    )?;
-    let version = env!("CARGO_PKG_VERSION");
-    writeln!(out, "MS:1003200|software version={version}")?;
-    let arguments = command_line(std::env::args_os().skip(1));
-    writeln!(out, "MS:1001885|command-line parameters={arguments}")?;
-    writeln!(
-        out,
-        "MS:1003203|constituent spectrum file={}",
-        input.input_uri
-    )?;
-
     let mut facts = input.origin();
     // Not `library_rt_range`: a reader takes that as the range of this file.
     if let Some((low, high)) = library.rt_range() {
@@ -101,24 +69,75 @@ fn write_header(
     {
         facts.push(Fact::new("ion_mobilities", "observed 1/K0"));
     }
-    for (index, Fact { name, value }) in facts.iter().enumerate() {
-        write_attribute(out, index + 1, format_args!("timsseek:{name}"), value)?;
+    let header = LibraryHeader {
+        name: input.run_name,
+        description: "Confident targets of a timsseek search, as measured in the searched run",
+        software_version: env!("CARGO_PKG_VERSION"),
+        spectra: SpectraOrigin::Measured {
+            identifier: &input.identifier(),
+            spectrum_file: input.input_uri,
+            command_line: &command_line(std::env::args_os().skip(1)),
+        },
+        rt_axis: library.geometry().rt_axis(),
+        facts: &facts,
+    };
+    let mut writer = LibraryWriter::create(path, &header)?;
+    for spectrum in spectra {
+        writer.write(&Measured { spectrum, library })?;
     }
-    if let RtAxis::NormalizedIndex { scale: Some(scale) } = library.geometry().rt_axis() {
-        let name = "msspeculator:retention.normalized.scale";
-        write_attribute(out, facts.len() + 1, name, scale)?;
+    writer.finish()
+}
+
+/// A peptide of the searched library, as the run measured it.
+struct Measured<'a> {
+    spectrum: &'a EmpiricalSpectrum,
+    library: &'a ReferenceLibrary,
+}
+
+impl LibraryEntry for Measured<'_> {
+    fn name(&self) -> SourceId<'_> {
+        self.library.geometry().output_id(self.spectrum.row)
     }
 
-    writeln!(out, "<AttributeSet Spectrum=all>")?;
-    writeln!(out, "MS:1000511|ms level=2")?;
-    writeln!(
-        out,
-        "MS:1003065|spectrum aggregation type=MS:1003066|singleton spectrum"
-    )?;
-    writeln!(
-        out,
-        "MS:1003072|spectrum origin type=MS:1003424|selected fragment theoretical m/z observed intensity spectrum"
-    )
+    fn peptide(&self) -> PeptideRef<'_> {
+        let analyte = self.library.geometry().analyte(self.spectrum.row);
+        analyte
+            .peptide
+            .known()
+            .expect("a measured spectrum has a known peptide")
+    }
+
+    fn charge(&self) -> u8 {
+        self.library.geometry().charge(self.spectrum.row)
+    }
+
+    fn precursor_mz(&self) -> f64 {
+        self.spectrum.precursor_mz
+    }
+
+    fn library_rt(&self) -> Option<LibraryRT<f32>> {
+        Some(self.spectrum.library_rt)
+    }
+
+    fn mobility_ook0(&self) -> Option<f32> {
+        self.spectrum.mobility_ook0
+    }
+
+    fn is_decoy(&self) -> bool {
+        false
+    }
+
+    fn decoy_group(&self) -> Option<u64> {
+        None
+    }
+
+    fn experiment_qvalue(&self) -> Option<f32> {
+        None
+    }
+
+    fn peaks(&self) -> impl ExactSizeIterator<Item = LibraryPeak> {
+        self.spectrum.fragments.iter().copied()
+    }
 }
 
 /// The arguments on one line. One a shell would split, or that holds a line
@@ -135,81 +154,6 @@ fn command_line(arguments: impl Iterator<Item = OsString>) -> String {
     quoted.collect::<Vec<_>>().join(" ")
 }
 
-/// A name and value that have no term of their own, tied by their group.
-fn write_attribute(
-    out: &mut impl Write,
-    group: usize,
-    name: impl Display,
-    value: &str,
-) -> io::Result<()> {
-    writeln!(out, "[{group}]MS:1003275|other attribute name={name}")?;
-    writeln!(out, "[{group}]MS:1003276|other attribute value={value}")
-}
-
-fn write_spectrum(
-    out: &mut impl Write,
-    key: usize,
-    library: &ReferenceLibrary,
-    spectrum: &EmpiricalSpectrum,
-) -> io::Result<()> {
-    let geometry = library.geometry();
-    let charge = geometry.charge(spectrum.row);
-    let peptide = geometry.analyte(spectrum.row).peptide.known();
-    let sequence = peptide
-        .and_then(|peptide| peptide.sequence())
-        .expect("a measured spectrum has a known peptide");
-    writeln!(out, "<Spectrum={key}>")?;
-    writeln!(
-        out,
-        "MS:1003061|library spectrum name={}",
-        geometry.output_id(spectrum.row)
-    )?;
-    writeln!(out, "MS:1000041|charge state={charge}")?;
-    write_rt(out, geometry.rt_axis(), spectrum.library_rt.0)?;
-    if let Some(ook0) = spectrum.mobility_ook0 {
-        writeln!(out, "MS:1002815|inverse reduced ion mobility={ook0}")?;
-    }
-    writeln!(
-        out,
-        "MS:1003059|number of peaks={}",
-        spectrum.fragments.len()
-    )?;
-    writeln!(out, "<Analyte=1>")?;
-    writeln!(
-        out,
-        "MS:1003270|proforma peptidoform ion notation={sequence}/{charge}"
-    )?;
-    writeln!(
-        out,
-        "MS:1003053|theoretical monoisotopic m/z={}",
-        spectrum.precursor_mz
-    )?;
-    writeln!(out, "<Peaks>")?;
-    for fragment in &spectrum.fragments {
-        writeln!(
-            out,
-            "{}\t{}\t{}",
-            fragment.mz, fragment.intensity, fragment.ion
-        )?;
-    }
-    writeln!(out)
-}
-
-/// On the axis and in the unit the searched library declared.
-fn write_rt(out: &mut impl Write, axis: &RtAxis, rt: impl Display) -> io::Result<()> {
-    match axis {
-        RtAxis::Seconds => {
-            writeln!(out, "[1]MS:1000894|retention time={rt}")?;
-            writeln!(out, "[1]UO:0000000|unit=UO:0000010|second")
-        }
-        RtAxis::NormalizedIndex { scale: _ } => {
-            writeln!(out, "MS:1000896|normalized retention time={rt}")
-        }
-        RtAxis::Unspecified => writeln!(out, "MS:1000894|retention time={rt}"),
-        RtAxis::Absent => unreachable!("an RT curve needs a library RT"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,15 +163,14 @@ mod tests {
         LibraryProvenance,
     };
     use flate2::read::GzDecoder;
+    use std::fs::File;
     use std::io::Read;
     use timsquery::{
         InputChecksum,
         IonAnnot,
-        LibraryRT,
         Target,
     };
     use timsseek::models::LoadPolicy;
-    use timsseek::scoring::empirical::EmpiricalFragment;
 
     const SEARCHED: &str = "<mzSpecLib>
 MS:1003186|library format version=1.0
@@ -265,7 +208,7 @@ MS:1003270|proforma peptidoform ion notation=PEPTM[UNIMOD:35]IDEK/2
             mobility_ook0: Some(0.875),
             fragments: peaks
                 .iter()
-                .map(|&(ion, mz, intensity)| EmpiricalFragment {
+                .map(|&(ion, mz, intensity)| LibraryPeak {
                     ion: IonAnnot::try_from(ion).unwrap(),
                     mz,
                     intensity,

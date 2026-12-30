@@ -53,7 +53,8 @@ use super::run_plan::{
 /// - 6: removed the unused competition-group margin columns.
 /// - 7: a run without mobility has no mobility columns; they were NaN.
 /// - 8: added `obs_library_rt`; a mass-shifted decoy's `library_id` and
-///   `sequence` carry the shift: `[-14.01565|INFO:decoy]?PEPTIDEK`.
+///   `sequence` carry the shift: `[-14.01565|INFO:decoy]?PEPTIDEK`. Added
+///   `run_qvalue`; `qvalue` is never below the library's experiment q-value.
 ///
 /// `decoy_group_id` equals `library_id` on a row whose library declared no
 /// competition group: the row competes only with its own mass-shift variants
@@ -423,7 +424,7 @@ mod tests {
         for rows in [&[][..], std::slice::from_ref(&row)] {
             let batch = build_record_batch(rows, &geom, RAW).unwrap();
             assert_eq!(batch.num_rows(), rows.len());
-            for name in ["qvalue", "discriminant_score"] {
+            for name in ["qvalue", "run_qvalue", "discriminant_score"] {
                 assert!(batch.schema().field_with_name(name).is_err());
             }
             assert!(batch.schema().field_with_name("main_score").is_ok());
@@ -438,9 +439,9 @@ mod tests {
         // equals the rescored one minus the meta block.
         let rescored = build_record_batch(&[sample_in(&geom)], &geom, RESCORED).unwrap();
         assert_eq!(
-            schemas[1].fields().len() + 2,
+            schemas[1].fields().len() + 3,
             rescored.num_columns(),
-            "exactly the two meta columns"
+            "exactly the three meta columns"
         );
     }
 
@@ -479,6 +480,7 @@ mod tests {
         r.meta = Some(ResultMeta {
             discriminant_score: 0.0,
             qvalue: 0.0,
+            run_qvalue: 0.0,
         });
         r
     }
@@ -513,6 +515,7 @@ mod tests {
         ("main_score", "Float32", false),
         ("discriminant_score", "Float32", false),
         ("qvalue", "Float32", false),
+        ("run_qvalue", "Float32", false),
     ];
 
     #[test]

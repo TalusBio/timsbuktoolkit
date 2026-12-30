@@ -134,7 +134,7 @@ fn merge(args: &MergeArgs) -> Result<()> {
         &args.output.join(EXPERIMENT_LIBRARY),
         &ranked,
         args.library_qvalue,
-        prediction,
+        &prediction,
         &runs,
     )?;
 

@@ -153,10 +153,13 @@ It writes:
 - `precursors.parquet`: one row per peptide and charge, with its q-value over
   the experiment, the runs that found it and its mean observed retention time.
 - `experiment_library.mzspeclib.txt.gz`: the peptides at or below
-  `--library-qvalue`, to search the same files again with. Spectra are predicted;
-  retention times are the observed ones. Each peptide has a decoy, predicted like
-  any other.
+  `--library-qvalue`, to search the same files again with, each with a new decoy.
+  Everything about both is predicted.
 - `merge_summary.json`: the runs that went in.
+
+A search with that library reports two q-values. `run_qvalue` compares the
+peptide with the decoys of that run. `qvalue`, the one to filter on, is the worse
+of it and the q-value over the experiment.
 
 The q-values over the experiment come from the rows the searches wrote.
 `--max-qvalue 1` writes them all; the default leaves out those above 0.5, which
@@ -168,10 +171,7 @@ A name given this way takes ASCII letters, digits, `-`, `_` and `.`. Text with a
 slash before the `::` is a path, not a name; to pass a file called `a::b.d`, write
 `file://a::b.d`.
 
-A run searched with mass-shifted decoys (a library that has none) can be merged.
-Those that pass have no sequence to predict, so `merge` warns and leaves them out
-of the library. A run searched without any decoys has no q-values and cannot be
-merged.
+A run searched without any decoys has no q-values and cannot be merged.
 
 ## S3 inputs
 

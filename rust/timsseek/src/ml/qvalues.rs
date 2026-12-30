@@ -659,6 +659,7 @@ impl FeatureLike for ScoredCandidate {
         let meta = self.meta.get_or_insert(ResultMeta {
             discriminant_score: f32::NAN,
             qvalue: f32::NAN,
+            run_qvalue: f32::NAN,
         });
         meta.discriminant_score = score as f32;
     }
@@ -678,10 +679,12 @@ impl LabelledScore for ScoredCandidate {
     }
 
     fn assign_qval(&mut self, q: f32) {
-        self.meta
+        let meta = self
+            .meta
             .as_mut()
-            .expect("q-values are assigned after the discriminant score")
-            .qvalue = q;
+            .expect("q-values are assigned after the discriminant score");
+        meta.qvalue = q;
+        meta.run_qvalue = q;
     }
 
     fn get_qval(&self) -> f32 {
