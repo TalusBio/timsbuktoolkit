@@ -187,11 +187,6 @@ pub fn resolve_run_inputs(
 fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     if let Some(raw_inputs) = &args.raw_inputs {
         config.analysis.raw_inputs = Some(raw_inputs.clone());
-        // The configured names belong to the inputs just replaced.
-        config.analysis.run_ids = None;
-    }
-    if let Some(run_ids) = &args.run_ids {
-        config.analysis.run_ids = Some(run_ids.clone());
     }
     // The two libraries merge independently: naming one on the command line
     // must not silently drop the other's configured value.
@@ -229,38 +224,36 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     }
 }
 
-/// Name every input after `run_ids`, or its file.
+/// Read each `[NAME::]URI`; an input without a name is named after its file.
 ///
 /// # Errors
-/// If the counts differ, a name cannot be a folder, or two inputs share one.
-fn name_runs(uris: Vec<String>, run_ids: Option<&[String]>) -> Result<Vec<RawInput>, CliError> {
+/// If a name cannot be a folder, or two inputs share one.
+fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
     let config_error = |source| CliError::Config { source };
-    if let Some(run_ids) = run_ids
-        && run_ids.len() != uris.len()
-    {
-        return Err(config_error(format!(
-            "{} run ids for {} raw inputs; give one for each",
-            run_ids.len(),
-            uris.len()
-        )));
-    }
-    let mut named = Vec::with_capacity(uris.len());
-    let mut seen: HashMap<String, String> = HashMap::with_capacity(uris.len());
-    for (index, uri) in uris.into_iter().enumerate() {
-        let run_id = match run_ids {
-            Some(run_ids) => run_ids[index].clone(),
-            None => sample_name_from_uri(&uri).ok_or_else(|| {
-                config_error(format!("cannot name a run after {uri}; pass --run-id"))
-            })?,
+    let mut named = Vec::with_capacity(inputs.len());
+    let mut seen: HashMap<String, String> = HashMap::with_capacity(inputs.len());
+    for input in inputs {
+        let (run_id, uri) = match input.split_once("::") {
+            Some((name, uri)) => (name.to_string(), expand_local_uri(uri)),
+            None => {
+                let uri = expand_local_uri(input);
+                let name = sample_name_from_uri(&uri).ok_or_else(|| {
+                    config_error(format!("cannot name a run after {uri}; pass NAME::{uri}"))
+                })?;
+                (name, uri)
+            }
         };
         if matches!(run_id.as_str(), "" | "." | "..") || run_id.contains(['/', '\\']) {
             return Err(config_error(format!(
-                "run id {run_id:?} cannot name a folder"
+                "raw input {input:?}: the run name {run_id:?} cannot name a folder"
             )));
+        }
+        if uri.is_empty() {
+            return Err(config_error(format!("raw input {input:?} has no path")));
         }
         if let Some(first) = seen.insert(run_id.clone(), uri.clone()) {
             return Err(config_error(format!(
-                "two raw inputs are named {run_id:?}; pass --run-id to tell them apart:\n  - {first}\n  - {uri}"
+                "two raw inputs are named {run_id:?}; tell them apart with NAME::PATH:\n  - {first}\n  - {uri}"
             )));
         }
         named.push(RawInput { run_id, uri });
@@ -270,10 +263,7 @@ fn name_runs(uris: Vec<String>, run_ids: Option<&[String]>) -> Result<Vec<RawInp
 
 fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, CliError> {
     let raw_inputs = match &config.analysis.raw_inputs {
-        Some(files) => name_runs(
-            files.iter().map(|f| expand_local_uri(f)).collect(),
-            config.analysis.run_ids.as_deref(),
-        )?,
+        Some(inputs) => name_runs(inputs)?,
         None => {
             return Err(CliError::Config {
                 source: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
@@ -382,21 +372,27 @@ mod tests {
     }
 
     #[test]
-    fn same_named_files_need_run_ids() {
-        let same = || vec!["day1/A01.d".to_string(), "day2/A01.d".to_string()];
-        let error = name_runs(same(), None).unwrap_err().to_string();
+    fn a_raw_input_can_carry_its_run_name() {
+        let names = |inputs: &[&str]| {
+            let inputs: Vec<String> = inputs.iter().map(|input| input.to_string()).collect();
+            name_runs(&inputs)
+        };
+        let error = names(&["day1/A01.d", "day2/A01.d"])
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("day1/A01.d") && error.contains("day2/A01.d"),
             "{error}"
         );
 
-        let ids = ["d1".to_string(), "d2".to_string()];
-        let named = name_runs(same(), Some(&ids)).unwrap();
+        let named = names(&["day1/A01.d", "d2::s3://day=2/A01.d"]).unwrap();
+        assert_eq!(named[0].run_id, "A01");
         assert_eq!(named[1].run_id, "d2");
-        assert_eq!(named[1].uri, "day2/A01.d");
+        assert_eq!(named[1].uri, "s3://day=2/A01.d");
 
-        assert!(name_runs(same(), Some(&ids[..1])).is_err());
-        assert!(name_runs(same(), Some(&["a".into(), "../b".into()])).is_err());
+        for bad in ["../b::A01.d", "::A01.d", "b::"] {
+            assert!(names(&[bad]).is_err(), "{bad}");
+        }
     }
 
     /// The arguments of a `timsseek search` command line.

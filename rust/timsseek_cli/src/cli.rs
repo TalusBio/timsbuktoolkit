@@ -150,14 +150,10 @@ pub struct SearchArgs {
     pub config: Option<PathBuf>,
 
     /// Path to the .d file(s) (will over-write the config file)
-    /// Can be specified multiple times for batch processing
-    #[arg(long = "raw-inputs", alias = "dotd-files", value_name = "URI")]
+    /// Can be specified multiple times for batch processing.
+    /// `NAME::URI` names the run and its output folder; the default is the file's name.
+    #[arg(long = "raw-inputs", alias = "dotd-files", value_name = "[NAME::]URI")]
     pub raw_inputs: Option<Vec<String>>,
-
-    /// Name of a run, used for its output folder. Give one per `--raw-inputs`,
-    /// in the same order. Defaults to the file names.
-    #[arg(long = "run-id", value_name = "ID")]
-    pub run_ids: Option<Vec<String>>,
 
     /// Path to the speclib file (will over-write the config file)
     #[arg(long = "speclib-uri", alias = "speclib-file")]

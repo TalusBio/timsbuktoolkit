@@ -162,8 +162,8 @@ The q-values over the experiment come from the rows the searches wrote.
 `--max-qvalue 1` writes them all; the default leaves out those above 0.5, which
 in a run where little passes can be most of it.
 
-Runs are told apart by name: the file's, or the one given with `--run-id`, once
-per `--raw-inputs`. Two inputs of one name are an error.
+Runs are told apart by name: the file's, or one given in front of it, as in
+`--raw-inputs plate2_A01::plate2/A01.d`. Two inputs of one name are an error.
 
 A run searched with mass-shifted decoys (a library that has none) can be merged.
 Those that pass have no sequence to predict, so `merge` warns and leaves them out
