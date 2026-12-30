@@ -172,7 +172,6 @@ fn passed(ranked: &[Ranked<'_>], cut: f32) -> Passed {
         }
         let charge = row.key.charge;
         let peptide = Peptide::parse(&row.key.sequence)
-            .and_then(|peptide| peptide.validate_mod_specs().map(|()| peptide))
             .and_then(|peptide| peptide.precursor_mz(i64::from(charge)).map(|_| peptide));
         let Ok(peptide) = peptide else {
             unpredictable += 1;
