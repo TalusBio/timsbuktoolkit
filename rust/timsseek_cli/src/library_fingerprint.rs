@@ -24,7 +24,7 @@ use timsseek::data_sources::reference_library::MAX_FRAGMENTS;
 
 /// Bumped whenever what the content hash covers changes, so a new hash is never
 /// mistaken for an old one over the same library.
-const LIBRARY_DOMAIN_TAG: &[u8] = b"timsseek-library-v4\0";
+const LIBRARY_DOMAIN_TAG: &[u8] = b"timsseek-library-v5\0";
 const ENTRY_KEYS_DOMAIN_TAG: &[u8] = b"timsseek-entry-keys-v1\0";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -89,6 +89,7 @@ impl LibraryFingerprint {
                     geom.library_rt(row).map(|rt| rt.0.to_bits()),
                     geom.mobility(row).map_or(0, f32::to_bits),
                     geom.is_decoy(row),
+                    geom.experiment_qvalue(row).map(f32::to_bits),
                     &peaks,
                 ),
             )?;

@@ -200,6 +200,7 @@ fn write_entry(
         writeln!(out, "MS:1003212|library attribute set name=Decoy")?;
     }
     writeln!(out, "MS:1000041|charge state={charge}")?;
+    writeln!(out, "MS:1000744|selected ion m/z={}", entry.precursor_mz())?;
     if let Some(rt) = entry.library_rt() {
         write_rt(out, rt_axis, rt.0)?;
     }
@@ -218,11 +219,6 @@ fn write_entry(
     writeln!(
         out,
         "MS:1003270|proforma peptidoform ion notation={sequence}/{charge}"
-    )?;
-    writeln!(
-        out,
-        "MS:1003053|theoretical monoisotopic m/z={}",
-        entry.precursor_mz()
     )?;
     writeln!(out, "<Peaks>")?;
     for LibraryPeak { ion, mz, intensity } in peaks {
@@ -249,7 +245,9 @@ fn write_rt(out: &mut impl Write, axis: &RtAxis, rt: f32) -> io::Result<()> {
             writeln!(out, "[1]UO:0000000|unit=UO:0000010|second")
         }
         RtAxis::NormalizedIndex { scale: _ } => {
-            writeln!(out, "MS:1000896|normalized retention time={rt}")
+            // No minutes, but the format wants a time unit.
+            writeln!(out, "[1]MS:1000896|normalized retention time={rt}")?;
+            writeln!(out, "[1]UO:0000000|unit=UO:0000031|minute")
         }
         RtAxis::Unspecified => writeln!(out, "MS:1000894|retention time={rt}"),
         RtAxis::Absent => unreachable!("an entry has a time, but its library no axis"),

@@ -743,7 +743,7 @@ pub(crate) mod tests {
 
     fn assert_summary(report: &PipelineReport, outcome: serde_json::Value) {
         const LIBRARY_FINGERPRINT: &str =
-            "c47caf1bb40192a98f75917c4112476ac7251b8bc50541555f269f306478de8e";
+            "576392dd8919a545bc0d002b42ee21eb54ccae32e10dafa55e5996d42543604a";
         const ENTRY_KEY_FINGERPRINT: &str =
             "eabe5da3cbb2d11cfc888345800d2c71556b344b2cde0598effc0c25e137225a";
 
