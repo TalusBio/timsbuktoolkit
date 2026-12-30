@@ -12,6 +12,7 @@ mod library_filter;
 mod library_fingerprint;
 mod logging;
 mod mem_log;
+mod merge;
 mod output_sink;
 mod predicted_library;
 mod processing;
@@ -73,20 +74,23 @@ fn run() -> std::result::Result<(), errors::CliError> {
     // and does not report which one was typed.
     cli::warn_deprecated_spellings(std::env::args().skip(1));
 
-    let cli = Cli::parse();
-    if let Some(Command::FilterLibrary(args)) = &cli.command {
-        return filter_library::run(args);
+    match Cli::parse().command {
+        Command::Search(args) => search::search(&args),
+        Command::BuildLibrary(build) => {
+            // Ahead of any work, so prediction is not silent. Search installs its
+            // own richer subscriber, which needs the resolved output directory to
+            // place the log file and so cannot be hoisted here.
+            logging::init_stderr_logging();
+            let config = match build.config.as_deref() {
+                Some(path) => config::parse_config_file(path)?,
+                None => config::BuildConfig::default(),
+            };
+            build_library::run(&build_library::resolve_build(&build, &config))
+        }
+        Command::Merge(args) => {
+            logging::init_stderr_logging();
+            merge::run(&args)
+        }
+        Command::FilterLibrary(args) => filter_library::run(&args),
     }
-    if let Some(Command::BuildLibrary(build)) = &cli.command {
-        // Ahead of any work, so prediction is not silent. Search installs its
-        // own richer subscriber, which needs the resolved output directory to
-        // place the log file and so cannot be hoisted here.
-        logging::init_stderr_logging();
-        let config = match build.config.as_deref() {
-            Some(path) => config::parse_config_file(path)?,
-            None => config::BuildConfig::default(),
-        };
-        return build_library::run(&build_library::resolve_build(build, &config));
-    }
-    search::search(cli.search_args())
 }

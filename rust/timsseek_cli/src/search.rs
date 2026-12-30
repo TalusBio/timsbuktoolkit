@@ -29,13 +29,11 @@ use crate::config::{
     load_config,
 };
 use crate::logging::init_tracing;
-use crate::output_sink::{
-    OutputSink,
-    sample_name_from_uri,
-};
+use crate::output_sink::OutputSink;
 use crate::processing::precursor_trace::TraceSelection;
 use crate::run_inputs::{
     LibrarySource,
+    RawInput,
     ResolvedInputs,
     resolve_run_inputs,
 };
@@ -127,7 +125,11 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
 
     // Local-path existence only; remote URIs are resolved by tims_stage at
     // staging time.
-    for raw_uri in raw_inputs {
+    for RawInput {
+        run_id: _,
+        uri: raw_uri,
+    } in raw_inputs
+    {
         if !is_remote_uri(raw_uri) && !std::path::Path::new(raw_uri.as_str()).exists() {
             return Err(errors::CliError::Io {
                 source: "Raw file does not exist".to_string(),
@@ -610,7 +612,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     // to stage whole (a remote mzML) is not fetched again.
     let (precursor, mut first_input) = match validated.raw_inputs.first() {
         Some(first) => {
-            let probed = library_filter::probe_input(first, &backend);
+            let probed = library_filter::probe_input(&first.uri, &backend);
             (
                 library_filter::initial_filter(probed.range, padding),
                 probed.input,
@@ -737,7 +739,11 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
 
     let total_files = validated.raw_inputs.len();
     info!("Processing {} raw input(s)", total_files);
-    for (idx, raw_uri) in validated.raw_inputs.iter().enumerate() {
+    for (idx, input) in validated.raw_inputs.iter().enumerate() {
+        let RawInput {
+            run_id: sample_name,
+            uri: raw_uri,
+        } = input;
         info!(
             "Processing input {} of {}: {}",
             idx + 1,
@@ -814,27 +820,14 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
             no_empirical_library: args.no_empirical_library,
         };
 
-        let sample_name = match sample_name_from_uri(raw_uri) {
-            Some(s) => s,
-            None => {
-                let e = errors::CliError::Io {
-                    source: "Unable to derive sample name from URI".to_string(),
-                    path: Some(raw_uri.clone()),
-                };
-                error!("Failed to process {}: {}", raw_uri, e);
-                failed_files.push((raw_uri.clone(), e));
-                continue;
-            }
-        };
-
         // Bracket the search phases so each input shows its own wall time.
         println!("=== [{}/{}] {} ===", idx + 1, total_files, sample_name);
         let file_start = std::time::Instant::now();
-        let sample_dest = sink.dest_uri_for(&sample_name);
+        let sample_dest = sink.dest_uri_for(sample_name);
 
-        match search_setup.process_file(raw_uri, &sample_name, probed_input) {
+        match search_setup.process_file(raw_uri, sample_name, probed_input) {
             Ok(report) => {
-                if let Err(e) = sink.finalize_sample(&sample_name) {
+                if let Err(e) = sink.finalize_sample(sample_name) {
                     error!("Failed to finalize sample {}: {}", sample_name, e);
                     println!(
                         "=== [{}/{}] {} failed upload after {:?} ===",

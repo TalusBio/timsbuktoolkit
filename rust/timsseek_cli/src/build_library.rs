@@ -596,6 +596,37 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Predict the charged peptides listed in `peptides`, with the acquisition
+/// setting every other prediction uses. `prediction.decoys` adds their
+/// pseudo-reversed decoys.
+pub(crate) fn predict_peptides(
+    peptides: &Path,
+    out: &Path,
+    prediction: &ResolvedPrediction,
+) -> Result<(), CliError> {
+    let progress = BuildProgress::new();
+    let report = progress.callback();
+    write_peptide_library(&PeptideLibraryOptions {
+        model: parse_model_source(&prediction.model)?,
+        peptides,
+        out,
+        config_out: None,
+        ms_context: Some(&*ACQUISITION),
+        min_intensity: prediction.min_intensity,
+        max_fragments: prediction.max_fragments,
+        generate_decoys: prediction.decoys,
+        decoy_method: DecoyMethod::PseudoReverse,
+        decoy_seed: 0,
+        progress: Some(&report),
+        before_writing: None,
+    })
+    .map_err(|error| CliError::LibraryBuild {
+        source: format!("{error:#}"),
+    })?;
+    progress.finish();
+    Ok(())
+}
+
 fn pending_path(final_path: &Path) -> PathBuf {
     use std::sync::atomic::{
         AtomicU64,

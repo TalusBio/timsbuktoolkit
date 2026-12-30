@@ -12,13 +12,14 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use timsquery::IonAnnot;
+use timsquery::chemistry::analyte::DECOY_TAG;
 use timsquery::models::{
-    RowIdx,
     SourceId,
     TargetColumns,
 };
 use tracing::debug;
 
+use super::blocks::identity::Identity;
 use super::blocks::mobility::MobilityScores;
 use super::blocks::result_meta::ResultMeta;
 use super::blocks::{
@@ -51,6 +52,8 @@ use super::run_plan::{
 ///   entry_name, molecular_formula and formula_basis are separate nullable columns.
 /// - 6: removed the unused competition-group margin columns.
 /// - 7: a run without mobility has no mobility columns; they were NaN.
+/// - 8: added `obs_library_rt`; a mass-shifted decoy's `library_id` and
+///   `sequence` carry the shift: `[-14.01565|INFO:decoy]?PEPTIDEK`.
 ///
 /// `decoy_group_id` equals `library_id` on a row whose library declared no
 /// competition group: the row competes only with its own mass-shift variants
@@ -58,11 +61,38 @@ use super::run_plan::{
 /// keys`), and then a target and its shipped decoy share one `decoy_group_id`
 /// across two `library_id`s. Other formats declare nothing, so for them the
 /// duplication is expected, not a bug.
-pub const RESULTS_FORMAT_VERSION: u32 = 7;
+pub const RESULTS_FORMAT_VERSION: u32 = 8;
 
 // ---------------------------------------------------------------------------
 // Build a RecordBatch from a slice of scored rows
 // ---------------------------------------------------------------------------
+
+/// Marks a mass-shifted decoy, which has no sequence or id of its own.
+///
+/// Prefixed to its target's, as a ProForma mass at an unknown position:
+///
+/// ```text
+/// PEPTIDEK  ->  [-14.01565|INFO:decoy]?PEPTIDEK
+/// ```
+#[derive(Clone, Copy)]
+struct DecoyLabel {
+    shift: f64,
+}
+
+impl DecoyLabel {
+    fn of(geom: &TargetColumns<IonAnnot>, identity: &Identity) -> Option<Self> {
+        (identity.variant != 0).then(|| Self {
+            shift: geom
+                .decoy_resolution()
+                .strategy
+                .variant_shift(identity.variant),
+        })
+    }
+
+    fn apply(self, name: impl std::fmt::Display) -> String {
+        format!("[{:+.5}|{DECOY_TAG}]?{name}", self.shift)
+    }
+}
 
 /// The ids a reader joins on, resolved from the arena.
 ///
@@ -74,13 +104,16 @@ pub const RESULTS_FORMAT_VERSION: u32 = 7;
 /// Hand-written, like `Identity`, because the derive works on owned scalar
 /// fields and these are borrowed from the arena.
 pub(crate) struct Ids<'a> {
+    label: Option<DecoyLabel>,
     library_id: SourceId<'a>,
     decoy_group_id: SourceId<'a>,
 }
 
 impl<'a> Ids<'a> {
-    fn for_row(geom: &'a TargetColumns<IonAnnot>, row: RowIdx) -> Self {
+    fn of(geom: &'a TargetColumns<IonAnnot>, identity: &Identity) -> Self {
+        let row = identity.row;
         Self {
+            label: DecoyLabel::of(geom, identity),
             library_id: geom.output_id(row),
             decoy_group_id: geom.decoy_group(row),
         }
@@ -97,7 +130,10 @@ impl<'a> Ids<'a> {
 
 impl ScoreBlock for Ids<'_> {
     fn columns(&self, o: &mut ColSink) {
-        Self::emit(o, "library_id", self.library_id);
+        match self.label {
+            Some(label) => o.str("library_id", &label.apply(self.library_id)),
+            None => Self::emit(o, "library_id", self.library_id),
+        }
         Self::emit(o, "decoy_group_id", self.decoy_group_id);
     }
 
@@ -111,12 +147,16 @@ impl ScoreBlock for Ids<'_> {
 
 /// Context-dependent metadata; schema and values stay together like score blocks.
 pub(crate) struct AnalyteColumns<'a> {
+    label: Option<DecoyLabel>,
     analyte: timsquery::chemistry::analyte::AnalyteRef<'a>,
     entry_name: Option<&'a str>,
 }
 impl ScoreBlock for AnalyteColumns<'_> {
     fn columns(&self, sink: &mut ColSink) {
-        let sequence = self.analyte.peptide.known().and_then(|p| p.sequence());
+        let mut sequence = self.analyte.peptide.known().and_then(|p| p.sequence());
+        if let Some(label) = self.label {
+            sequence = sequence.map(|sequence| label.apply(sequence));
+        }
         let formula = self.analyte.formula.known().and_then(|f| f.notation());
         sink.optional_str("sequence", sequence.as_deref());
         sink.optional_str("entry_name", self.entry_name);
@@ -147,10 +187,12 @@ impl ScoreBlock for AnalyteColumns<'_> {
 /// A raw row has no meta, so it emits no meta columns: emission needs no
 /// projection.
 fn emit_row(r: &ScoredCandidate, geom: &TargetColumns<IonAnnot>, sink: &mut ColSink) {
-    Ids::for_row(geom, r.scoring.identity.row).columns(sink);
+    let identity = &r.scoring.identity;
+    Ids::of(geom, identity).columns(sink);
     AnalyteColumns {
-        analyte: geom.analyte(r.scoring.identity.row),
-        entry_name: geom.entry_name(r.scoring.identity.row),
+        label: DecoyLabel::of(geom, identity),
+        analyte: geom.analyte(identity.row),
+        entry_name: geom.entry_name(identity.row),
     }
     .columns(sink);
     r.scoring.columns(sink);
@@ -527,6 +569,43 @@ mod tests {
             batch.schema(),
             build_record_batch(&[], &geom, RESCORED).unwrap().schema()
         );
+    }
+
+    #[test]
+    fn a_mass_shifted_decoy_is_labelled_with_its_shift() {
+        let mut builder =
+            TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+        builder.push_row(Row {
+            precursor_mz: 450.0,
+            charge: 2,
+            frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
+            analyte: timsquery::chemistry::analyte::Analyte::from_sequence("PEPTIDEK").as_input(),
+            id: Some("PEPTIDEK/2".into()),
+            ..Default::default()
+        });
+        let geom = builder.seal(crate::models::DecoyPolicy::Force).unwrap();
+        let rows = [0, 1, 2].map(|variant| {
+            let mut row = sample_in(&geom);
+            row.scoring.identity.variant = variant;
+            row
+        });
+        let batch = build_record_batch(&rows, &geom, RESCORED).unwrap();
+        let column = |name| {
+            let array = batch.column_by_name(name).unwrap().as_any();
+            let array = array.downcast_ref::<arrow::array::StringArray>().unwrap();
+            array.iter().map(Option::unwrap).collect::<Vec<_>>()
+        };
+        let labels = ["", "[+14.01565|INFO:decoy]?", "[-14.01565|INFO:decoy]?"];
+        assert_eq!(column("sequence"), labels.map(|l| format!("{l}PEPTIDEK")));
+        assert_eq!(
+            column("library_id"),
+            labels.map(|l| format!("{l}PEPTIDEK/2"))
+        );
+        assert_eq!(column("decoy_group_id"), ["PEPTIDEK/2"; 3]);
+        for label in column("sequence").into_iter().skip(1) {
+            timsquery::chemistry::analyte::Analyte::from_sequence_fields(label, "PEPTIDEK")
+                .expect_err("a labelled decoy is no peptide");
+        }
     }
 
     #[test]

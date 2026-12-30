@@ -96,7 +96,7 @@ pub type RescoreResult = Result<(Vec<ScoredCandidate>, RescoreFeatureStats), Res
 /// * `scores` must be sorted in descending order (e.g. best PSM is first)
 ///
 /// Implementation derived from the Sage implementation of qval (Thanks Mike) github.com/lazear/sage
-fn assign_qval<T: LabelledScore>(scores: &mut [T], key: impl Fn(&T) -> f32) {
+pub fn assign_qval<T: LabelledScore>(scores: &mut [T], key: impl Fn(&T) -> f32) {
     assert!(
         scores.windows(2).all(|w| key(&w[0]) >= key(&w[1])),
         "Expecting scores to be sorted in descending order",

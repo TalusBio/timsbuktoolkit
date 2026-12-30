@@ -50,6 +50,10 @@ use crate::{
     ScorerQueriable,
     timed,
 };
+use rt_calibration::{
+    LibraryRT,
+    ObservedRTSeconds,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use timscentroid::rt_mapping::{
@@ -350,6 +354,7 @@ fn assemble_row<K: KeyLike>(
     poisson: PoissonEvidence,
     spectral: SpectralBlocks,
     transmission: Transmission,
+    obs_library_rt: Option<LibraryRT<f32>>,
 ) -> ScoringFields {
     let ApexBlocks {
         peak_width_cycles: _,
@@ -375,6 +380,7 @@ fn assemble_row<K: KeyLike>(
             query.library_rt().map_or(f32::NAN, |rt| rt.0),
             chromatograms.rt.center().map_or(f32::NAN, |rt| rt.0),
             located.pick().retention_time_ms() as f32 / 1000.0,
+            obs_library_rt.map_or(f32::NAN, |rt| rt.0),
         ),
         primary,
         evidence,
@@ -562,10 +568,23 @@ impl<I: ScorerQueriable> Scorer<I> {
             pick.cycle(),
             apex.peak_width_cycles,
         );
+        let obs_library_rt =
+            bounds.library_rt_at(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
         let scoring = timed!(
             timings.assembly,
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row")
-                .in_scope(|| assemble_row(query, &located, apex, poisson, spectral, transmission))
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
+                || {
+                    assemble_row(
+                        query,
+                        &located,
+                        apex,
+                        poisson,
+                        spectral,
+                        transmission,
+                        obs_library_rt,
+                    )
+                }
+            )
         );
         Ok(ScoredCandidate {
             scoring,
@@ -822,6 +841,7 @@ mod tests {
             PoissonEvidence::MISSING,
             spectral,
             Transmission::MISSING,
+            None,
         )
     }
 

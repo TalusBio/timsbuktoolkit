@@ -412,6 +412,8 @@ impl<'a> Target for RefQuery<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowHandles {
     pub row: RowIdx,
+    /// 0 for the stored row, else which mass-shifted decoy of it.
+    pub variant: u8,
     pub group: GroupCode,
 }
 
@@ -430,6 +432,7 @@ impl<'a> ScoredIdentity for RefQuery<'a> {
         let row = self.geom().row();
         RowHandles {
             row,
+            variant: self.geom().variant(),
             group: self.lib.geom.decoy_group_code(row),
         }
     }

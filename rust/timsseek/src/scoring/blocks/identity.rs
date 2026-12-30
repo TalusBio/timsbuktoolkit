@@ -23,6 +23,8 @@ pub struct Identity {
     /// Stored arena row: resolves the source id (canonical rescoring order,
     /// dedup tie-break, output ids) and chemistry. Opaque.
     pub row: RowIdx,
+    /// 0 for the stored row, else which mass-shifted decoy of it.
+    pub variant: u8,
     /// Opaque competition-group handle; combined with charge for competition.
     pub group: GroupCode,
     pub precursor_mz: f64,
@@ -44,6 +46,7 @@ impl Identity {
         let handles = query.handles();
         Self {
             row: handles.row,
+            variant: handles.variant,
             group: handles.group,
             precursor_mz: query.mono_precursor_mz(),
             precursor_charge: query.precursor_charge(),
@@ -84,6 +87,7 @@ impl Identity {
     pub fn sample_default() -> Self {
         Self {
             row: RowIdx::default(),
+            variant: 0,
             group: GroupCode::default(),
             precursor_mz: 500.0,
             precursor_charge: 2,

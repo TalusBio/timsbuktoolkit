@@ -4,9 +4,9 @@
 # to the values shown here. Unknown fields are rejected to catch typos early.
 #
 # Dump this file at any time with:
-#     timsseek --write-default-config <path>
+#     timsseek search --write-default-config <path>
 # or:
-#     timsseek --print-default-config
+#     timsseek search --print-default-config
 #
 # The CLI also accepts JSON configs; TOML is preferred for hand-authored ones.
 

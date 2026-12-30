@@ -46,43 +46,28 @@ impl From<RescoreModel> for CliRescoreModel {
     }
 }
 
-/// `timsseek` with no subcommand is a search, so the search arguments are
-/// flattened at the top level and the subcommand is optional. Every existing
-/// invocation keeps parsing to the same values.
-///
-/// `args_conflicts_with_subcommands` is what makes the flattened arguments safe
-/// alongside a subcommand: two copies of [`SearchArgs`] exist and only one is
-/// read, so mixing the two has to be a parse error rather than a silent choice
-/// between them.
 #[derive(Parser, Debug)]
 #[command(name = "timsseek", author, about, long_about = None)]
 #[command(version = env!("TIMSSEEK_DISPLAY_VERSION"))]
 #[command(before_help = concat!("timsseek ", env!("TIMSSEEK_DISPLAY_VERSION")))]
-#[command(args_conflicts_with_subcommands = true)]
 pub struct Cli {
     #[command(subcommand)]
-    pub command: Option<Command>,
-
-    #[command(flatten)]
-    pub search: SearchArgs,
+    pub command: Command,
 }
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
-    /// Deprecated spelling of a bare invocation; use `timsseek <SEARCH ARGS>`.
-    /// Removed after 2026-12-31.
+    /// Search raw files with a spectral library.
     Search(Box<SearchArgs>),
+    /// Pool finished searches: experiment q-values, and a library to search
+    /// the same files again with.
+    Merge(crate::merge::MergeArgs),
     /// Predict a spectral library from a FASTA or peptide TSV and write it.
     BuildLibrary(Box<BuildLibraryArgs>),
     /// Library prep for the benchmark: keep mzSpecLib spectra in an inclusive precursor m/z range.
     #[command(hide = true)]
     FilterLibrary(crate::filter_library::FilterLibraryArgs),
 }
-
-/// Subcommand spelling put on a clock, warned about by
-/// [`warn_deprecated_spellings`], paired with the instruction that replaces it.
-pub const DEPRECATED_SUBCOMMANDS: &[(&str, &str)] =
-    &[("search", "run timsseek with no subcommand")];
 
 /// Flag spellings put on a clock, paired with the flag that replaces each.
 ///
@@ -98,20 +83,6 @@ pub const DEPRECATED_FLAGS: &[(&str, &str)] = &[
 /// after it. The removal is scheduled work rather than a constant nobody reads:
 /// see <https://github.com/TalusBio/timsbuktoolkit/issues/116>.
 pub const DEPRECATION_REMOVAL_DATE: &str = "2026-12-31";
-
-impl Cli {
-    /// The search arguments this invocation resolved to, whether they were
-    /// given bare or under the deprecated `search`.
-    ///
-    /// Reading one and discarding the other is only safe because
-    /// `args_conflicts_with_subcommands` makes both-populated unrepresentable.
-    pub fn search_args(&self) -> &SearchArgs {
-        match &self.command {
-            Some(Command::Search(args)) => args,
-            _ => &self.search,
-        }
-    }
-}
 
 /// Warn once per deprecated spelling actually typed.
 ///
@@ -131,8 +102,7 @@ where
 ///
 /// clap resolves an alias to its canonical name and does not report which
 /// spelling produced it, so the raw arguments are what has to be scanned. That
-/// covers `--flag value` and `--flag=value` alike, and a subcommand name, which
-/// clap likewise reports only as the variant it selected.
+/// covers `--flag value` and `--flag=value` alike.
 ///
 /// Separate from the printing so the wording is reachable from a test without
 /// capturing stderr.
@@ -147,8 +117,8 @@ where
         // `--flag=value` and `--flag value` both have to match, so compare the
         // part left of any `=`.
         let arg = arg.as_ref();
-        let Some((spelling, advice)) = replacement_advice(arg.split('=').next().unwrap_or(arg))
-        else {
+        let typed = arg.split('=').next().unwrap_or(arg);
+        let Some(&(spelling, flag)) = DEPRECATED_FLAGS.iter().find(|(old, _)| *old == typed) else {
             continue;
         };
         if seen.contains(&spelling) {
@@ -157,28 +127,10 @@ where
         seen.push(spelling);
         warnings.push(format!(
             "warning: `{spelling}` is deprecated and will be removed after \
-             {DEPRECATION_REMOVAL_DATE}; {advice}"
+             {DEPRECATION_REMOVAL_DATE}; use `{flag}` instead"
         ));
     }
     warnings
-}
-
-/// What to tell someone who typed `spelling`, or `None` if it is not deprecated.
-///
-/// The two tables are looked up alike but do not read alike: a subcommand is
-/// replaced by a way of invoking timsseek, a flag by another flag.
-fn replacement_advice(spelling: &str) -> Option<(&'static str, String)> {
-    let found = |table: &'static [(&'static str, &'static str)]| {
-        table
-            .iter()
-            .find(|(deprecated, _)| *deprecated == spelling)
-            .copied()
-    };
-    if let Some((spelling, instruction)) = found(DEPRECATED_SUBCOMMANDS) {
-        return Some((spelling, format!("{instruction} instead")));
-    }
-    let (spelling, flag) = found(DEPRECATED_FLAGS)?;
-    Some((spelling, format!("use `{flag}` instead")))
 }
 
 #[derive(clap::Args, Debug)]
@@ -201,6 +153,11 @@ pub struct SearchArgs {
     /// Can be specified multiple times for batch processing
     #[arg(long = "raw-inputs", alias = "dotd-files", value_name = "URI")]
     pub raw_inputs: Option<Vec<String>>,
+
+    /// Name of a run, used for its output folder. Give one per `--raw-inputs`,
+    /// in the same order. Defaults to the file names.
+    #[arg(long = "run-id", value_name = "ID")]
+    pub run_ids: Option<Vec<String>>,
 
     /// Path to the speclib file (will over-write the config file)
     #[arg(long = "speclib-uri", alias = "speclib-file")]
@@ -512,41 +469,29 @@ mod tests {
         assert!(deprecation_warnings(["--raw-inputs", "dotd-files"]).is_empty());
     }
 
-    /// The subcommand's replacement is a way of invoking timsseek, so its
-    /// warning must not read as if `search` were a flag with a flag to swap in.
-    #[test]
-    fn the_deprecated_subcommand_warns_as_a_subcommand() {
-        let warnings = deprecation_warnings(["search", "--speclib-uri", "lib.ndjson"]);
-        assert_eq!(warnings.len(), 1);
-        let warning = &warnings[0];
-        assert!(
-            warning.contains("run timsseek with no subcommand"),
-            "{warning}"
-        );
-        assert!(warning.contains(DEPRECATION_REMOVAL_DATE), "{warning}");
-        assert!(!warning.contains("use `--"), "{warning}");
-    }
-
     /// Deprecated, not removed: each alias still has to land in the field its
     /// replacement fills, which is what a later cleanup of the aliases would
     /// break.
     #[test]
     fn the_deprecated_flags_still_parse_to_their_canonical_fields() {
-        let parse = |argv: [&str; 3]| {
-            Cli::try_parse_from(argv)
-                .expect("a deprecated spelling is still accepted")
-                .search
+        let parse = |flag, value| {
+            let cli = Cli::try_parse_from(["timsseek", "search", flag, value])
+                .expect("a deprecated spelling is still accepted");
+            let Command::Search(args) = cli.command else {
+                panic!("not a search")
+            };
+            args
         };
         assert_eq!(
-            parse(["timsseek", "--dotd-files", "my_data.d"]).raw_inputs,
+            parse("--dotd-files", "my_data.d").raw_inputs,
             Some(vec!["my_data.d".to_string()])
         );
         assert_eq!(
-            parse(["timsseek", "--speclib-file", "lib.ndjson"]).speclib_uri,
+            parse("--speclib-file", "lib.ndjson").speclib_uri,
             Some("lib.ndjson".to_string())
         );
         assert_eq!(
-            parse(["timsseek", "--output-dir", "out"]).output_uri,
+            parse("--output-dir", "out").output_uri,
             Some("out".to_string())
         );
     }
@@ -558,7 +503,7 @@ mod tests {
     fn every_deprecated_flag_is_a_clap_alias() {
         for (deprecated, _) in DEPRECATED_FLAGS {
             assert!(
-                Cli::try_parse_from(["timsseek", deprecated, "value"]).is_ok(),
+                Cli::try_parse_from(["timsseek", "search", deprecated, "value"]).is_ok(),
                 "{deprecated} is warned about but not accepted"
             );
         }

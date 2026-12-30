@@ -13,8 +13,8 @@ use crate::errors::CliError;
 use crate::output_sink::{
     join_output_uri,
     probe_uri_exists,
-    sample_name_from_uri,
 };
+use crate::run_inputs::RawInput;
 
 pub(crate) const RESULTS_PARQUET: &str = "results.parquet";
 pub(crate) const PRECURSOR_TRACE_TSV: &str = "precursor_trace.tsv";
@@ -81,16 +81,14 @@ pub(crate) fn built_library_path(output_uri: &str, fasta: &Path) -> PathBuf {
 }
 
 /// Probe every artifact a run can write, returning the URIs of the ones already
-/// there. Raw inputs rather than sample names, because the sample name is
-/// derived from the URI and a URI with no derivable name is an error worth
-/// reporting here.
+/// there.
 ///
 /// `built_library` is the library the run is about to predict, which is an
 /// output of the run like any other: one already sitting there cost minutes to
 /// predict and describes whatever FASTA and settings produced it.
 pub(crate) fn probe_collisions(
     output_uri: &str,
-    raw_inputs: &[String],
+    raw_inputs: &[RawInput],
     built_library: Option<&Path>,
 ) -> Result<Vec<String>, CliError> {
     let mut collisions: Vec<String> = Vec::new();
@@ -105,13 +103,9 @@ pub(crate) fn probe_collisions(
             }
         }
     }
-    for raw_uri in raw_inputs {
-        let sample = sample_name_from_uri(raw_uri).ok_or_else(|| CliError::Io {
-            source: "Unable to extract file stem".to_string(),
-            path: Some(raw_uri.clone()),
-        })?;
+    for RawInput { run_id, uri: _ } in raw_inputs {
         for artifact in PER_SAMPLE_ARTIFACTS {
-            let uri = join_output_uri(output_uri, &format!("{sample}/{artifact}"));
+            let uri = join_output_uri(output_uri, &format!("{run_id}/{artifact}"));
             if probe_uri_exists(&uri)? {
                 collisions.push(uri);
             }
@@ -130,6 +124,13 @@ pub(crate) fn probe_collisions(
 mod tests {
     use super::*;
 
+    fn raw_input() -> RawInput {
+        RawInput {
+            run_id: "run".into(),
+            uri: "/data/run.d".into(),
+        }
+    }
+
     /// The sidecars are as much a result as the parquet is, and a run that
     /// writes no sidecar of its own leaves the earlier one describing results
     /// it never produced, so the probe has to report it either way.
@@ -140,7 +141,7 @@ mod tests {
         std::fs::create_dir_all(&sample_dir).unwrap();
         std::fs::write(sample_dir.join(FEATURE_STATS_TSV), "name\tmean\n").unwrap();
 
-        let raw_inputs = vec!["/data/run.d".to_string()];
+        let raw_inputs = vec![raw_input()];
         let output_uri = dir.path().to_string_lossy().to_string();
 
         let collisions = probe_collisions(&output_uri, &raw_inputs, None).unwrap();
@@ -165,7 +166,7 @@ mod tests {
         let stale = sample_dir.join("performance_report.json");
         std::fs::write(&stale, "{}").unwrap();
 
-        let raw_inputs = vec!["/data/run.d".to_string()];
+        let raw_inputs = vec![raw_input()];
         let output_uri = dir.path().to_string_lossy().to_string();
 
         let collisions = probe_collisions(&output_uri, &raw_inputs, None).unwrap();
@@ -182,7 +183,7 @@ mod tests {
 
         let collisions = probe_collisions(
             &dir.path().to_string_lossy(),
-            &["/data/run.d".to_string()],
+            &[raw_input()],
             Some(&library),
         )
         .unwrap();

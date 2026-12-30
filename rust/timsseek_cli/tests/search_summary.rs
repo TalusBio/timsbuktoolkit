@@ -316,7 +316,10 @@ fn ms1_only_exits_with_a_dia_diagnostic() {
 
 fn search_command(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_timsseek"));
-    command.current_dir(root).env("RAYON_NUM_THREADS", "2");
+    command
+        .arg("search")
+        .current_dir(root)
+        .env("RAYON_NUM_THREADS", "2");
     for input in inputs {
         command.arg("--raw-inputs").arg(root.join(input));
     }
@@ -366,7 +369,7 @@ fn open_results(sample: &Path, mode: &str) -> SerializedFileReader<File> {
             .and_then(|key| key.value.as_deref())
     };
     assert_eq!(key("result_mode"), Some(mode));
-    assert_eq!(key("results_format_version"), Some("7"));
+    assert_eq!(key("results_format_version"), Some("8"));
     let columns = metadata.schema_descr().columns();
     assert!(columns.iter().any(|column| column.name() == "main_score"));
     for name in ["qvalue", "discriminant_score"] {

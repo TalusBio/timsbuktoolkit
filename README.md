@@ -83,9 +83,9 @@ timsseek build-library --peptides peptides.tsv \
     -o peptides.mzspeclib.txt.gz
 
 # Run timsseek. Config is optional; defaults work for most runs.
-# To tweak tolerances: `timsseek --write-default-config config.toml`, edit, pass with `-c`.
+# To tweak tolerances: `timsseek search --write-default-config config.toml`, edit, pass with `-c`.
 # TOML and JSON both accepted (sniffed by extension).
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --speclib-uri $SPECLIB_NAME \
     --output-uri $RESULTS_DIR \
     --raw-inputs $DOTD_FILE
@@ -96,7 +96,7 @@ For a one-off search, skip the library file entirely. `--fasta` with no
 thing written is the results:
 
 ```bash
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --fasta $FASTA_FILE \
     --output-uri $RESULTS_DIR \
     --raw-inputs $DOTD_FILE
@@ -117,7 +117,7 @@ and then searches it; a library that is already there is simply opened, so the
 same command is safe to leave in a script:
 
 ```bash
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --speclib-uri $SPECLIB_NAME \
     --fasta $FASTA_FILE \
     --output-uri $RESULTS_DIR \
@@ -137,12 +137,39 @@ rejected by name.
 An overwrite compares the existing library's provenance with the settings about
 to replace it and reports whether they match before publishing the new artifact.
 
+## Several runs
+
+`merge` pools finished searches into one experiment. Searches can run anywhere
+and in any grouping, and a merge can itself be merged:
+
+```bash
+timsseek search --speclib-uri $SPECLIB_NAME --raw-inputs A01.d --raw-inputs A02.d -o out/first
+timsseek merge out/first/* -o out/experiment
+```
+
+It writes:
+
+- `precursors.parquet`: one row per peptide and charge, with its q-value over
+  the experiment, the runs that found it and its mean observed retention time.
+- `experiment_library.mzspeclib.txt.gz`: the peptides at or below
+  `--library-qvalue`, to search the same files again with. Spectra are predicted;
+  retention times are the observed ones. Each peptide has a decoy, predicted like
+  any other.
+- `merge_summary.json`: the runs that went in.
+
+Runs are told apart by name: the file's, or the one given with `--run-id`, once
+per `--raw-inputs`. Two inputs of one name are an error.
+
+A run searched with mass-shifted decoys (a library that has none) can be merged,
+with a warning: those decoys have no sequence to predict. A run searched without
+any decoys has no q-values and cannot.
+
 ## S3 inputs
 
 A search accepts `s3://` URIs anywhere a path is accepted (AWS / MinIO / R2). `.d` can be a directory, `.tar`, or S3 prefix; `.idx` sidecars short-circuit staging.
 
 ```bash
-timsseek --raw-inputs s3://bkt/sample.d.tar \
+timsseek search --raw-inputs s3://bkt/sample.d.tar \
          --speclib-uri s3://bkt/lib.mzspeclib.txt.gz \
          --output-uri s3://bkt/runs/out
 ```

@@ -6,6 +6,7 @@
 //! there is one resolved value per input rather than two sources consulted at
 //! different points.
 
+use std::collections::HashMap;
 use std::path::{
     Path,
     PathBuf,
@@ -21,6 +22,7 @@ use crate::config::{
     SequencesConfig,
 };
 use crate::errors::CliError;
+use crate::output_sink::sample_name_from_uri;
 use tims_stage::{
     expand_local_uri,
     is_remote_uri,
@@ -33,11 +35,18 @@ use tims_stage::{
 /// from the merged [`Config`], which is what `config_used.json` is written from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedInputs {
-    pub raw_inputs: Vec<String>,
+    pub raw_inputs: Vec<RawInput>,
     pub library: LibrarySource,
     pub calib_lib_uri: Option<String>,
     pub output_uri: String,
     pub overwrite: bool,
+}
+
+/// One raw file and the name its results go under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawInput {
+    pub run_id: String,
+    pub uri: String,
 }
 
 /// Where the library a run scores against comes from.
@@ -178,6 +187,11 @@ pub fn resolve_run_inputs(
 fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     if let Some(raw_inputs) = &args.raw_inputs {
         config.analysis.raw_inputs = Some(raw_inputs.clone());
+        // The configured names belong to the inputs just replaced.
+        config.analysis.run_ids = None;
+    }
+    if let Some(run_ids) = &args.run_ids {
+        config.analysis.run_ids = Some(run_ids.clone());
     }
     // The two libraries merge independently: naming one on the command line
     // must not silently drop the other's configured value.
@@ -215,9 +229,51 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     }
 }
 
+/// Name every input after `run_ids`, or its file.
+///
+/// # Errors
+/// If the counts differ, a name cannot be a folder, or two inputs share one.
+fn name_runs(uris: Vec<String>, run_ids: Option<&[String]>) -> Result<Vec<RawInput>, CliError> {
+    let config_error = |source| CliError::Config { source };
+    if let Some(run_ids) = run_ids
+        && run_ids.len() != uris.len()
+    {
+        return Err(config_error(format!(
+            "{} run ids for {} raw inputs; give one for each",
+            run_ids.len(),
+            uris.len()
+        )));
+    }
+    let mut named = Vec::with_capacity(uris.len());
+    let mut seen: HashMap<String, String> = HashMap::with_capacity(uris.len());
+    for (index, uri) in uris.into_iter().enumerate() {
+        let run_id = match run_ids {
+            Some(run_ids) => run_ids[index].clone(),
+            None => sample_name_from_uri(&uri).ok_or_else(|| {
+                config_error(format!("cannot name a run after {uri}; pass --run-id"))
+            })?,
+        };
+        if matches!(run_id.as_str(), "" | "." | "..") || run_id.contains(['/', '\\']) {
+            return Err(config_error(format!(
+                "run id {run_id:?} cannot name a folder"
+            )));
+        }
+        if let Some(first) = seen.insert(run_id.clone(), uri.clone()) {
+            return Err(config_error(format!(
+                "two raw inputs are named {run_id:?}; pass --run-id to tell them apart:\n  - {first}\n  - {uri}"
+            )));
+        }
+        named.push(RawInput { run_id, uri });
+    }
+    Ok(named)
+}
+
 fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, CliError> {
     let raw_inputs = match &config.analysis.raw_inputs {
-        Some(files) => files.iter().map(|f| expand_local_uri(f)).collect(),
+        Some(files) => name_runs(
+            files.iter().map(|f| expand_local_uri(f)).collect(),
+            config.analysis.run_ids.as_deref(),
+        )?,
         None => {
             return Err(CliError::Config {
                 source: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
@@ -260,7 +316,10 @@ fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, Cli
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Cli;
+    use crate::cli::{
+        Cli,
+        Command,
+    };
     use clap::Parser;
     use timsseek::DecoyPolicy;
 
@@ -314,20 +373,49 @@ mod tests {
         }
     }
 
-    /// The search arguments a command line resolves to, whether they were
-    /// given bare or under `search`.
-    fn search(argv: &[&str]) -> Cli {
-        Cli::parse_from(std::iter::once("timsseek").chain(argv.iter().copied()))
+    fn uris(resolved: &ResolvedInputs) -> Vec<&str> {
+        resolved
+            .raw_inputs
+            .iter()
+            .map(|input| input.uri.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn same_named_files_need_run_ids() {
+        let same = || vec!["day1/A01.d".to_string(), "day2/A01.d".to_string()];
+        let error = name_runs(same(), None).unwrap_err().to_string();
+        assert!(
+            error.contains("day1/A01.d") && error.contains("day2/A01.d"),
+            "{error}"
+        );
+
+        let ids = ["d1".to_string(), "d2".to_string()];
+        let named = name_runs(same(), Some(&ids)).unwrap();
+        assert_eq!(named[1].run_id, "d2");
+        assert_eq!(named[1].uri, "day2/A01.d");
+
+        assert!(name_runs(same(), Some(&ids[..1])).is_err());
+        assert!(name_runs(same(), Some(&["a".into(), "../b".into()])).is_err());
+    }
+
+    /// The arguments of a `timsseek search` command line.
+    fn search(argv: &[&str]) -> SearchArgs {
+        let cli = Cli::parse_from(["timsseek", "search"].iter().chain(argv));
+        let Command::Search(args) = cli.command else {
+            panic!("not a search")
+        };
+        *args
     }
 
     fn resolve(argv: &[&str], config: Config) -> Result<ResolvedInputs, CliError> {
-        resolve_run_inputs(search(argv).search_args(), config).map(|(_, resolved)| resolved)
+        resolve_run_inputs(&search(argv), config).map(|(_, resolved)| resolved)
     }
 
     /// Both halves of the merge: the configuration as it would be written to
     /// `config_used.json`, and the inputs read back out of it.
     fn resolve_pair(argv: &[&str], config: Config) -> (Config, ResolvedInputs) {
-        resolve_run_inputs(search(argv).search_args(), config).expect("fixture resolves")
+        resolve_run_inputs(&search(argv), config).expect("fixture resolves")
     }
 
     fn config_with(extra: &str) -> Config {
@@ -383,7 +471,7 @@ rt = "Unrestricted"
         assert_eq!(aliased, canonical);
         assert_eq!(aliased.library, file("vimentin.ndjson"));
         assert_eq!(aliased.output_uri, "vimentin_search_results");
-        assert_eq!(aliased.raw_inputs, vec!["my_data.d".to_string()]);
+        assert_eq!(uris(&aliased), ["my_data.d"]);
     }
 
     #[test]
@@ -413,7 +501,7 @@ uri = "config_results"
 
         assert_eq!(resolved.library, file("from_flag.ndjson"));
         assert_eq!(resolved.output_uri, "flag_results");
-        assert_eq!(resolved.raw_inputs, vec!["from_flag.d".to_string()]);
+        assert_eq!(uris(&resolved), ["from_flag.d"]);
     }
 
     #[test]
@@ -435,7 +523,7 @@ uri = "config_results"
 
         assert_eq!(resolved.library, file("from_config.ndjson"));
         assert_eq!(resolved.output_uri, "config_results");
-        assert_eq!(resolved.raw_inputs, vec!["from_config.d".to_string()]);
+        assert_eq!(uris(&resolved), ["from_config.d"]);
     }
 
     /// `--decoy-strategy` and `--unannotated-peaks` override the same way the
@@ -446,7 +534,7 @@ uri = "config_results"
     #[test]
     fn a_flag_beats_the_configuration_file_for_non_input_settings() {
         let (merged, _) = resolve_run_inputs(
-            search(&[
+            &search(&[
                 "--speclib-uri",
                 "lib.ndjson",
                 "--output-uri",
@@ -457,8 +545,7 @@ uri = "config_results"
                 "never",
                 "--unannotated-peaks",
                 "keep-all",
-            ])
-            .search_args(),
+            ]),
             config_with(""),
         )
         .unwrap();
@@ -912,14 +999,17 @@ uri = "config_results"
     fn nothing_is_swallowed() {
         use clap::error::ErrorKind;
 
-        let unknown_flag = |argv: [&str; 3]| Cli::try_parse_from(argv).unwrap_err().kind();
+        let unknown_flag = |flag| {
+            let argv = ["timsseek", "search", flag, "lib.ndjson"];
+            Cli::try_parse_from(argv).unwrap_err().kind()
+        };
         assert_eq!(
-            unknown_flag(["timsseek", "--speclib-urk", "lib.ndjson"]),
+            unknown_flag("--speclib-urk"),
             ErrorKind::UnknownArgument,
             "a misspelled flag"
         );
         assert_eq!(
-            unknown_flag(["timsseek", "--speclib", "lib.ndjson"]),
+            unknown_flag("--speclib"),
             ErrorKind::UnknownArgument,
             "a prefix of a real flag is not that flag"
         );
@@ -934,77 +1024,6 @@ uri = "config_results"
             stray_word(["timsseek", "lib.ndjson"]),
             ErrorKind::InvalidSubcommand,
             "a stray word that is not a subcommand at all"
-        );
-    }
-
-    /// `search` names what a bare invocation already does, so the two have to
-    /// resolve identically.
-    #[test]
-    fn the_search_subcommand_is_the_bare_invocation_named() {
-        let bare = resolve(
-            &[
-                "--speclib-uri",
-                "lib.ndjson",
-                "--output-uri",
-                "out",
-                "--raw-inputs",
-                "a.d",
-            ],
-            Config::default_config(),
-        )
-        .unwrap();
-        let named = resolve(
-            &[
-                "search",
-                "--speclib-uri",
-                "lib.ndjson",
-                "--output-uri",
-                "out",
-                "--raw-inputs",
-                "a.d",
-            ],
-            Config::default_config(),
-        )
-        .unwrap();
-        assert_eq!(bare, named);
-    }
-
-    /// Flags belong on one side of the subcommand or the other, never both.
-    ///
-    /// Two copies of `SearchArgs` exist, the flattened one and the subcommand's,
-    /// and `search_args()` returns one of them. A flag before the subcommand
-    /// lands in the copy it does not return, so anything short of a parse error
-    /// here silently discards it.
-    #[test]
-    fn flags_cannot_be_split_across_a_subcommand() {
-        for argv in [
-            vec!["timsseek", "--speclib-uri", "lib.ndjson", "search"],
-            vec!["timsseek", "--raw-inputs", "a.d", "search"],
-            vec!["timsseek", "--overwrite", "build-library"],
-        ] {
-            let err = Cli::try_parse_from(&argv)
-                .expect_err("a flag before a subcommand must not be silently dropped");
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{argv:?}"
-            );
-        }
-    }
-
-    /// The deprecation notice is driven by the raw arguments, because clap
-    /// reports only the variant it selected and not the word that chose it.
-    #[test]
-    fn the_deprecated_subcommand_is_still_accepted() {
-        assert!(
-            crate::cli::DEPRECATED_SUBCOMMANDS
-                .iter()
-                .any(|(spelling, _)| *spelling == "search"),
-            "`search` is what the warning is keyed on"
-        );
-        assert!(
-            Cli::try_parse_from(["timsseek", "search", "--speclib-uri", "lib.ndjson"]).is_ok(),
-            "deprecated, not removed"
         );
     }
 }

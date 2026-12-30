@@ -2,10 +2,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 
 use crate::models::TargetColumns;
-use crate::models::capabilities::{
-    DecoyStrategy,
-    IsotopeStrategy,
-};
+use crate::models::capabilities::IsotopeStrategy;
 use crate::models::target_columns::{
     FlatIdx,
     RowIdx,
@@ -65,16 +62,7 @@ impl<Lib: Deref<Target = TargetColumns<L>>, L: KeyLike + DecoyShift> Query<Lib, 
 
     /// 0.0 for the target; ±offset for the ± decoy variants.
     fn variant_shift(&self) -> f64 {
-        let offset = match self.geom().caps.decoys {
-            DecoyStrategy::MassShift { offset } => offset,
-            DecoyStrategy::Stored => 0.0,
-        };
-        match self.variant() {
-            0 => 0.0,
-            1 => offset,
-            2 => -offset,
-            _ => 0.0,
-        }
+        self.geom().caps.decoys.variant_shift(self.variant())
     }
 
     /// Number of precursor isotopes this item will be scored with, from the

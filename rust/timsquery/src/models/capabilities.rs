@@ -41,9 +41,26 @@ pub enum DecoyStrategy {
     /// decoys; nothing is derived.
     Stored,
     /// Every stored row is a target, and the ± pair
-    /// `QueryItem::variant_shift` derives from it are its decoys. Never
+    /// [`Self::variant_shift`] derives from it are its decoys. Never
     /// materialized, so the arena holds targets only.
     MassShift { offset: f64 },
+}
+
+impl DecoyStrategy {
+    /// Mass added to a stored row by `variant`: 0 is the row itself, 1 and 2
+    /// its heavier and lighter decoy.
+    ///
+    /// # Panics
+    /// On a variant this strategy does not derive.
+    #[must_use]
+    pub fn variant_shift(self, variant: u8) -> f64 {
+        match (self, variant) {
+            (Self::Stored | Self::MassShift { .. }, 0) => 0.0,
+            (Self::MassShift { offset }, 1) => offset,
+            (Self::MassShift { offset }, 2) => -offset,
+            (strategy, variant) => panic!("{strategy:?} derives no variant {variant}"),
+        }
+    }
 }
 
 /// Why sealing selected its decoy strategy. Preserved for downstream reports.

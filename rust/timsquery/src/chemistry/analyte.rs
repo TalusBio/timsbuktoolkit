@@ -378,6 +378,17 @@ impl PeptideRef<'_> {
         Some(s)
     }
 }
+
+/// The ProForma tag on a mass-shifted decoy's name in a result table.
+pub const DECOY_TAG: &str = "INFO:decoy";
+
+/// Whether `sequence` names a mass-shifted decoy, which is no peptide.
+pub fn is_labelled_decoy(sequence: &str) -> bool {
+    sequence
+        .split(['[', '|', ']'])
+        .any(|tag| tag.eq_ignore_ascii_case(DECOY_TAG))
+}
+
 impl Analyte {
     pub fn as_input(&self) -> AnalyteInput<'_> {
         AnalyteInput {
@@ -391,6 +402,11 @@ impl Analyte {
 
     /// Check independent stripped/modified fields at the reader boundary.
     pub fn from_sequence_fields(sequence: &str, stripped: &str) -> Result<Self, String> {
+        if is_labelled_decoy(sequence) {
+            return Err(format!(
+                "{sequence:?} labels a mass-shifted decoy; it is not a peptide"
+            ));
+        }
         let mut analyte = Self::from_sequence(sequence);
         if let Some(peptide) = analyte.peptide.known()
             && !stripped.is_empty()

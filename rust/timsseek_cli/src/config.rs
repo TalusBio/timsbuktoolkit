@@ -260,6 +260,9 @@ pub struct LibraryInputConfig {
 pub struct AnalysisConfig {
     #[serde(alias = "dotd_files")]
     pub raw_inputs: Option<Vec<String>>,
+    /// One name per raw input, in the same order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ids: Option<Vec<String>>,
     pub chunk_size: usize,
     pub tolerance: Tolerance,
 
