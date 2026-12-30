@@ -414,7 +414,7 @@ fn parse_error(config_path: &std::path::Path, error: &str) -> errors::CliError {
     errors::CliError::ParseError {
         msg: format!(
             "Failed to parse config file {}: {error}\n\n\
-             Run `timsseek --print-default-config` for a reference template, \
+             Run `timsseek search --print-default-config` for a reference template, \
              or `--write-default-config <path>` to drop one to disk.\n\n\
              Reference default:\n```toml\n{}```\n",
             config_path.display(),

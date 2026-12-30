@@ -113,24 +113,17 @@ pub fn assign_qval<T: LabelledScore>(scores: &mut [T], key: impl Fn(&T) -> f32) 
         score.assign_qval((decoy as f32) / (target as f32));
     }
 
-    // Reverse slice, and calculate the cumulative minimum
+    // The lowest q-value from here down. Equal scores pass together, so only the
+    // last of them has counted everything that passes with it.
     let mut q_min = 1.0f32;
-    for score in scores.iter_mut().rev() {
-        q_min = q_min.min(score.get_qval());
-        score.assign_qval(q_min);
-    }
-
-    // We do a third pass to ensure that values with the same score have the same q-value
     let mut last_score = f32::NAN;
-    let mut last_qval = 1.0f32;
-    for score in scores.iter_mut() {
+    for score in scores.iter_mut().rev() {
         let current_score = key(score);
         if current_score != last_score {
             last_score = current_score;
-            last_qval = score.get_qval();
-            continue;
+            q_min = q_min.min(score.get_qval());
         }
-        score.assign_qval(last_qval);
+        score.assign_qval(q_min);
     }
 }
 
@@ -714,13 +707,13 @@ mod tests {
             2. / 6.,
             3. / 7.,
             3. / 7.,
-            4. / 8.,
-            4. / 8.,
-            4. / 8.,
-            6. / 8.,
-            6. / 8.,
-            6. / 8.,
-            6. / 8.,
+            4. / 7.,
+            5. / 8.,
+            5. / 8.,
+            1.,
+            1.,
+            1.,
+            1.,
         ];
         struct TestScore {
             score: f64,

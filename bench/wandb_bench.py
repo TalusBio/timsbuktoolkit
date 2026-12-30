@@ -123,6 +123,7 @@ class TimsseekRunner:
             "--bin",
             "timsseek",
             "--",
+            "search",
             "--overwrite",
             "--config",
             str(config_path),

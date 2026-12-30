@@ -24,7 +24,6 @@ use std::path::Path;
 use anyhow::{
     Context,
     Result,
-    ensure,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -83,7 +82,7 @@ struct Observed {
 /// Observed peptides by the predictor's notation, `PEPTIDEK/2`.
 type Notations = HashMap<String, Observed>;
 
-/// Predict and write the peptides at or below `cut`.
+/// Predict and write the peptides at or below `cut`, if there are any.
 pub(super) fn write(
     path: &Path,
     ranked: &[Ranked<'_>],
@@ -102,7 +101,11 @@ pub(super) fn write(
             continue;
         }
         let peptide = Peptide::parse(sequence)
-            .and_then(|peptide| peptide.validate_mod_specs().map(|()| peptide));
+            .and_then(|peptide| peptide.validate_mod_specs().map(|()| peptide))
+            .and_then(|peptide| {
+                peptide.precursor_mz(i64::from(row.key.charge))?;
+                Ok(peptide)
+            });
         let Ok(peptide) = peptide else {
             unpredictable += 1;
             continue;
@@ -132,11 +135,14 @@ pub(super) fn write(
     if unpredictable > 0 {
         warn!("Left out {unpredictable} peptides the model cannot read");
     }
-    ensure!(
-        !targets.is_empty(),
-        "no peptide passes {}% experiment FDR",
-        cut * 100.0
-    );
+    // Nothing to predict, but the runs can still be merged with others.
+    if targets.is_empty() {
+        warn!(
+            "No library: no peptide passes {}% experiment FDR",
+            cut * 100.0
+        );
+        return Ok(LibraryCounts::default());
+    }
     // One library may use as a decoy what another has as a peptide.
     decoys.retain(|notation, _| !targets.contains_key(notation));
 
@@ -411,6 +417,8 @@ mod tests {
             ("LGEYGFQNALIVR", false, 33.0, 0.02),
             ("[-14.01565|INFO:decoy]?LVNELTEFAK", false, 10.0, 0.02),
             ("YLYEIARR", true, 55.0, 0.3),
+            // No mass, so no prediction.
+            ("AAXGEFK", true, 20.0, 0.01),
         ];
         let pooled: Vec<_> = rows
             .iter()

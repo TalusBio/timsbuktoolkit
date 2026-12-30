@@ -290,6 +290,47 @@ fn write_search_inputs(root: &Path, library: &str, trace: &str) -> String {
     mzml
 }
 
+/// Runs in which nothing passes can still be merged with others later; runs
+/// without decoys have no q-values to merge.
+#[test]
+fn merge_accepts_a_run_where_nothing_passes_and_refuses_one_without_decoys() {
+    let merge = |root: &Path, inputs: &str, output: &str| {
+        Command::new(env!("CARGO_BIN_EXE_timsseek"))
+            .current_dir(root)
+            .args(["merge", inputs, "-o", output])
+            .output()
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (library, trace) = rescored_fixture();
+    write_search_inputs(root, &library, &trace);
+    run_search(root, &root.join("out"), "1", &["synthetic.mzML"]);
+    for (input, output) in [("out/synthetic.mzML", "first"), ("first", "second")] {
+        let run = merge(root, input, output);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{stderr}");
+        assert!(stderr.contains("no peptide passes 5%"), "{stderr}");
+        assert!(
+            !root
+                .join(output)
+                .join("experiment_library.mzspeclib.txt.gz")
+                .exists()
+        );
+    }
+    let table = |output: &str| fs::read(root.join(output).join("precursors.parquet")).unwrap();
+    assert_eq!(table("first"), table("second"));
+
+    let trace = "modified\tcharge\nPEPTIDEK\t2\nPEPTIDER\t2\n";
+    write_search_inputs(root, LIBRARY, trace);
+    run_search(root, &root.join("out"), "1", &["synthetic.mzML"]);
+    let run = merge(root, "out/synthetic.mzML", "third");
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("searched without decoys"), "{stderr}");
+    assert!(!root.join("third").exists());
+}
+
 #[test]
 fn ms1_only_exits_with_a_dia_diagnostic() {
     let dir = tempfile::tempdir().unwrap();

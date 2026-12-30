@@ -71,7 +71,7 @@ else
         --out "$SPECLIB_NAME"
 fi
 
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --config config_use.json \
     --speclib-uri "$SPECLIB_NAME" \
     --output-uri "$RESULTS_DIR" \

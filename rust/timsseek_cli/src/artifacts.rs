@@ -68,7 +68,7 @@ pub(crate) const BUILT_LIBRARY_SUFFIX: &str = ".mzspeclib.txt.gz";
 ///
 /// The stem is the file name with one extension off, and a `.gz` before it, so
 /// `proteome.fasta` and `proteome.fasta.gz` name the same library. Not
-/// [`sample_name_from_uri`], which strips the `.d`/`.tar`/`.idx` a raw input
+/// `sample_name_from_uri`, which strips the `.d`/`.tar`/`.idx` a raw input
 /// carries and would leave a FASTA's own suffix in front of `.mzspeclib`.
 pub(crate) fn built_library_path(output_uri: &str, fasta: &Path) -> PathBuf {
     let name = fasta
