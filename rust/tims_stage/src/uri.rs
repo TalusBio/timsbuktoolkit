@@ -67,9 +67,7 @@ pub fn expand_local_uri(uri: &str) -> String {
     if is_remote_uri(uri) {
         return uri.to_string();
     }
-    if let Some(path) = uri.strip_prefix("file://") {
-        return path.to_string();
-    }
+    let uri = uri.strip_prefix("file://").unwrap_or(uri);
     let home = std::env::var_os("HOME");
     match (uri, &home) {
         ("~", Some(h)) => h.to_string_lossy().into_owned(),
@@ -259,6 +257,7 @@ mod tests {
         assert_eq!(expand_local_uri("relative/path"), "relative/path");
         assert_eq!(expand_local_uri("file:///abs/a::b.d"), "/abs/a::b.d");
         assert_eq!(expand_local_uri("file://a::b.d"), "a::b.d");
+        assert_eq!(expand_local_uri("file://~/a.d"), "/home/test/a.d");
         // Remote URIs pass through even if they start with ~ by accident.
         assert_eq!(expand_local_uri("s3://bkt/key"), "s3://bkt/key");
     }

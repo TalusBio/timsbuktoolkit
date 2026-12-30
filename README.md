@@ -164,8 +164,9 @@ in a run where little passes can be most of it.
 
 Runs are told apart by name: the file's, or one given in front of it, as in
 `--raw-inputs plate2_A01::plate2/A01.d`. Two inputs of one name are an error.
-A name takes ASCII letters, digits, `-`, `_` and `.`. To pass a file called
-`a::b.d`, write `file://a::b.d`.
+A name given this way takes ASCII letters, digits, `-`, `_` and `.`. Text with a
+slash before the `::` is a path, not a name; to pass a file called `a::b.d`, write
+`file://a::b.d`.
 
 A run searched with mass-shifted decoys (a library that has none) can be merged.
 Those that pass have no sequence to predict, so `merge` warns and leaves them out
