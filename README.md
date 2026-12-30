@@ -143,7 +143,8 @@ to replace it and reports whether they match before publishing the new artifact.
 and in any grouping, and a merge can itself be merged:
 
 ```bash
-timsseek search --speclib-uri $SPECLIB_NAME --raw-inputs A01.d --raw-inputs A02.d -o out/first
+timsseek search --speclib-uri $SPECLIB_NAME --raw-inputs A01.d --raw-inputs A02.d \
+         --max-qvalue 1 -o out/first
 timsseek merge out/first/* -o out/experiment
 ```
 
@@ -157,12 +158,17 @@ It writes:
   any other.
 - `merge_summary.json`: the runs that went in.
 
+The q-values over the experiment come from the rows the searches wrote.
+`--max-qvalue 1` writes them all; the default leaves out those above 0.5, which
+in a run where little passes can be most of it.
+
 Runs are told apart by name: the file's, or the one given with `--run-id`, once
 per `--raw-inputs`. Two inputs of one name are an error.
 
-A run searched with mass-shifted decoys (a library that has none) can be merged,
-with a warning: those decoys have no sequence to predict. A run searched without
-any decoys has no q-values and cannot.
+A run searched with mass-shifted decoys (a library that has none) can be merged.
+Those that pass have no sequence to predict, so `merge` warns and leaves them out
+of the library. A run searched without any decoys has no q-values and cannot be
+merged.
 
 ## S3 inputs
 
