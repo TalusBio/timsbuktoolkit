@@ -4,17 +4,14 @@
 //! |---|---|---|
 //! | a peptide that passed | all of it | yes |
 //! | a new decoy for it | all of it | |
-//! | a decoy that passed | all of it | |
+//! | a decoy that passed | all of it | yes |
 //!
 //! A new decoy stands in for a real peptide that is not in the run. It cannot
 //! stand in for a wrong one: those got here because a run has something that
 //! looks like them, and will be found there again. The decoys that passed got
 //! here the same way.
 
-use std::collections::{
-    HashMap,
-    HashSet,
-};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{
     BufWriter,
@@ -72,12 +69,11 @@ pub(super) struct LibraryCounts {
     pub decoys_passed: usize,
 }
 
-/// What passed, by the predictor's notation, `PEPTIDEK/2`.
+/// The experiment q-values of what passed, by the predictor's notation, `PEPTIDEK/2`.
 #[derive(Default)]
 struct Passed {
-    /// With their experiment q-values.
     targets: HashMap<String, f32>,
-    decoys: HashSet<String>,
+    decoys: HashMap<String, f32>,
 }
 
 /// Predict and write the peptides at or below `cut`, if there are any.
@@ -128,32 +124,34 @@ pub(super) fn write(
     let mut counts = LibraryCounts::default();
     for row in geometry.rows() {
         let notation = geometry.output_id(row).to_string();
-        // Already in the library, under either label.
-        decoys.remove(&notation);
-        let kind = if geometry.is_decoy(row) {
+        // Removed under either label, so that it is not in the library twice.
+        let as_decoy = decoys.remove(&notation);
+        let is_decoy = geometry.is_decoy(row);
+        let experiment_qvalue = if is_decoy {
             counts.decoys += 1;
-            Kind::Decoy
+            as_decoy
         } else {
             counts.targets += 1;
-            Kind::Target {
-                experiment_qvalue: targets[&notation],
-            }
+            Some(targets[&notation])
         };
         writer.write(&Entry {
             predicted: &predicted,
             row,
-            kind,
+            is_decoy,
+            experiment_qvalue,
         })?;
     }
     if !decoys.is_empty() {
-        let predicted = predict(decoys.iter(), NewDecoys::No, prediction)?;
-        for row in predicted.geometry().rows() {
+        let predicted = predict(decoys.keys(), NewDecoys::No, prediction)?;
+        let geometry = predicted.geometry();
+        for row in geometry.rows() {
             counts.decoys += 1;
             counts.decoys_passed += 1;
             writer.write(&Entry {
                 predicted: &predicted,
                 row,
-                kind: Kind::Decoy,
+                is_decoy: true,
+                experiment_qvalue: Some(decoys[&geometry.output_id(row).to_string()]),
             })?;
         }
     }
@@ -178,13 +176,13 @@ fn passed(ranked: &[Ranked<'_>], cut: f32) -> Passed {
             continue;
         };
         let notation = format!("{}/{charge}", peptide.modified_sequence());
-        if row.key.is_target {
-            // Ranked by score, so the first of two spellings is the better one.
-            let qvalue = row.experiment_qvalue;
-            passed.targets.entry(notation).or_insert(qvalue);
+        let kind = if row.key.is_target {
+            &mut passed.targets
         } else {
-            passed.decoys.insert(notation);
-        }
+            &mut passed.decoys
+        };
+        // Ranked by score, so the first of two spellings is the better one.
+        kind.entry(notation).or_insert(row.experiment_qvalue);
     }
     if implicit > 0 {
         warn!(
@@ -236,17 +234,13 @@ fn predict<'a>(
         .map_err(|error| anyhow::anyhow!("read the predicted library: {error:?}"))
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Target { experiment_qvalue: f32 },
-    Decoy,
-}
-
 /// A predicted peptide or decoy.
 struct Entry<'a> {
     predicted: &'a ReferenceLibrary,
     row: RowIdx,
-    kind: Kind,
+    is_decoy: bool,
+    /// `None` for a new decoy that did not pass itself.
+    experiment_qvalue: Option<f32>,
 }
 
 impl LibraryEntry for Entry<'_> {
@@ -279,10 +273,7 @@ impl LibraryEntry for Entry<'_> {
     }
 
     fn is_decoy(&self) -> bool {
-        match self.kind {
-            Kind::Target { .. } => false,
-            Kind::Decoy => true,
-        }
+        self.is_decoy
     }
 
     fn decoy_group(&self) -> Option<u64> {
@@ -294,10 +285,7 @@ impl LibraryEntry for Entry<'_> {
     }
 
     fn experiment_qvalue(&self) -> Option<f32> {
-        match self.kind {
-            Kind::Target { experiment_qvalue } => Some(experiment_qvalue),
-            Kind::Decoy => None,
-        }
+        self.experiment_qvalue
     }
 
     fn peaks(&self) -> impl ExactSizeIterator<Item = LibraryPeak> {
@@ -389,8 +377,8 @@ mod tests {
             .collect();
         let expected = [
             (peptide, false, Some(0.01)),
-            ("AVSSC[UNIMOD:4]PDDAFEGAAK", true, None),
-            ("LGEYGFQNALIVR", true, None),
+            ("AVSSC[UNIMOD:4]PDDAFEGAAK", true, Some(0.03)),
+            ("LGEYGFQNALIVR", true, Some(0.02)),
         ];
         let expected = expected.map(|(name, is_decoy, q)| (format!("{name}/2"), is_decoy, q));
         assert_eq!(kinds, expected);
