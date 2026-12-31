@@ -24,7 +24,6 @@ use crate::config::{
 use crate::errors::CliError;
 use tims_stage::{
     NamedRun,
-    NamedRunError,
     expand_local_uri,
     is_remote_uri,
 };
@@ -220,18 +219,16 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
 
 /// Read each `[NAME::]URI`; no two may share a name.
 fn name_runs(inputs: &[String]) -> Result<Vec<NamedRun>, CliError> {
-    let config_error = |message| CliError::Config { message };
     let mut named: Vec<NamedRun> = Vec::with_capacity(inputs.len());
     let mut seen = HashMap::with_capacity(inputs.len());
     for input in inputs {
-        let input: NamedRun = input
-            .parse()
-            .map_err(|error: NamedRunError| config_error(error.to_string()))?;
+        let input: NamedRun = input.parse()?;
         if let Some(first) = seen.insert(input.run_id.clone(), input.uri.clone()) {
-            return Err(config_error(format!(
+            let message = format!(
                 "two raw inputs are named {:?}; tell them apart with NAME::PATH:\n  - {first}\n  - {}",
                 input.run_id, input.uri
-            )));
+            );
+            return Err(CliError::Config { message });
         }
         named.push(input);
     }

@@ -72,10 +72,21 @@ struct Hit {
     experiment_qvalue: f32,
 }
 
+/// Spelled by msspeculator: a results file and the predicted library order two
+/// modifications of a residue as timsquery does.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Precursor {
     sequence: String,
     charge: u8,
+}
+
+impl Precursor {
+    fn new(peptide: &Peptide, charge: u8) -> Self {
+        Self {
+            sequence: peptide.modified_sequence(),
+            charge,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -140,12 +151,11 @@ pub(super) fn write(
     let mut writer = LibraryWriter::create(path, &header).map_err(failed)?;
     for row in geometry.rows() {
         let peptide = geometry.analyte(row).peptide.known();
-        let precursor = Precursor {
-            sequence: peptide
-                .and_then(|peptide| peptide.sequence())
-                .expect("only peptides are predicted"),
-            charge: geometry.charge(row),
-        };
+        let sequence = peptide
+            .and_then(|peptide| peptide.sequence())
+            .expect("only peptides are predicted");
+        let peptide = Peptide::parse(&sequence).expect("the model took this peptide");
+        let precursor = Precursor::new(&peptide, geometry.charge(row));
         let is_decoy = geometry.is_decoy(row);
         let hit = if is_decoy {
             decoys.get(&precursor)
@@ -206,10 +216,7 @@ fn passed(ranked: &[Ranked<'_>], cut: f32, limits: &Config) -> Passed {
             &mut passed.decoys
         };
         // Ranked by score, so the first of two spellings is the better one.
-        let precursor = Precursor {
-            sequence: peptide.modified_sequence(),
-            charge,
-        };
+        let precursor = Precursor::new(&peptide, charge);
         kind.entry(precursor).or_insert(Hit {
             peptide,
             charge,
@@ -306,11 +313,12 @@ mod tests {
 
     #[test]
     fn everything_that_passed_is_predicted_again() {
-        let peptide = "AAAGEFADDPC[UNIMOD:4]SSVK";
+        // The model's crate and the library order two modifications of a residue differently.
+        let peptide = "AAAGEFADDPC[UNIMOD:4][UNIMOD:35]SSVK";
         let rows = [
             (peptide, true, 41.5, 0.01),
             // Reverses the first, which gets no other decoy.
-            ("AVSSC[UNIMOD:4]PDDAFEGAAK", false, 12.25, 0.03),
+            ("AVSSC[UNIMOD:4][UNIMOD:35]PDDAFEGAAK", false, 12.25, 0.03),
             ("SLHTLFGDK", true, 20.0, 0.04),
             // Its peptide did not pass.
             ("LGEYGFQNALIVR", false, 33.0, 0.02),
@@ -376,7 +384,7 @@ mod tests {
         sorted.sort_by(|a, b| a.0.cmp(&b.0));
         let expected = [
             (peptide, false, Some(0.01)),
-            ("AVSSC[UNIMOD:4]PDDAFEGAAK", true, Some(0.03)),
+            ("AVSSC[UNIMOD:4][UNIMOD:35]PDDAFEGAAK", true, Some(0.03)),
             ("LGEYGFQNALIVR", true, Some(0.02)),
             ("SDGFLTHLK", true, None),
             ("SLHTLFGDK", false, Some(0.04)),
