@@ -11,19 +11,22 @@
 //! looks like them, and will be found there again. The decoys that passed got
 //! here the same way.
 
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::{
-    BufWriter,
-    Write,
-};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{
     Context,
     Result,
 };
+use msspeculator_core::artifact::Config;
 use msspeculator_core::peptide::Peptide;
+use msspeculator_inference::{
+    DecoyGroup,
+    Decoys,
+    GroupMembers,
+    PeptideEntry,
+    ResolvedSettings,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -46,10 +49,6 @@ use timsquery::serde::{
     SpectraOrigin,
 };
 use timsseek::ReferenceLibrary;
-use timsseek::models::{
-    DecoyPolicy,
-    LoadPolicy,
-};
 use tracing::warn;
 
 use super::pool::{
@@ -57,7 +56,7 @@ use super::pool::{
     Run,
 };
 use crate::build_library::{
-    ResolvedPrediction,
+    model_limits,
     predict_peptides,
 };
 
@@ -65,15 +64,21 @@ use crate::build_library::{
 pub(super) struct LibraryCounts {
     pub targets: usize,
     pub decoys: usize,
-    /// Of `decoys`, those that passed and are no peptide's new decoy.
+    /// Of `decoys`, those that passed; the others are new.
     pub decoys_passed: usize,
 }
 
-/// The experiment q-values of what passed, by the predictor's notation, `PEPTIDEK/2`.
+struct Hit {
+    peptide: Peptide,
+    charge: u8,
+    experiment_qvalue: f32,
+}
+
+/// By name in the predicted library, `PEPTIDEK/2`.
 #[derive(Default)]
 struct Passed {
-    targets: HashMap<String, f32>,
-    decoys: HashMap<String, f32>,
+    targets: BTreeMap<String, Hit>,
+    decoys: BTreeMap<String, Hit>,
 }
 
 /// Predict and write the peptides at or below `cut`, if there are any.
@@ -81,13 +86,14 @@ pub(super) fn write(
     path: &Path,
     ranked: &[Ranked<'_>],
     cut: f32,
-    prediction: &ResolvedPrediction,
+    settings: &ResolvedSettings,
     runs: &[Run],
 ) -> Result<LibraryCounts> {
+    let limits = model_limits(settings).map_err(|error| anyhow::anyhow!("{error}"))?;
     let Passed {
         targets,
         mut decoys,
-    } = passed(ranked, cut);
+    } = passed(ranked, cut, &limits);
     // Nothing to predict, but the runs can still be merged with others.
     if targets.is_empty() {
         warn!(
@@ -96,16 +102,26 @@ pub(super) fn write(
         );
         return Ok(LibraryCounts::default());
     }
-    let predicted = predict(targets.keys(), NewDecoys::Yes, prediction)?;
+    decoys.retain(|name, _| !targets.contains_key(name));
+    let groups: Vec<_> = (targets.values().map(|hit| hit.group(GroupMembers::Target)))
+        .chain(decoys.values().map(|hit| hit.group(GroupMembers::Decoy)))
+        .collect();
+    let mut settings = settings.clone();
+    if settings.decoys == Decoys::None {
+        settings.decoys = Decoys::PseudoReverse;
+    }
+    let predicted = predict_peptides(&groups, &settings)
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .library;
     let geometry = predicted.geometry();
 
     let mut facts = vec![
         Fact::new("runs", runs.len()),
         Fact::new("library_qvalue", cut),
-        Fact::new("model", &prediction.model),
-        Fact::new("min_intensity", prediction.min_intensity),
+        Fact::new("model", settings.model.spec()),
+        Fact::new("min_intensity", settings.min_intensity),
     ];
-    if let Some(max_fragments) = prediction.max_fragments {
+    if let Some(max_fragments) = settings.max_fragments {
         facts.push(Fact::new("max_fragments", max_fragments));
     }
     if let Some(sha) = option_env!("TIMSSEEK_GIT_SHA") {
@@ -121,45 +137,43 @@ pub(super) fn write(
     };
     let mut writer =
         LibraryWriter::create(path, &header).with_context(|| path.display().to_string())?;
-    let mut counts = LibraryCounts::default();
     for row in geometry.rows() {
-        let notation = geometry.output_id(row).to_string();
-        // Removed under either label, so that it is not in the library twice.
-        let as_decoy = decoys.remove(&notation);
+        let name = geometry.output_id(row).to_string();
         let is_decoy = geometry.is_decoy(row);
-        let experiment_qvalue = if is_decoy {
-            counts.decoys += 1;
-            as_decoy
+        let hit = if is_decoy {
+            decoys.get(&name)
         } else {
-            counts.targets += 1;
-            Some(targets[&notation])
+            Some(&targets[&name])
         };
         writer.write(&Entry {
             predicted: &predicted,
             row,
             is_decoy,
-            experiment_qvalue,
+            experiment_qvalue: hit.map(|hit| hit.experiment_qvalue),
         })?;
     }
-    if !decoys.is_empty() {
-        let predicted = predict(decoys.keys(), NewDecoys::No, prediction)?;
-        let geometry = predicted.geometry();
-        for row in geometry.rows() {
-            counts.decoys += 1;
-            counts.decoys_passed += 1;
-            writer.write(&Entry {
-                predicted: &predicted,
-                row,
-                is_decoy: true,
-                experiment_qvalue: Some(decoys[&geometry.output_id(row).to_string()]),
-            })?;
-        }
-    }
     writer.finish()?;
-    Ok(counts)
+    Ok(LibraryCounts {
+        targets: targets.len(),
+        decoys: geometry.n_rows() - targets.len(),
+        decoys_passed: decoys.len(),
+    })
 }
 
-fn passed(ranked: &[Ranked<'_>], cut: f32) -> Passed {
+impl Hit {
+    fn group<'a>(&'a self, members: fn(PeptideEntry<'a>) -> GroupMembers<'a>) -> DecoyGroup<'a> {
+        DecoyGroup {
+            charge: i64::from(self.charge),
+            members: members(PeptideEntry {
+                peptide: &self.peptide,
+                // TODO: proteins, once results carry them.
+                proteins: &[""; 0],
+            }),
+        }
+    }
+}
+
+fn passed(ranked: &[Ranked<'_>], cut: f32, limits: &Config) -> Passed {
     let mut passed = Passed::default();
     let mut implicit = 0usize;
     let mut unpredictable = 0usize;
@@ -169,20 +183,27 @@ fn passed(ranked: &[Ranked<'_>], cut: f32) -> Passed {
             continue;
         }
         let charge = row.key.charge;
-        let peptide = Peptide::parse(&row.key.sequence)
-            .and_then(|peptide| peptide.precursor_mz(i64::from(charge)).map(|_| peptide));
+        let peptide = Peptide::parse(&row.key.sequence).and_then(|peptide| {
+            peptide.residue_masses()?;
+            limits.check_precursor(&peptide, i64::from(charge))?;
+            Ok(peptide)
+        });
         let Ok(peptide) = peptide else {
             unpredictable += 1;
             continue;
         };
-        let notation = format!("{}/{charge}", peptide.modified_sequence());
         let kind = if row.key.is_target {
             &mut passed.targets
         } else {
             &mut passed.decoys
         };
         // Ranked by score, so the first of two spellings is the better one.
-        kind.entry(notation).or_insert(row.experiment_qvalue);
+        kind.entry(format!("{}/{charge}", peptide.modified_sequence()))
+            .or_insert(Hit {
+                peptide,
+                charge,
+                experiment_qvalue: row.experiment_qvalue,
+            });
     }
     if implicit > 0 {
         warn!(
@@ -191,47 +212,9 @@ fn passed(ranked: &[Ranked<'_>], cut: f32) -> Passed {
         );
     }
     if unpredictable > 0 {
-        warn!("Left out {unpredictable} peptides the model cannot read");
+        warn!("Left out {unpredictable} peptides the model cannot predict");
     }
     passed
-}
-
-/// Whether each predicted peptide gets a decoy, its interior reversed.
-#[derive(Clone, Copy, PartialEq)]
-enum NewDecoys {
-    Yes,
-    No,
-}
-
-// TODO: predict into memory, once the predictor can.
-fn predict<'a>(
-    notations: impl Iterator<Item = &'a String>,
-    decoys: NewDecoys,
-    prediction: &ResolvedPrediction,
-) -> Result<ReferenceLibrary> {
-    let scratch = tempfile::tempdir()?;
-    let table = scratch.path().join("peptides.tsv");
-    let mut notations: Vec<_> = notations.collect();
-    notations.sort_unstable();
-    let mut out = BufWriter::new(File::create_new(&table)?);
-    writeln!(out, "proforma\tprotein_ids")?;
-    for notation in notations {
-        // TODO: proteins, once results carry them. The predictor needs a name.
-        writeln!(out, "{notation}\tunknown")?;
-    }
-    out.flush()?;
-    let library = scratch.path().join("predicted.mzspeclib.txt.gz");
-    let prediction = ResolvedPrediction {
-        decoys: decoys == NewDecoys::Yes,
-        ..prediction.clone()
-    };
-    predict_peptides(&table, &library, &prediction).map_err(|error| anyhow::anyhow!("{error}"))?;
-    let policy = LoadPolicy {
-        decoys: DecoyPolicy::Never,
-        ..LoadPolicy::default()
-    };
-    ReferenceLibrary::from_file(&library, policy)
-        .map_err(|error| anyhow::anyhow!("read the predicted library: {error:?}"))
 }
 
 /// A predicted peptide or decoy.
@@ -239,7 +222,7 @@ struct Entry<'a> {
     predicted: &'a ReferenceLibrary,
     row: RowIdx,
     is_decoy: bool,
-    /// `None` for a new decoy that did not pass itself.
+    /// `None` for a new decoy.
     experiment_qvalue: Option<f32>,
 }
 
@@ -279,8 +262,7 @@ impl LibraryEntry for Entry<'_> {
     fn decoy_group(&self) -> Option<u64> {
         match self.predicted.geometry().decoy_group(self.row) {
             SourceId::Numeric(group) => Some(group),
-            // Its own id: it was predicted without a partner.
-            SourceId::Text(_) => None,
+            SourceId::Text(id) => unreachable!("predicted groups are numbered, got {id}"),
         }
     }
 
@@ -288,7 +270,7 @@ impl LibraryEntry for Entry<'_> {
         self.experiment_qvalue
     }
 
-    fn peaks(&self) -> impl ExactSizeIterator<Item = LibraryPeak> {
+    fn peaks(&self) -> impl Iterator<Item = LibraryPeak> {
         let geometry = self.predicted.geometry();
         let intensities = &self.predicted.fragment_intensities()[geometry.frag_range(self.row)];
         geometry
@@ -315,14 +297,15 @@ mod tests {
         let peptide = "AAAGEFADDPC[UNIMOD:4]SSVK";
         let rows = [
             (peptide, true, 41.5, 0.01),
-            // The new decoy of the first; it passed too, and is there once.
+            // Reverses the first, which gets another new decoy.
             ("AVSSC[UNIMOD:4]PDDAFEGAAK", false, 12.25, 0.03),
             // Its peptide did not pass.
             ("LGEYGFQNALIVR", false, 33.0, 0.02),
             ("[-14.01565|INFO:decoy]?LVNELTEFAK", false, 10.0, 0.02),
             ("YLYEIARR", true, 55.0, 0.3),
-            // No mass, so no prediction.
+            // No mass, and too long for the model.
             ("AAXGEFK", true, 20.0, 0.01),
+            (&"A".repeat(80), true, 20.0, 0.01),
         ];
         let pooled: Vec<_> = rows
             .iter()
@@ -355,14 +338,15 @@ mod tests {
             .collect();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("experiment.mzspeclib.txt.gz");
-        let prediction = crate::build_library::resolve_search_prediction("".into(), None);
-        let counts = write(&path, &ranked, 0.05, &prediction, &[]).unwrap();
+        let settings = crate::build_library::resolve_settings(Default::default()).unwrap();
+        let counts = write(&path, &ranked, 0.05, &settings, &[]).unwrap();
         assert_eq!(
             (counts.targets, counts.decoys, counts.decoys_passed),
-            (1, 2, 1)
+            (1, 3, 2)
         );
 
-        let written = ReferenceLibrary::from_file(&path, LoadPolicy::default()).unwrap();
+        let written =
+            ReferenceLibrary::from_file(&path, timsseek::models::LoadPolicy::default()).unwrap();
         let geometry = written.geometry();
         let kinds: Vec<_> = geometry
             .rows()
@@ -375,24 +359,41 @@ mod tests {
                 )
             })
             .collect();
+        // By length, then as given: each target, then what passed as a decoy, then new decoys.
         let expected = [
+            ("LGEYGFQNALIVR", true, Some(0.02)),
             (peptide, false, Some(0.01)),
             ("AVSSC[UNIMOD:4]PDDAFEGAAK", true, Some(0.03)),
-            ("LGEYGFQNALIVR", true, Some(0.02)),
+            ("AASSC[UNIMOD:4]PDDAFEGAVK", true, None),
         ];
         let expected = expected.map(|(name, is_decoy, q)| (format!("{name}/2"), is_decoy, q));
         assert_eq!(kinds, expected);
-        let groups: Vec<_> = geometry
-            .rows()
-            .map(|row| geometry.decoy_group(row))
-            .collect();
-        assert_eq!(groups[0], groups[1]);
-        assert_ne!(groups[0], groups[2]);
+        let rows: Vec<_> = geometry.rows().collect();
+        let group = |index: usize| geometry.decoy_group(rows[index]);
+        assert_eq!(group(1), group(3));
+        assert!(group(0) != group(1) && group(2) != group(1) && group(0) != group(2));
 
-        // All else is what the model says, for each of the three.
-        let names = kinds.iter().map(|(name, ..)| name);
-        let model = predict(names, NewDecoys::No, &prediction).unwrap();
+        // All else is what the model says.
+        let hits = kinds.iter().map(|(name, ..)| Hit {
+            peptide: Peptide::parse(name.strip_suffix("/2").unwrap()).unwrap(),
+            charge: 2,
+            experiment_qvalue: 0.0,
+        });
+        let hits: Vec<_> = hits.collect();
+        let groups: Vec<_> = (hits.iter().map(|hit| hit.group(GroupMembers::Decoy))).collect();
+        let model = predict_peptides(&groups, &settings).unwrap().library;
         let predicted = model.geometry();
+        let peaks = |library, row| {
+            let entry = Entry {
+                predicted: library,
+                row,
+                is_decoy: false,
+                experiment_qvalue: None,
+            };
+            let mut peaks: Vec<_> = entry.peaks().collect();
+            peaks.sort_by(|a, b| a.mz.total_cmp(&b.mz));
+            peaks
+        };
         assert_eq!(geometry.rt_axis(), predicted.rt_axis());
         for row in geometry.rows() {
             let id = geometry.output_id(row);
@@ -402,11 +403,7 @@ mod tests {
             assert_eq!(geometry.precursor_mz(row), predicted.precursor_mz(original));
             assert_eq!(geometry.library_rt(row), predicted.library_rt(original));
             assert_eq!(geometry.mobility(row), predicted.mobility(original));
-            assert_eq!(geometry.frag_labels(row), predicted.frag_labels(original));
-            assert_eq!(
-                written.fragment_intensities()[geometry.frag_range(row)],
-                model.fragment_intensities()[predicted.frag_range(original)]
-            );
+            assert_eq!(peaks(&written, row), peaks(&model, original));
         }
     }
 }

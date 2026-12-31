@@ -104,14 +104,13 @@ fn merge(args: &MergeArgs) -> Result<()> {
     {
         bail!("{} exists; pass --overwrite", existing.display());
     }
-    let prediction = match &args.config {
-        Some(path) => {
-            let config = config::parse_config_file::<config::BuildConfig>(path)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            build_library::resolve_search_prediction(PathBuf::new(), config.library.as_ref())
-        }
-        None => build_library::resolve_search_prediction(PathBuf::new(), None),
+    let config = match &args.config {
+        Some(path) => config::parse_config_file::<config::BuildConfig>(path)
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        None => config::BuildConfig::default(),
     };
+    let settings = build_library::resolve_settings(config.library.unwrap_or_default())
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     let mut pool = Pool::default();
     for input in args.inputs.iter().filter(|input| !input.is_file()) {
@@ -134,7 +133,7 @@ fn merge(args: &MergeArgs) -> Result<()> {
         &args.output.join(EXPERIMENT_LIBRARY),
         &ranked,
         args.library_qvalue,
-        &prediction,
+        &settings,
         &runs,
     )?;
 

@@ -85,7 +85,7 @@ fn run() -> std::result::Result<(), errors::CliError> {
                 Some(path) => config::parse_config_file(path)?,
                 None => config::BuildConfig::default(),
             };
-            build_library::run(&build_library::resolve_build(&build, &config))
+            build_library::run(&build_library::resolve_build(&build, &config)?)
         }
         Command::Merge(args) => {
             logging::init_stderr_logging();

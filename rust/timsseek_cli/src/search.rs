@@ -544,12 +544,12 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     // write, including on a run that fails before prediction completes.
     let resolved_prediction = match &validated.library {
         LibrarySource::Fasta(fasta) | LibrarySource::Build { fasta, .. } => Some(
-            build_library::resolve_search_prediction(fasta.clone(), config.library.as_ref()),
+            build_library::resolve_search_prediction(fasta.clone(), config.library.as_ref())?,
         ),
         LibrarySource::File(_) => None,
     };
     if let Some(prediction) = &resolved_prediction {
-        config.library = Some(prediction.as_library_config());
+        config.library = Some(prediction.settings.clone().into());
     }
 
     // Held in `search()`'s scope so the instrumentation flush guard drops after
@@ -640,7 +640,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 let fasta =
                     std::path::PathBuf::from(expand_local_uri(&sequences.fasta.to_string_lossy()));
                 let prediction =
-                    build_library::resolve_search_prediction(fasta, config.library.as_ref());
+                    build_library::resolve_search_prediction(fasta, config.library.as_ref())?;
                 build_library::check_search_library(&loaded.local_path, uri, &prediction)?;
             }
             (
@@ -676,7 +676,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
                 fasta.clone(),
                 config.library.as_ref(),
                 validated.overwrite,
-            ))?;
+            )?)?;
             let loaded = speclib_from_uri(&out.to_string_lossy(), load_policy, false)?;
             (
                 loaded.library,

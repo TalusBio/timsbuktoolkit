@@ -1,3 +1,4 @@
+use msspeculator_inference::LibrarySettings;
 use serde::{
     Deserialize,
     Serialize,
@@ -55,7 +56,7 @@ pub struct Config {
     #[serde(default)]
     pub staging: Option<StagingConfig>,
     #[serde(default)]
-    pub library: Option<LibraryConfig>,
+    pub library: Option<LibrarySettings>,
     #[serde(default)]
     pub sequences: Option<SequencesConfig>,
     /// Centroiding overrides for an index built from raw. A cached `.idx`
@@ -94,12 +95,12 @@ pub struct DiagnosticsConfig {
 ///
 /// Unknown top-level keys are tolerated, which is what lets one file serve both
 /// a build and the searches that read what it built. `[input]`, `[analysis]` and
-/// the rest describe a search and are ignored. [`LibraryConfig`] still denies
+/// the rest describe a search and are ignored. [`LibrarySettings`] still denies
 /// unknown fields, so a typo *inside* `[library]` is an error.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct BuildConfig {
     #[serde(default)]
-    pub library: Option<LibraryConfig>,
+    pub library: Option<LibrarySettings>,
 }
 
 /// Per-MS-level centroiding overrides on top of
@@ -159,44 +160,9 @@ impl IndexingConfig {
     }
 }
 
-/// How to predict a library.
-///
-/// Every field is optional and falls through to timsseek's prediction default, so
-/// the section can be omitted entirely and a build flag can beat any single
-/// field without the others having to be spelled. This project owns the flag
-/// surface and none of the digestion, modification or prediction logic.
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct LibraryConfig {
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub missed_cleavages: Option<usize>,
-    #[serde(default)]
-    pub min_length: Option<usize>,
-    #[serde(default)]
-    pub max_length: Option<usize>,
-    #[serde(default)]
-    pub min_charge: Option<i64>,
-    #[serde(default)]
-    pub max_charge: Option<i64>,
-    #[serde(default)]
-    pub fixed_mods: Option<Vec<String>>,
-    #[serde(default)]
-    pub variable_mods: Option<Vec<String>>,
-    #[serde(default)]
-    pub max_variable_mods: Option<usize>,
-    #[serde(default)]
-    pub min_intensity: Option<f64>,
-    #[serde(default)]
-    pub max_fragments: Option<usize>,
-    #[serde(default)]
-    pub decoys: Option<bool>,
-}
-
 /// The sequence database a run was given.
 ///
-/// Its own section rather than a field of [`LibraryConfig`], which says how to
+/// Its own section rather than a field of [`LibrarySettings`], which says how to
 /// predict a library: a run that predicts nothing still wants the sequences, and
 /// a library is not a substitute for the database it was digested from.
 ///

@@ -254,35 +254,12 @@ pub struct SearchArgs {
     pub no_empirical_library: bool,
 }
 
-/// Prediction settings, mirroring msspeculator's own library command rather
-/// than inventing a second vocabulary for the same settings.
-///
-/// Every field is `Option`, because "the flag was given" is what makes a flag
-/// beat the configuration file. The fallbacks live in
-/// [`LibraryConfig`](crate::config::LibraryConfig), which in turn falls back to
-/// msspeculator's defaults.
 #[derive(clap::Args, Debug)]
+#[command(mut_args(|arg| crate::build_library::our_defaults().show_default(arg)))]
 pub struct BuildLibraryArgs {
-    /// Sequence database to digest.
-    #[arg(
-        long,
-        value_name = "PATH",
-        required_unless_present = "peptides",
-        conflicts_with = "peptides"
-    )]
-    pub fasta: Option<PathBuf>,
-
-    /// TSV with proforma and protein_ids columns; optional decoy and decoy_group.
-    /// ProForma must include charge, e.g. `PEPC[UNIMOD:4]IDEK/2`.
-    #[arg(
-        long,
-        value_name = "PATH",
-        required_unless_present = "fasta",
-        conflicts_with = "fasta",
-        help = "TSV with proforma and protein_ids columns; optional decoy and decoy_group. \
-                ProForma must include charge, e.g. PEPC[UNIMOD:4]IDEK/2"
-    )]
-    pub peptides: Option<PathBuf>,
+    // No acquisition or chromatography context: every prediction here uses one.
+    #[command(flatten)]
+    pub library: msspeculator_inference::LibraryFlags,
 
     /// Where to write the library. The suffix picks the format:
     /// `.mzspeclib.txt` writes mzSpecLib, anything else writes DIA-NN TSV, and
@@ -295,76 +272,6 @@ pub struct BuildLibraryArgs {
     /// supplies anything not given as a flag.
     #[arg(long, short = 'c', value_name = "PATH")]
     pub config: Option<PathBuf>,
-
-    /// A `.safetensors` artifact, or `builtin:NAME` for one compiled in.
-    #[arg(long, value_name = "MODEL")]
-    pub model: Option<String>,
-
-    #[arg(long, value_name = "N", conflicts_with = "peptides")]
-    pub missed_cleavages: Option<usize>,
-    #[arg(long, value_name = "N", conflicts_with = "peptides")]
-    pub min_length: Option<usize>,
-    #[arg(long, value_name = "N", conflicts_with = "peptides")]
-    pub max_length: Option<usize>,
-    #[arg(long, value_name = "Z", conflicts_with = "peptides")]
-    pub min_charge: Option<i64>,
-    #[arg(long, value_name = "Z", conflicts_with = "peptides")]
-    pub max_charge: Option<i64>,
-
-    /// Fixed modification rule, repeatable.
-    #[arg(
-        long = "fixed-mod",
-        value_name = "TARGETS[MOD]",
-        conflicts_with = "peptides"
-    )]
-    fixed_mods: Option<Vec<String>>,
-    /// Predict with no fixed modifications at all.
-    ///
-    /// Needed because the default is carbamidomethyl and an empty
-    /// `--fixed-mod` list cannot be spelled: repeating a flag zero times is
-    /// indistinguishable from not passing it.
-    #[arg(long, conflicts_with_all = ["fixed_mods", "peptides"])]
-    pub no_fixed_mods: bool,
-    /// Variable modification rule, repeatable.
-    #[arg(
-        long = "variable-mod",
-        value_name = "TARGETS[MOD]",
-        conflicts_with = "peptides"
-    )]
-    pub variable_mods: Option<Vec<String>>,
-    #[arg(long, value_name = "N", conflicts_with = "peptides")]
-    pub max_variable_mods: Option<usize>,
-
-    // No acquisition or chromatography context. The model artifact has its own
-    // default for both, and selecting a different one is a decision about the
-    // model rather than about the library this command writes -- so it belongs
-    // wherever the model is chosen, not on a second set of flags here.
-    /// Drop fragments below this base-peak-relative intensity.
-    #[arg(long, value_name = "FRACTION")]
-    pub min_intensity: Option<f64>,
-    /// Keep at most this many of the strongest fragments per precursor, applied
-    /// after `--min-intensity`.
-    #[arg(long, value_name = "N")]
-    pub max_fragments: Option<usize>,
-
-    /// Add pseudo-reversed decoy precursors, on by default. `--no-decoys` turns
-    /// them off, leaving a search to derive weaker mass-shift decoys instead.
-    ///
-    /// Two flags on one field, so "not given" stays distinct from "off": a bare
-    /// `bool` could not disable a configured `decoys = true`, which left the
-    /// configuration file with the last word on a flag.
-    #[arg(long, overrides_with = "no_decoys")]
-    decoys: bool,
-    #[arg(long, overrides_with = "decoys")]
-    no_decoys: bool,
-
-    /// Decoy method for peptide TSV input.
-    #[arg(long, value_enum, requires = "peptides")]
-    pub decoy_method: Option<CliDecoyMethod>,
-
-    /// Reproducible seed for peptide TSV decoy generation.
-    #[arg(long, value_name = "N", requires = "peptides")]
-    pub decoy_seed: Option<u64>,
 
     /// Replace the library if it already exists.
     ///
@@ -381,37 +288,6 @@ pub struct BuildLibraryArgs {
     /// Skip the resolved-configuration sidecar.
     #[arg(long)]
     pub no_config_out: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliDecoyMethod {
-    PseudoReverse,
-    Shuffle,
-}
-
-impl BuildLibraryArgs {
-    /// `Some(true)`/`Some(false)` when either decoy flag was given, `None` when
-    /// neither was -- which is what lets the configuration file supply the value
-    /// only in the absence of a flag.
-    ///
-    /// `overrides_with` makes the later flag win rather than erroring, so
-    /// `--decoys --no-decoys` is `Some(false)` and both being set at once is
-    /// unreachable.
-    pub fn decoys(&self) -> Option<bool> {
-        match (self.decoys, self.no_decoys) {
-            (false, false) => None,
-            (decoys, _) => Some(decoys),
-        }
-    }
-
-    /// The fixed-modification rules asked for, where an empty list is a real
-    /// answer and `None` means "not given".
-    pub fn fixed_mods(&self) -> Option<Vec<String>> {
-        if self.no_fixed_mods {
-            return Some(Vec::new());
-        }
-        self.fixed_mods.clone()
-    }
 }
 
 #[cfg(test)]

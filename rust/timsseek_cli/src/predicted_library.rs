@@ -442,12 +442,13 @@ mod tests {
     static TEST_PROVENANCE: LazyLock<LibraryProvenance> = LazyLock::new(|| {
         let fasta =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_data/tiny.fasta");
-        let mut prediction = crate::build_library::resolve_prediction(
-            fasta,
-            &crate::config::LibraryConfig::default(),
-        );
-        prediction.decoys = false;
-        prediction.max_fragments = Some(4);
+        let library = msspeculator_inference::LibrarySettings {
+            decoys: Some(false),
+            max_fragments: Some(4),
+            ..Default::default()
+        };
+        let prediction =
+            crate::build_library::resolve_search_prediction(fasta, Some(&library)).unwrap();
         crate::build_library::predict_in_memory(
             &prediction,
             DecoyPolicy::Never,
@@ -481,7 +482,6 @@ mod tests {
     struct Fixture {
         peptide: Peptide,
         proteins: Vec<String>,
-        members: Vec<u32>,
         proforma: String,
         stripped: String,
     }
@@ -491,7 +491,6 @@ mod tests {
             Self {
                 peptide: Peptide::new(stripped.to_string(), Vec::new()),
                 proteins: vec!["sp|P00001|TEST".to_string()],
-                members: vec![0],
                 proforma: proforma.to_string(),
                 stripped: stripped.to_string(),
             }
@@ -506,7 +505,7 @@ mod tests {
         ) -> SpectrumRow<'a> {
             SpectrumRow {
                 stripped: Residues::target(&self.stripped),
-                proteins: ProteinGroup::new(&self.proteins, &self.members, decoy),
+                proteins: ProteinGroup::new(&self.proteins, decoy),
                 peptide: &self.peptide,
                 proforma: &self.proforma,
                 decoy,

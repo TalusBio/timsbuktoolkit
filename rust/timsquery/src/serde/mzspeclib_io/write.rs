@@ -45,7 +45,8 @@ pub trait LibraryEntry {
     /// Shared by a target and the decoy it competes with.
     fn decoy_group(&self) -> Option<u64>;
     fn experiment_qvalue(&self) -> Option<f32>;
-    fn peaks(&self) -> impl ExactSizeIterator<Item = LibraryPeak>;
+    /// In any order; they are written by m/z.
+    fn peaks(&self) -> impl Iterator<Item = LibraryPeak>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -213,7 +214,8 @@ fn write_entry(
     if let Some(qvalue) = entry.experiment_qvalue() {
         write_attribute(out, 3, EXPERIMENT_QVALUE, qvalue)?;
     }
-    let peaks = entry.peaks();
+    let mut peaks: Vec<_> = entry.peaks().collect();
+    peaks.sort_by(|a, b| a.mz.total_cmp(&b.mz));
     writeln!(out, "MS:1003059|number of peaks={}", peaks.len())?;
     writeln!(out, "<Analyte=1>")?;
     writeln!(

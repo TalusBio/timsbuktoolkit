@@ -135,7 +135,7 @@ impl LibraryEntry for Measured<'_> {
         None
     }
 
-    fn peaks(&self) -> impl ExactSizeIterator<Item = LibraryPeak> {
+    fn peaks(&self) -> impl Iterator<Item = LibraryPeak> {
         self.spectrum.fragments.iter().copied()
     }
 }
