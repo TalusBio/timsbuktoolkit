@@ -376,12 +376,12 @@ pub(crate) fn predict_in_memory(
         "{} proteins -> {} peptides -> {} precursors ({} decoys) -> {} fragments",
         stats.proteins, stats.peptides, stats.precursors, stats.decoys, stats.fragments,
     );
-    if let PrecursorFilter::Within(range) = precursor {
+    if let Some(range) = settings.precursors.mz_range {
         info!(
             "{} precursors outside {:.3}-{:.3} m/z were never predicted",
             stats.precursors_outside_mz_range,
-            range.start(),
-            range.end(),
+            range.mz_min(),
+            range.mz_max(),
         );
     }
     info!("Finalizing predicted library");
