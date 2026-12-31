@@ -2,7 +2,8 @@
 //!
 //! The settings, their flags and their defaults are msspeculator's; this crate
 //! says only which defaults it wants different. A flag beats the configuration
-//! file's `[library]` section, which beats a default.
+//! file, which beats a default. `[library.digest]` is for a FASTA only,
+//! `[library.prediction]` for a list of peptides too.
 
 use std::path::{
     Path,
@@ -20,9 +21,11 @@ use msspeculator_inference::{
     LibrarySettings,
     MsContext,
     PrecursorMzRange,
+    PredictionOptions,
     PredictionSettings,
     ProgressFn,
-    ResolvedSettings,
+    ResolvedDigest,
+    ResolvedPrediction,
     Source,
     check_against,
     check_library,
@@ -34,7 +37,10 @@ use timsseek::DecoyPolicy;
 use tracing::info;
 
 use crate::build_progress::BuildProgress;
-use crate::cli::BuildLibraryArgs;
+use crate::cli::{
+    BuildLibraryCommand,
+    BuildOutputArgs,
+};
 use crate::config::BuildConfig;
 use crate::errors::CliError;
 use crate::predicted_library::{
@@ -42,18 +48,31 @@ use crate::predicted_library::{
     PredictedLibrary,
 };
 
+/// A FASTA, and which precursors to make of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fasta {
+    pub path: PathBuf,
+    pub digest: ResolvedDigest,
+}
+
+impl Fasta {
+    fn source(&self) -> Source<'_> {
+        self.digest.fasta(&self.path)
+    }
+}
+
 /// What a search predicts when it is given a FASTA.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ResolvedPrediction {
-    pub fasta: PathBuf,
-    pub settings: ResolvedSettings,
+pub struct FastaPrediction {
+    pub fasta: Fasta,
+    pub settings: ResolvedPrediction,
 }
 
 /// What `build-library` predicts, and where it puts it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBuild {
     pub input: BuildInput,
-    pub settings: ResolvedSettings,
+    pub settings: ResolvedPrediction,
     pub out: PathBuf,
     pub config_out: Option<PathBuf>,
     pub overwrite: bool,
@@ -61,65 +80,98 @@ pub struct ResolvedBuild {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BuildInput {
-    Fasta(PathBuf),
+    Fasta(Fasta),
     Peptides(PathBuf),
 }
 
 impl BuildInput {
     fn path(&self) -> &Path {
         match self {
-            Self::Fasta(path) | Self::Peptides(path) => path,
+            Self::Fasta(fasta) => &fasta.path,
+            Self::Peptides(path) => path,
+        }
+    }
+
+    fn source(&self) -> Source<'_> {
+        match self {
+            Self::Fasta(fasta) => fasta.source(),
+            Self::Peptides(path) => Source::Table(path),
         }
     }
 }
 
 /// Fold the command line over the configuration file's `[library]` section.
 pub fn resolve_build(
-    args: &BuildLibraryArgs,
+    command: &BuildLibraryCommand,
     config: &BuildConfig,
 ) -> Result<ResolvedBuild, CliError> {
-    let input = match (&args.library.fasta, &args.library.peptides) {
-        (Some(fasta), None) => BuildInput::Fasta(fasta.clone()),
-        (None, Some(peptides)) => BuildInput::Peptides(peptides.clone()),
-        (None, None) | (Some(_), Some(_)) => unreachable!("clap requires one input"),
-    };
     let configured = config.library.clone().unwrap_or_default();
+    let (input, settings) = match command {
+        BuildLibraryCommand::Fasta(args) => {
+            let chosen = args.settings.clone().or(configured);
+            let FastaPrediction { fasta, settings } = resolve_fasta(args.path.clone(), chosen)?;
+            (BuildInput::Fasta(fasta), settings)
+        }
+        BuildLibraryCommand::Peptides(args) => {
+            let chosen = args.settings.clone().or(configured.prediction);
+            (
+                BuildInput::Peptides(args.path.clone()),
+                resolve_prediction(chosen)?,
+            )
+        }
+    };
+    let output = command.output();
     Ok(ResolvedBuild {
         input,
-        settings: resolve_settings(args.library.settings().or(configured))?,
-        out: args.out.clone(),
-        config_out: sidecar_path(args),
+        settings,
+        out: output.out.clone(),
+        config_out: sidecar_path(output),
         // No configuration counterpart: replacing a file is a decision about
         // this invocation, not about how to predict.
-        overwrite: args.overwrite,
+        overwrite: output.overwrite,
     })
 }
 
 /// The defaults that are not msspeculator's.
 pub(crate) fn our_defaults() -> LibrarySettings {
     LibrarySettings {
-        // A library built here is there to be searched, and without decoys of
-        // its own it gets ±CH2 mass shifts, a far weaker null.
-        decoys: Some(true),
-        max_fragments: Some(12),
+        prediction: PredictionOptions {
+            // A library built here is there to be searched, and without decoys
+            // of its own it gets ±CH2 mass shifts, a far weaker null.
+            decoys: Some(true),
+            max_fragments: Some(12),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
 
-pub(crate) fn resolve_settings(chosen: LibrarySettings) -> Result<ResolvedSettings, CliError> {
-    chosen
-        .or(our_defaults())
-        .resolve()
-        .map_err(|error| CliError::Config {
-            source: format!("library settings: {error:#}"),
-        })
+fn settings_error(error: anyhow::Error) -> CliError {
+    CliError::Config {
+        source: format!("library settings: {error:#}"),
+    }
+}
+
+fn resolve_fasta(path: PathBuf, chosen: LibrarySettings) -> Result<FastaPrediction, CliError> {
+    let LibrarySettings { digest, prediction } = chosen.or(our_defaults());
+    let digest = digest.resolve().map_err(settings_error)?;
+    Ok(FastaPrediction {
+        fasta: Fasta { path, digest },
+        settings: prediction.resolve().map_err(settings_error)?,
+    })
+}
+
+pub(crate) fn resolve_prediction(
+    chosen: PredictionOptions,
+) -> Result<ResolvedPrediction, CliError> {
+    let chosen = chosen.or(our_defaults().prediction);
+    chosen.resolve().map_err(settings_error)
 }
 
 /// The prediction settings for a search that named no library, resolved from the
 /// same `[library]` section a `build-library` run reads.
 ///
-/// The decoy policy does not enter here. `[library] decoys` decides what the
-/// library carries and the policy decides what happens to it at seal, exactly as
+/// The decoy policy does not enter here. `decoys` decides what the library carries and the policy decides what happens to it at seal, exactly as
 /// for a library on disk. Predicting them is the default, so the usual run seals
 /// with real decoys and derives nothing; a `decoys = false` gets mass-shift
 /// decoys under `if-missing` and none at all under `never`, which
@@ -128,11 +180,8 @@ pub(crate) fn resolve_settings(chosen: LibrarySettings) -> Result<ResolvedSettin
 pub fn resolve_search_prediction(
     fasta: PathBuf,
     library: Option<&LibrarySettings>,
-) -> Result<ResolvedPrediction, CliError> {
-    Ok(ResolvedPrediction {
-        fasta,
-        settings: resolve_settings(library.cloned().unwrap_or_default())?,
-    })
+) -> Result<FastaPrediction, CliError> {
+    resolve_fasta(fasta, library.cloned().unwrap_or_default())
 }
 
 /// The build a `--build-if-missing` search performs before it opens the library
@@ -148,9 +197,10 @@ pub(crate) fn resolve_search_build(
     library: Option<&LibrarySettings>,
     overwrite: bool,
 ) -> Result<ResolvedBuild, CliError> {
+    let FastaPrediction { fasta, settings } = resolve_search_prediction(fasta, library)?;
     Ok(ResolvedBuild {
         input: BuildInput::Fasta(fasta),
-        settings: resolve_settings(library.cloned().unwrap_or_default())?,
+        settings,
         config_out: Some(default_sidecar(&out)),
         out,
         overwrite,
@@ -165,19 +215,15 @@ pub(crate) fn resolve_search_build(
 /// through is a small change rather than an impossible one; until then the
 /// limitation is stated instead of discovered.
 fn reject_remote_paths(resolved: &ResolvedBuild) -> Result<(), CliError> {
-    let input_flag = match resolved.input {
-        BuildInput::Fasta(_) => "--fasta",
-        BuildInput::Peptides(_) => "--peptides",
-    };
-    for (flag, path) in [
-        (input_flag, resolved.input.path()),
+    for (name, path) in [
+        ("the input", resolved.input.path()),
         ("--out", &resolved.out),
     ] {
         let uri = path.to_string_lossy();
         if tims_stage::is_remote_uri(&uri) {
             return Err(CliError::Config {
                 source: format!(
-                    "{flag} {uri} is a remote URI, and build-library reads and writes local \
+                    "{name} {uri} is a remote URI, and build-library reads and writes local \
                      paths only. Build locally and copy, or run a search with --speclib-uri, \
                      which does stage remote inputs."
                 ),
@@ -218,7 +264,7 @@ fn reject_existing_output(resolved: &ResolvedBuild) -> Result<(), CliError> {
 /// `--config-out <path>`, `<out>.config.json` by default, `None` when
 /// `--no-config-out` was given. A dedicated negative flag rather than an empty
 /// string, so "skip the sidecar" cannot be confused with a path.
-fn sidecar_path(args: &BuildLibraryArgs) -> Option<PathBuf> {
+fn sidecar_path(args: &BuildOutputArgs) -> Option<PathBuf> {
     if args.no_config_out {
         return None;
     }
@@ -265,7 +311,7 @@ static ACQUISITION: LazyLock<MsContext> = LazyLock::new(|| MsContext::Factors {
 
 /// `source`, predicted with this project's acquisition setting.
 fn library_request<'a>(
-    settings: &ResolvedSettings,
+    settings: &ResolvedPrediction,
     source: Source<'a>,
     report: &'a ProgressFn<'a>,
 ) -> LibraryRequest<'a> {
@@ -292,13 +338,13 @@ fn differences_text(differences: &[Difference]) -> String {
 /// alongside it. Advisory: a difference is visible, but never prevents search.
 fn search_library_check(
     library: &Path,
-    prediction: &ResolvedPrediction,
+    prediction: &FastaPrediction,
 ) -> Result<LibraryCheck, CliError> {
     let no_progress = |_progress| {};
     // A library file is always predicted whole; only an in-memory prediction
     // is cut to an acquisition.
-    let settings = &prediction.settings;
-    let request = library_request(settings, settings.fasta(&prediction.fasta), &no_progress);
+    let FastaPrediction { fasta, settings } = prediction;
+    let request = library_request(settings, fasta.source(), &no_progress);
     check_library(library, None, &request).map_err(|error| CliError::Config {
         source: format!("checking how {} was built: {error:#}", library.display()),
     })
@@ -307,7 +353,7 @@ fn search_library_check(
 pub(crate) fn check_search_library(
     library: &Path,
     display_name: &str,
-    prediction: &ResolvedPrediction,
+    prediction: &FastaPrediction,
 ) -> Result<(), CliError> {
     match search_library_check(library, prediction)? {
         LibraryCheck::Same => {
@@ -346,13 +392,13 @@ fn report_rebuild_check(library: &Path, sidecar: Option<&Path>, provenance: &Lib
 ///
 /// As [`run`] predicts it, but only the precursors `precursor` admits.
 pub(crate) fn predict_in_memory(
-    prediction: &ResolvedPrediction,
+    prediction: &FastaPrediction,
     decoys: DecoyPolicy,
     precursor: PrecursorFilter,
 ) -> Result<PredictedLibrary, CliError> {
     info!(
         "Predicting a library from {} with {}",
-        prediction.fasta.display(),
+        prediction.fasta.path.display(),
         prediction.settings.model.spec()
     );
     // Held in a binding: the callback borrows it, so a temporary would be
@@ -360,11 +406,12 @@ pub(crate) fn predict_in_memory(
     let progress = BuildProgress::new();
     let report = progress.callback();
     let (handle, sink) = predicted_library::sink(decoys, precursor);
-    let mut settings = prediction.settings.clone();
-    settings.precursors.mz_range = fragmented_mz_range(settings.precursors.mz_range, precursor)?;
-    let request = library_request(&settings, settings.fasta(&prediction.fasta), &report);
+    let mut fasta = prediction.fasta.clone();
+    let mz_range = &mut fasta.digest.precursors.mz_range;
+    *mz_range = fragmented_mz_range(*mz_range, precursor)?;
+    let request = library_request(&prediction.settings, fasta.source(), &report);
     let stats = stream_library(&request, sink).map_err(|e| CliError::LibraryBuild {
-        source: format!("predicting from {}: {e:#}", prediction.fasta.display()),
+        source: format!("predicting from {}: {e:#}", fasta.path.display()),
     })?;
     // Before anything else writes: an open bar is a line the next line out would
     // land on the end of.
@@ -376,7 +423,7 @@ pub(crate) fn predict_in_memory(
         "{} proteins -> {} peptides -> {} precursors ({} decoys) -> {} fragments",
         stats.proteins, stats.peptides, stats.precursors, stats.decoys, stats.fragments,
     );
-    if let Some(range) = settings.precursors.mz_range {
+    if let Some(range) = fasta.digest.precursors.mz_range {
         info!(
             "{} precursors outside {:.3}-{:.3} m/z were never predicted",
             stats.precursors_outside_mz_range,
@@ -418,12 +465,8 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
             report_rebuild_check(&resolved.out, resolved.config_out.as_deref(), provenance);
         }
     };
-    let source = match &resolved.input {
-        BuildInput::Fasta(fasta) => resolved.settings.fasta(fasta),
-        BuildInput::Peptides(peptides) => Source::Table(peptides),
-    };
     let stats = write_library(
-        &library_request(&resolved.settings, source, &report),
+        &library_request(&resolved.settings, resolved.input.source(), &report),
         &LibraryFile {
             out: &pending_out,
             config_out: pending_config.as_deref(),
@@ -464,7 +507,7 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
 /// Predict exactly `peptides`, plus the decoys `settings` asks for.
 pub(crate) fn predict_peptides(
     peptides: &[DecoyGroup<'_>],
-    settings: &ResolvedSettings,
+    settings: &ResolvedPrediction,
 ) -> Result<PredictedLibrary, CliError> {
     let progress = BuildProgress::new();
     let report = progress.callback();
@@ -479,7 +522,7 @@ pub(crate) fn predict_peptides(
 
 /// The lengths and charges the model takes.
 pub(crate) fn model_limits(
-    settings: &ResolvedSettings,
+    settings: &ResolvedPrediction,
 ) -> Result<msspeculator_core::artifact::Config, CliError> {
     let model = msspeculator_core::load_source(settings.model.clone()).map_err(|error| {
         CliError::LibraryBuild {
@@ -622,16 +665,16 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    fn args(argv: &[&str]) -> BuildLibraryArgs {
+    fn args(argv: &[&str]) -> BuildLibraryCommand {
         #[derive(Parser)]
         struct Wrapper {
-            #[command(flatten)]
-            args: BuildLibraryArgs,
+            #[command(subcommand)]
+            command: BuildLibraryCommand,
         }
         Wrapper::parse_from(
             [
                 "build-library",
-                "--fasta",
+                "fasta",
                 "p.fasta",
                 "--out",
                 "lib.mzspeclib.txt.gz",
@@ -639,7 +682,7 @@ mod tests {
             .into_iter()
             .chain(argv.iter().copied()),
         )
-        .args
+        .command
     }
 
     /// A library-only configuration file, with no search sections at all. That
@@ -648,17 +691,27 @@ mod tests {
         toml::from_str(toml).expect("a library-only configuration must parse")
     }
 
-    fn settings(argv: &[&str], config: &BuildConfig) -> ResolvedSettings {
-        resolve_build(&args(argv), config).unwrap().settings
+    fn settings(argv: &[&str], config: &BuildConfig) -> (ResolvedDigest, ResolvedPrediction) {
+        let resolved = resolve_build(&args(argv), config).unwrap();
+        let BuildInput::Fasta(fasta) = resolved.input else {
+            panic!("not a FASTA");
+        };
+        (fasta.digest, resolved.settings)
     }
 
-    fn tiny_without_decoys() -> ResolvedPrediction {
+    fn tiny_without_decoys() -> FastaPrediction {
         let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_data/tiny.fasta");
-        let library = LibrarySettings {
-            decoys: Some(false),
+        resolve_search_prediction(fasta, Some(&with_decoys(false))).unwrap()
+    }
+
+    fn with_decoys(decoys: bool) -> LibrarySettings {
+        LibrarySettings {
+            prediction: PredictionOptions {
+                decoys: Some(decoys),
+                ..Default::default()
+            },
             ..Default::default()
-        };
-        resolve_search_prediction(fasta, Some(&library)).unwrap()
+        }
     }
 
     /// As literals, so that a new msspeculator cannot change them unseen.
@@ -667,8 +720,7 @@ mod tests {
         let defaults = settings(&[], &BuildConfig::default());
         let written_out = build_config(
             r#"
-[library]
-model = "builtin:small-v0"
+[library.digest]
 missed_cleavages = 2
 min_length = 7
 max_length = 30
@@ -677,6 +729,9 @@ max_charge = 4
 fixed_mods = ["C[UNIMOD:4]"]
 variable_mods = ["M[UNIMOD:35]"]
 max_variable_mods = 1
+
+[library.prediction]
+model = "builtin:small-v0"
 min_intensity = 0.01
 max_fragments = 12
 decoys = true
@@ -766,7 +821,8 @@ decoy_method = "pseudo-reverse"
         );
 
         let mut narrower = prediction;
-        narrower.settings.precursors.mz_range = Some(PrecursorMzRange::new(mzs[1], 2e4).unwrap());
+        narrower.fasta.digest.precursors.mz_range =
+            Some(PrecursorMzRange::new(mzs[1], 2e4).unwrap());
         let both = predict_in_memory(&narrower, DecoyPolicy::Never, filter).unwrap();
         assert_eq!(both.library.geometry().n_rows(), kept.n_rows() - 1);
     }
@@ -785,46 +841,44 @@ uri = "lib.mzspeclib.txt.gz"
 [analysis]
 chunk_size = 20000
 
-[library]
+[library.digest]
 missed_cleavages = 3
 "#,
         );
-        assert_eq!(settings(&[], &config).digestion.missed_cleavages, 3);
+        assert_eq!(settings(&[], &config).0.digestion.missed_cleavages, 3);
     }
 
     /// Unknown *top-level* keys are tolerated, but a typo inside `[library]` is
     /// still an error -- that is the half worth keeping strict.
     #[test]
     fn a_typo_inside_the_library_section_is_rejected() {
-        let err = toml::from_str::<BuildConfig>(
-            r#"
-[library]
-missed_cleavges = 3
-"#,
-        )
-        .expect_err("a misspelled library field must not be silently ignored")
-        .to_string();
-        assert!(
-            err.contains("missed_cleavges") || err.contains("unknown field"),
-            "got: {err}"
-        );
+        // The second is where a setting was before the section was split.
+        for wrong in [
+            "[library.digest]\nmissed_cleavges = 3",
+            "[library]\nmissed_cleavages = 3",
+        ] {
+            let error = toml::from_str::<BuildConfig>(wrong).expect_err("not silently ignored");
+            assert!(error.to_string().contains("unknown field"), "{error}");
+        }
     }
 
     #[test]
     fn a_flag_beats_the_configuration_which_beats_the_default() {
         let config = build_config(
             r#"
-[library]
+[library.digest]
 missed_cleavages = 3
+
+[library.prediction]
 max_fragments = 6
 model = "from-config.safetensors"
 "#,
         );
-        let resolved = settings(
+        let (digest, resolved) = settings(
             &["--missed-cleavages", "1", "--model", "flag", "--no-decoys"],
             &config,
         );
-        assert_eq!(resolved.digestion.missed_cleavages, 1);
+        assert_eq!(digest.digestion.missed_cleavages, 1);
         assert_eq!(resolved.model, ModelSource::File("flag".into()));
         assert_eq!(resolved.decoys, Decoys::None);
         assert_eq!(resolved.max_fragments, Some(6));
@@ -848,9 +902,9 @@ model = "from-config.safetensors"
     }
 
     /// `ResolvedBuild` for the guards, which read only the two paths.
-    fn paths(fasta: &str, out: &str) -> ResolvedBuild {
+    fn paths(input: &str, out: &str) -> ResolvedBuild {
         let mut resolved = resolve_build(&args(&[]), &BuildConfig::default()).unwrap();
-        resolved.input = BuildInput::Fasta(PathBuf::from(fasta));
+        resolved.input = BuildInput::Peptides(PathBuf::from(input));
         resolved.out = PathBuf::from(out);
         resolved
     }
@@ -860,7 +914,7 @@ model = "from-config.safetensors"
     #[test]
     fn a_remote_path_is_rejected_by_name() {
         for (flag, resolved) in [
-            ("--fasta", paths("s3://bkt/p.fasta", "lib.mzspeclib.txt")),
+            ("the input", paths("s3://bkt/p.fasta", "lib.mzspeclib.txt")),
             ("--out", paths("p.fasta", "s3://bkt/lib.mzspeclib.txt")),
         ] {
             let err = reject_remote_paths(&resolved).expect_err("a remote URI must be rejected");
@@ -940,17 +994,14 @@ model = "from-config.safetensors"
         assert_eq!(searched, built);
     }
 
-    /// What a predicted library carries is `[library] decoys` and nothing else.
+    /// What a predicted library carries is `decoys` and nothing else.
     /// Reading the policy here as well would mean a search predicted a different
     /// library than the `build-library` run it is supposed to match, and would
     /// override a `decoys = false` the user wrote down.
     #[test]
     fn the_decoy_policy_does_not_change_what_a_prediction_generates() {
         for configured in [false, true] {
-            let library = LibrarySettings {
-                decoys: Some(configured),
-                ..Default::default()
-            };
+            let library = with_decoys(configured);
             let prediction = resolve_search_prediction("p.fasta".into(), Some(&library)).unwrap();
             assert_eq!(prediction.settings.decoys != Decoys::None, configured);
         }
@@ -961,8 +1012,9 @@ model = "from-config.safetensors"
     #[test]
     fn a_search_flag_is_not_accepted_by_build_library() {
         use crate::cli::Cli;
-        let err = Cli::try_parse_from(["timsseek", "build-library", "--raw-inputs", "a.d"])
-            .expect_err("--raw-inputs is a search flag");
+        let err =
+            Cli::try_parse_from(["timsseek", "build-library", "fasta", "--raw-inputs", "a.d"])
+                .expect_err("--raw-inputs is a search flag");
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

@@ -25,7 +25,7 @@ use msspeculator_inference::{
     Decoys,
     GroupMembers,
     PeptideEntry,
-    ResolvedSettings,
+    ResolvedPrediction,
 };
 use serde::{
     Deserialize,
@@ -86,7 +86,7 @@ pub(super) fn write(
     path: &Path,
     ranked: &[Ranked<'_>],
     cut: f32,
-    settings: &ResolvedSettings,
+    settings: &ResolvedPrediction,
     runs: &[Run],
 ) -> Result<LibraryCounts> {
     let limits = model_limits(settings).map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -262,7 +262,8 @@ impl LibraryEntry for Entry<'_> {
     fn decoy_group(&self) -> Option<u64> {
         match self.predicted.geometry().decoy_group(self.row) {
             SourceId::Numeric(group) => Some(group),
-            SourceId::Text(id) => unreachable!("predicted groups are numbered, got {id}"),
+            // Its name, when no two entries of the library are a pair.
+            SourceId::Text(_) => None,
         }
     }
 
@@ -297,8 +298,9 @@ mod tests {
         let peptide = "AAAGEFADDPC[UNIMOD:4]SSVK";
         let rows = [
             (peptide, true, 41.5, 0.01),
-            // Reverses the first, which gets another new decoy.
+            // Reverses the first, which gets no other decoy.
             ("AVSSC[UNIMOD:4]PDDAFEGAAK", false, 12.25, 0.03),
+            ("SLHTLFGDK", true, 20.0, 0.04),
             // Its peptide did not pass.
             ("LGEYGFQNALIVR", false, 33.0, 0.02),
             ("[-14.01565|INFO:decoy]?LVNELTEFAK", false, 10.0, 0.02),
@@ -338,11 +340,11 @@ mod tests {
             .collect();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("experiment.mzspeclib.txt.gz");
-        let settings = crate::build_library::resolve_settings(Default::default()).unwrap();
+        let settings = crate::build_library::resolve_prediction(Default::default()).unwrap();
         let counts = write(&path, &ranked, 0.05, &settings, &[]).unwrap();
         assert_eq!(
             (counts.targets, counts.decoys, counts.decoys_passed),
-            (1, 3, 2)
+            (2, 3, 2)
         );
 
         let written =
@@ -359,19 +361,29 @@ mod tests {
                 )
             })
             .collect();
-        // By length, then as given: each target, then what passed as a decoy, then new decoys.
+        let mut sorted = kinds.clone();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
         let expected = [
-            ("LGEYGFQNALIVR", true, Some(0.02)),
             (peptide, false, Some(0.01)),
             ("AVSSC[UNIMOD:4]PDDAFEGAAK", true, Some(0.03)),
-            ("AASSC[UNIMOD:4]PDDAFEGAVK", true, None),
+            ("LGEYGFQNALIVR", true, Some(0.02)),
+            ("SDGFLTHLK", true, None),
+            ("SLHTLFGDK", false, Some(0.04)),
         ];
         let expected = expected.map(|(name, is_decoy, q)| (format!("{name}/2"), is_decoy, q));
-        assert_eq!(kinds, expected);
+        assert_eq!(sorted, expected);
         let rows: Vec<_> = geometry.rows().collect();
-        let group = |index: usize| geometry.decoy_group(rows[index]);
-        assert_eq!(group(1), group(3));
-        assert!(group(0) != group(1) && group(2) != group(1) && group(0) != group(2));
+        let group = |name: &str| {
+            let index = kinds.iter().position(|kind| kind.0 == name).unwrap();
+            geometry.decoy_group(rows[index])
+        };
+        assert_eq!(group("SDGFLTHLK/2"), group("SLHTLFGDK/2"));
+        assert_ne!(group(&expected[0].0), group(&expected[1].0));
+
+        // Those two alone: a library without a single pair.
+        let unpaired = dir.path().join("unpaired.mzspeclib.txt.gz");
+        let counts = write(&unpaired, &ranked[..2], 0.05, &settings, &[]).unwrap();
+        assert_eq!((counts.targets, counts.decoys), (1, 1));
 
         // All else is what the model says.
         let hits = kinds.iter().map(|(name, ..)| Hit {

@@ -96,7 +96,7 @@ pub struct DiagnosticsConfig {
 /// Unknown top-level keys are tolerated, which is what lets one file serve both
 /// a build and the searches that read what it built. `[input]`, `[analysis]` and
 /// the rest describe a search and are ignored. [`LibrarySettings`] still denies
-/// unknown fields, so a typo *inside* `[library]` is an error.
+/// unknown fields, so a typo *inside* `[library.digest]` is an error.
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct BuildConfig {
     #[serde(default)]

@@ -63,7 +63,7 @@ pub struct MergeArgs {
     #[arg(long, default_value = "0.05", value_name = "Q", value_parser = parse_qvalue)]
     library_qvalue: f32,
 
-    /// Configuration file whose `[library]` section sets the model and the
+    /// Configuration file whose `[library.prediction]` section sets the model and the
     /// fragments to predict.
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -109,7 +109,7 @@ fn merge(args: &MergeArgs) -> Result<()> {
             .map_err(|error| anyhow::anyhow!("{error}"))?,
         None => config::BuildConfig::default(),
     };
-    let settings = build_library::resolve_settings(config.library.unwrap_or_default())
+    let settings = build_library::resolve_prediction(config.library.unwrap_or_default().prediction)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     let mut pool = Pool::default();

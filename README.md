@@ -63,8 +63,7 @@ RESULTS_DIR="vimentin_search_results"
 # Predict the library locally. No network and no server: the model is compiled
 # into the binary. The `--out` suffix picks the format, and `.gz` compresses in
 # the writer thread, so the uncompressed library never lands on disk.
-cargo run --release --bin timsseek -- build-library \
-    --fasta $FASTA_FILE \
+cargo run --release --bin timsseek -- build-library fasta $FASTA_FILE \
     --fixed-mod "C[UNIMOD:4]" \
     --max-fragments 10 \
     -o $SPECLIB_NAME
@@ -78,7 +77,7 @@ PECTIDEK/3	P1	false	2
 PEK[UNIMOD:259]TIDEK/2	PRTC	false	3
 PECTDIEK/3	P1	true	2
 EOF
-timsseek build-library --peptides peptides.tsv \
+timsseek build-library peptides peptides.tsv \
     --decoy-method shuffle --decoy-seed 42 \
     -o peptides.mzspeclib.txt.gz
 
@@ -102,8 +101,8 @@ cargo run --release --bin timsseek -- search \
     --raw-inputs $DOTD_FILE
 ```
 
-The `[library]` section of the configuration file supplies the prediction
-settings, exactly as it does for `build-library`, and the model and FASTA digests
+The `[library.digest]` and `[library.prediction]` sections of the configuration
+file supply the settings, exactly as it does for `build-library`, and the model and FASTA digests
 land in `config_used.json` so a run with no library file is still traceable.
 Naming both a library and a FASTA loads the library and compares its recorded
 build settings with the requested prediction settings. Differences are warned
@@ -189,10 +188,10 @@ A proteome build takes minutes and reports as it goes: a progress bar per phase 
 
 Not supported by `build-library` right now, having been dropped along with the separate `speclib_build_cli`:
 
-- **Remote paths.** `--fasta`, `--peptides` and `--out` are filesystem paths; a remote URI is rejected by name rather than staged. Build locally and copy.
+- **Remote paths.** The input and `--out` are filesystem paths; a remote URI is rejected by name rather than staged. Build locally and copy.
 - **Choosing an acquisition or chromatography context.** Spectra use one fixed setting, [`ACQUISITION`](rust/timsseek_cli/src/build_library.rs). Retention times use the model's index.
 - **Fragment filters** beyond `--min-intensity` and `--max-fragments`: no minimum transition count and no fragment *m/z* bounds.
-- **Decoy generation.** `--decoy-method pseudo-reverse|shuffle` and `--decoy-seed` apply to FASTA and peptide TSV builds. Generated decoys are predicted by default; `--no-decoys` disables generation but retains supplied decoys. For a TSV, pseudo-reverse retries with successively shorter interior spans; shuffle retries with its seed. A target with no collision-free decoy stays unpaired. Supplied target and decoy rows must share an integer `decoy_group` and charge; each group has one target and at most one supplied decoy. Targets without a group get unique numeric IDs. Peptide TSV builds require an mzSpecLib output suffix so the groups survive serialization.
+- **Decoy generation.** `--decoy-method pseudo-reverse|shuffle` and `--decoy-seed` apply to FASTA and peptide TSV builds. Generated decoys are predicted by default; `--no-decoys` disables generation but retains supplied decoys. A decoy never has the sequence of a target: a reversal that does is left out, a shuffle is tried again. A target can stay without a decoy. Supplied target and decoy rows must share an integer `decoy_group` and charge; each group has one target and at most one supplied decoy. Targets without a group get unique numeric IDs. Peptide TSV builds require an mzSpecLib output suffix so the groups survive serialization.
 
 Auth via AWS default chain. MinIO/R2: set `AWS_ENDPOINT_URL`. See `docs/development.md` for `[staging]` config + env var list.
 

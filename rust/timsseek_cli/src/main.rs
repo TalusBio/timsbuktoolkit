@@ -81,7 +81,7 @@ fn run() -> std::result::Result<(), errors::CliError> {
             // own richer subscriber, which needs the resolved output directory to
             // place the log file and so cannot be hoisted here.
             logging::init_stderr_logging();
-            let config = match build.config.as_deref() {
+            let config = match build.output().config.as_deref() {
                 Some(path) => config::parse_config_file(path)?,
                 None => config::BuildConfig::default(),
             };

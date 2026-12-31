@@ -427,10 +427,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use msspeculator_core::peptide::Peptide;
-    use msspeculator_inference::{
-        ProteinGroup,
-        Residues,
-    };
+    use msspeculator_inference::ProteinGroup;
     use timsquery::models::{
         DecoyStrategy,
         RowIdx,
@@ -443,8 +440,11 @@ mod tests {
         let fasta =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_data/tiny.fasta");
         let library = msspeculator_inference::LibrarySettings {
-            decoys: Some(false),
-            max_fragments: Some(4),
+            prediction: msspeculator_inference::PredictionOptions {
+                decoys: Some(false),
+                max_fragments: Some(4),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let prediction =
@@ -474,8 +474,8 @@ mod tests {
 
     /// A prediction row assembled by hand.
     ///
-    /// `SpectrumRow`'s fields are public and `Residues`/`ProteinGroup` have
-    /// constructors for a caller building one itself, so these tests drive the
+    /// `SpectrumRow`'s fields are public and `ProteinGroup` has
+    /// constructor for a caller building one itself, so these tests drive the
     /// trait method rather than a stand-in for it. The one field they cannot
     /// reach is `header`'s `LibraryProvenance`, which only msspeculator can
     /// build.
@@ -504,7 +504,7 @@ mod tests {
             peaks: Vec<Peak<'a>>,
         ) -> SpectrumRow<'a> {
             SpectrumRow {
-                stripped: Residues::target(&self.stripped),
+                stripped: &self.stripped,
                 proteins: ProteinGroup::new(&self.proteins, decoy),
                 peptide: &self.peptide,
                 proforma: &self.proforma,

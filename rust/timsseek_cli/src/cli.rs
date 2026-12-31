@@ -2,6 +2,10 @@ use clap::{
     Parser,
     ValueEnum,
 };
+use msspeculator_inference::{
+    LibrarySettings,
+    PredictionOptions,
+};
 use std::path::PathBuf;
 use timsseek::ml::RescoreModel;
 use timsseek::{
@@ -62,8 +66,9 @@ pub enum Command {
     /// Pool finished searches: experiment q-values, and a library to search
     /// the same files again with.
     Merge(crate::merge::MergeArgs),
-    /// Predict a spectral library from a FASTA or peptide TSV and write it.
-    BuildLibrary(Box<BuildLibraryArgs>),
+    /// Predict a spectral library and write it.
+    #[command(subcommand)]
+    BuildLibrary(BuildLibraryCommand),
     /// Library prep for the benchmark: keep mzSpecLib spectra in an inclusive precursor m/z range.
     #[command(hide = true)]
     FilterLibrary(crate::filter_library::FilterLibraryArgs),
@@ -254,13 +259,52 @@ pub struct SearchArgs {
     pub no_empirical_library: bool,
 }
 
+// No acquisition or chromatography context: every prediction here uses one.
+#[derive(clap::Subcommand, Debug)]
+pub enum BuildLibraryCommand {
+    /// Digest a FASTA and predict its peptides.
+    Fasta(Box<BuildFastaArgs>),
+    /// Predict exactly the peptides and charges of a TSV.
+    Peptides(Box<BuildPeptidesArgs>),
+}
+
+impl BuildLibraryCommand {
+    pub fn output(&self) -> &BuildOutputArgs {
+        match self {
+            Self::Fasta(args) => &args.output,
+            Self::Peptides(args) => &args.output,
+        }
+    }
+}
+
 #[derive(clap::Args, Debug)]
 #[command(mut_args(|arg| crate::build_library::our_defaults().show_default(arg)))]
-pub struct BuildLibraryArgs {
-    // No acquisition or chromatography context: every prediction here uses one.
+pub struct BuildFastaArgs {
+    /// FASTA to digest.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
     #[command(flatten)]
-    pub library: msspeculator_inference::LibraryFlags,
+    pub settings: LibrarySettings,
+    #[command(flatten)]
+    pub output: BuildOutputArgs,
+}
 
+#[derive(clap::Args, Debug)]
+#[command(mut_args(|arg| crate::build_library::our_defaults().show_default(arg)))]
+pub struct BuildPeptidesArgs {
+    /// TSV with columns `proforma`, which includes the charge
+    /// (`PEPC[UNIMOD:4]IDEK/2`), and `protein_ids`; optionally `decoy` and
+    /// `decoy_group`.
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+    #[command(flatten)]
+    pub settings: PredictionOptions,
+    #[command(flatten)]
+    pub output: BuildOutputArgs,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct BuildOutputArgs {
     /// Where to write the library. The suffix picks the format:
     /// `.mzspeclib.txt` writes mzSpecLib, anything else writes DIA-NN TSV, and
     /// a trailing `.gz` compresses either. `.mzspeclib.txt.gz` is the

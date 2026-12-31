@@ -152,10 +152,10 @@ calibration_query_rt_window_minutes = 0.083333336   # 5 seconds (5 / 60)
 
 
 ## How to predict a library, for FASTA searches and `timsseek build-library`.
-## Every field is optional; the section can be omitted. A build flag beats a
+## Every field is optional; the sections can be omitted. A build flag beats a
 ## value here. timsseek defaults to 12 fragments per precursor and decoys on.
-# [library]
-# model = "builtin:small-v0"
+## `digest` is for a FASTA, `prediction` for a list of peptides and `merge` too.
+# [library.digest]
 # missed_cleavages = 2
 # min_length = 7
 # max_length = 30
@@ -164,6 +164,9 @@ calibration_query_rt_window_minutes = 0.083333336   # 5 seconds (5 / 60)
 # fixed_mods = ["C[UNIMOD:4]"]
 # variable_mods = ["M[UNIMOD:35]"]
 # max_variable_mods = 1
+
+# [library.prediction]
+# model = "builtin:small-v0"
 # min_intensity = 0.01
 # max_fragments = 12
 # decoys = true

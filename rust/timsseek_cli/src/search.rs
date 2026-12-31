@@ -455,7 +455,7 @@ enum LibraryReload<'a> {
     /// From the local file it was first read from.
     File(std::path::PathBuf),
     /// By running the prediction that produced it again.
-    Predict(&'a build_library::ResolvedPrediction),
+    Predict(&'a build_library::FastaPrediction),
 }
 
 /// Read a library again from the local copy the run already holds, under a
