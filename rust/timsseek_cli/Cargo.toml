@@ -17,9 +17,9 @@ tempfile = { workspace = true }
 # Library prediction. The digestion, modification and prediction logic lives
 # there; this crate owns only the flag surface. Pinned to a revision rather than
 # a branch, and unpublished, so it is a git reference until it reaches crates.io.
-msspeculator-inference = { git = "https://github.com/TalusBio/msspeculator", rev = "669919d74b4808164e810bbd44c91e298e75a043" }
+msspeculator-inference = { git = "https://github.com/TalusBio/msspeculator", rev = "4b900b2c926adb1e6fd3409ce741fbbdc3fdc8a0" }
 # For the parts the inference crate does not re-export. Same revision.
-msspeculator-core = { git = "https://github.com/TalusBio/msspeculator", rev = "669919d74b4808164e810bbd44c91e298e75a043" }
+msspeculator-core = { git = "https://github.com/TalusBio/msspeculator", rev = "4b900b2c926adb1e6fd3409ce741fbbdc3fdc8a0" }
 
 # The error type of msspeculator's `LibrarySink`, which this crate implements.
 anyhow = "1"
