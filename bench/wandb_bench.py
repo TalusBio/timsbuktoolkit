@@ -44,7 +44,7 @@ class TimsseekRunner:
             "timsseek",
             "--",
             "build-library",
-            "--fasta",
+            "fasta",
             str(self.fasta_file_location),
             "--fixed-mod",
             "C[UNIMOD:4]",
