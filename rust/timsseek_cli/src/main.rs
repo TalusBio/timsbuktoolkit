@@ -25,6 +25,7 @@ use clap::Parser;
 use cli::{
     Cli,
     Command,
+    LibraryCommand,
 };
 
 #[cfg(not(feature = "track-alloc"))]
@@ -70,13 +71,9 @@ fn build_global_pool() -> Result<(), rayon::ThreadPoolBuildError> {
 }
 
 fn run() -> std::result::Result<(), errors::CliError> {
-    // Before parsing: clap resolves a deprecated spelling to its canonical name
-    // and does not report which one was typed.
-    cli::warn_deprecated_spellings(std::env::args().skip(1));
-
     match Cli::parse().command {
         Command::Search(args) => search::search(&args),
-        Command::BuildLibrary(build) => {
+        Command::Library(LibraryCommand::Predict(build)) => {
             // Ahead of any work, so prediction is not silent. Search installs its
             // own richer subscriber, which needs the resolved output directory to
             // place the log file and so cannot be hoisted here.
@@ -91,6 +88,6 @@ fn run() -> std::result::Result<(), errors::CliError> {
             logging::init_stderr_logging();
             merge::run(&args)
         }
-        Command::FilterLibrary(args) => filter_library::run(&args),
+        Command::Library(LibraryCommand::Filter(args)) => filter_library::run(&args),
     }
 }

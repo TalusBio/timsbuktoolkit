@@ -65,7 +65,7 @@ fn stderr_filter(extra: Option<&str>) -> EnvFilter {
 /// A stderr-only subscriber, for subcommands with no output directory to put a
 /// log file in.
 ///
-/// `build-library` predicts for minutes and has nothing else to say meanwhile,
+/// `library predict` predicts for minutes and has nothing else to say meanwhile,
 /// so its progress has to reach the terminal. Without a subscriber installed
 /// every `info!` on that path is discarded and the command looks hung; the
 /// binary this replaced installed one for the same reason.

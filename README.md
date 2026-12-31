@@ -63,7 +63,7 @@ RESULTS_DIR="vimentin_search_results"
 # Predict the library locally. No network and no server: the model is compiled
 # into the binary. The `--out` suffix picks the format, and `.gz` compresses in
 # the writer thread, so the uncompressed library never lands on disk.
-cargo run --release --bin timsseek -- build-library fasta $FASTA_FILE \
+cargo run --release --bin timsseek -- library predict fasta $FASTA_FILE \
     --fixed-mod "C[UNIMOD:4]" \
     --max-fragments 10 \
     -o $SPECLIB_NAME
@@ -77,7 +77,7 @@ PECTIDEK/3	P1	false	2
 PEK[UNIMOD:259]TIDEK/2	PRTC	false	3
 PECTDIEK/3	P1	true	2
 EOF
-timsseek build-library peptides peptides.tsv \
+timsseek library predict peptides peptides.tsv \
     --decoy-method shuffle --decoy-seed 42 \
     -o peptides.mzspeclib.txt.gz
 
@@ -102,7 +102,7 @@ cargo run --release --bin timsseek -- search \
 ```
 
 The `[library.digest]` and `[library.prediction]` sections of the configuration
-file supply the settings, exactly as it does for `build-library`, and the model and FASTA digests
+file supply the settings, exactly as it does for `library predict`, and the model and FASTA digests
 land in `config_used.json` so a run with no library file is still traceable.
 Naming both a library and a FASTA loads the library and compares its recorded
 build settings with the requested prediction settings. Differences are warned
@@ -126,7 +126,7 @@ cargo run --release --bin timsseek -- search \
 
 With no `--speclib-uri`, the library is written to
 `$RESULTS_DIR/<FASTA stem>.mzspeclib.txt.gz`, with the same `.config.json`
-sidecar `build-library` writes, and an earlier run's library there is reported
+sidecar `library predict` writes, and an earlier run's library there is reported
 as a collision unless `--overwrite` is passed. Without the flag, a library that
 is not there is an error rather than a prediction: a mistyped path should not
 cost minutes of prediction. Libraries are written through the filesystem, so a
@@ -190,7 +190,7 @@ timsseek search --raw-inputs s3://bkt/sample.d.tar \
 
 A proteome build takes minutes and reports as it goes: a progress bar per phase on a terminal, a log line every 30s when stderr is redirected. Per-phase wall times land in the `.config.json` sidecar.
 
-Not supported by `build-library` right now, having been dropped along with the separate `speclib_build_cli`:
+Not supported by `library predict` right now, having been dropped along with the separate `speclib_build_cli`:
 
 - **Remote paths.** The input and `--out` are filesystem paths; a remote URI is rejected by name rather than staged. Build locally and copy.
 - **Choosing an acquisition or chromatography context.** Spectra use one fixed setting, [`ACQUISITION`](rust/timsseek_cli/src/build_library.rs). Retention times use the model's index.

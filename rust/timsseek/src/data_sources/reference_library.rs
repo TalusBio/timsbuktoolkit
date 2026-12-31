@@ -490,7 +490,7 @@ impl ReferenceLibrary {
             return Err(TargetReadingError::UnsupportedFormat {
                 message: format!(
                     "{} is {format}, which timsseek no longer reads. Nothing writes it either; \
-                     rebuild the library with `timsseek build-library fasta <FASTA> \
+                     rebuild the library with `timsseek library predict fasta <FASTA> \
                      -o <NAME>.mzspeclib.txt.gz`.",
                     path.display(),
                 ),

@@ -1,4 +1,4 @@
-//! `timsseek build-library`, which predicts a library locally and writes it.
+//! `timsseek library predict`, which predicts a library locally and writes it.
 //!
 //! The settings, their flags and their defaults are msspeculator's; this crate
 //! says only which defaults it wants different. A flag beats the configuration
@@ -38,8 +38,8 @@ use tracing::info;
 
 use crate::build_progress::BuildProgress;
 use crate::cli::{
-    BuildLibraryCommand,
-    BuildOutputArgs,
+    PredictCommand,
+    PredictOutputArgs,
 };
 use crate::config::BuildConfig;
 use crate::errors::CliError;
@@ -68,7 +68,7 @@ pub struct FastaPrediction {
     pub settings: ResolvedPrediction,
 }
 
-/// What `build-library` predicts, and where it puts it.
+/// What `library predict` predicts, and where it puts it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBuild {
     pub input: BuildInput,
@@ -102,17 +102,17 @@ impl BuildInput {
 
 /// Fold the command line over the configuration file's `[library]` section.
 pub fn resolve_build(
-    command: &BuildLibraryCommand,
+    command: &PredictCommand,
     config: &BuildConfig,
 ) -> Result<ResolvedBuild, CliError> {
     let configured = config.library.clone().unwrap_or_default();
     let (input, settings) = match command {
-        BuildLibraryCommand::Fasta(args) => {
+        PredictCommand::Fasta(args) => {
             let chosen = args.settings.clone().or(configured);
             let FastaPrediction { fasta, settings } = resolve_fasta(args.path.clone(), chosen)?;
             (BuildInput::Fasta(fasta), settings)
         }
-        BuildLibraryCommand::Peptides(args) => {
+        PredictCommand::Peptides(args) => {
             let chosen = args.settings.clone().or(configured.prediction);
             (
                 BuildInput::Peptides(args.path.clone()),
@@ -169,7 +169,7 @@ pub(crate) fn resolve_prediction(
 }
 
 /// The prediction settings for a search that named no library, resolved from the
-/// same `[library]` section a `build-library` run reads.
+/// same `[library]` section a `library predict` run reads.
 ///
 /// The decoy policy does not enter here. `decoys` decides what the library carries and the policy decides what happens to it at seal, exactly as
 /// for a library on disk. Predicting them is the default, so the usual run seals
@@ -187,7 +187,7 @@ pub fn resolve_search_prediction(
 /// The build a `--build-if-missing` search performs before it opens the library
 /// it just wrote.
 ///
-/// The sidecar is written here as it is for `build-library`: a library on disk
+/// The sidecar is written here as it is for `library predict`: a library on disk
 /// and no record of the settings that produced it is a library nobody can
 /// reproduce, and the two routes writing the same pair of files means a library
 /// is the same artifact whichever command made it.
@@ -223,7 +223,7 @@ fn reject_remote_paths(resolved: &ResolvedBuild) -> Result<(), CliError> {
         if tims_stage::is_remote_uri(&uri) {
             return Err(CliError::Config {
                 message: format!(
-                    "{name} {uri} is a remote URI, and build-library reads and writes local \
+                    "{name} {uri} is a remote URI, and library predict reads and writes local \
                      paths only. Build locally and copy, or run a search with --speclib-uri, \
                      which does stage remote inputs."
                 ),
@@ -264,7 +264,7 @@ fn reject_existing_output(resolved: &ResolvedBuild) -> Result<(), CliError> {
 /// `--config-out <path>`, `<out>.config.json` by default, `None` when
 /// `--no-config-out` was given. A dedicated negative flag rather than an empty
 /// string, so "skip the sidecar" cannot be confused with a path.
-fn sidecar_path(args: &BuildOutputArgs) -> Option<PathBuf> {
+fn sidecar_path(args: &PredictOutputArgs) -> Option<PathBuf> {
     if args.no_config_out {
         return None;
     }
@@ -665,15 +665,15 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    fn args(argv: &[&str]) -> BuildLibraryCommand {
+    fn args(argv: &[&str]) -> PredictCommand {
         #[derive(Parser)]
         struct Wrapper {
             #[command(subcommand)]
-            command: BuildLibraryCommand,
+            command: PredictCommand,
         }
         Wrapper::parse_from(
             [
-                "build-library",
+                "predict",
                 "fasta",
                 "p.fasta",
                 "--out",
@@ -984,10 +984,10 @@ model = "from-config.safetensors"
         assert_eq!(std::fs::read(sidecar).unwrap(), b"old sidecar");
     }
 
-    /// A library a search built and one `build-library` wrote are the same pair
+    /// A library a search built and one `library predict` wrote are the same pair
     /// of files, produced from the same settings.
     #[test]
-    fn a_search_that_builds_a_library_writes_what_build_library_would() {
+    fn a_search_that_builds_a_library_writes_what_library_predict_would() {
         let built = resolve_build(&args(&[]), &BuildConfig::default()).unwrap();
         let searched =
             resolve_search_build(built.out.clone(), "p.fasta".into(), None, false).unwrap();
@@ -996,7 +996,7 @@ model = "from-config.safetensors"
 
     /// What a predicted library carries is `decoys` and nothing else.
     /// Reading the policy here as well would mean a search predicted a different
-    /// library than the `build-library` run it is supposed to match, and would
+    /// library than the `library predict` run it is supposed to match, and would
     /// override a `decoys = false` the user wrote down.
     #[test]
     fn the_decoy_policy_does_not_change_what_a_prediction_generates() {
@@ -1007,14 +1007,20 @@ model = "from-config.safetensors"
         }
     }
 
-    /// A search flag under `build-library` is an error, not an argument that is
+    /// A search flag under `library predict` is an error, not an argument that is
     /// accepted and then ignored.
     #[test]
-    fn a_search_flag_is_not_accepted_by_build_library() {
+    fn a_search_flag_is_not_accepted_by_library_predict() {
         use crate::cli::Cli;
-        let err =
-            Cli::try_parse_from(["timsseek", "build-library", "fasta", "--raw-inputs", "a.d"])
-                .expect_err("--raw-inputs is a search flag");
+        let err = Cli::try_parse_from([
+            "timsseek",
+            "library",
+            "predict",
+            "fasta",
+            "--raw-inputs",
+            "a.d",
+        ])
+        .expect_err("--raw-inputs is a search flag");
         assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 }

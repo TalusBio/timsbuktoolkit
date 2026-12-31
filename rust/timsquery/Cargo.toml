@@ -39,7 +39,7 @@ mzannotate = { workspace = true }
 mzcore = { workspace = true }
 mzcv = { workspace = true }
 flate2 = "1.1"
-# filter-library: provenance checksum, group index, atomic output.
+# library filter: provenance checksum, group index, atomic output.
 bincode = { version = "2", features = ["serde"] }
 sha2 = "0.10"
 rusqlite = { workspace = true }

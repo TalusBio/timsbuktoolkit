@@ -7,4 +7,6 @@
   pattern is unclear or no longer fits (an unnamed tuple, a type whose fields no
   longer belong together), fix it where you touch it instead of copying it. If
   the fix is too large for the change, say so and propose it separately.
+- Errors are typed (`thiserror`), in the binaries too. Do not add `anyhow` where it
+  is not in use yet.
 - Everything else: `docs/development.md`.

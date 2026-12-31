@@ -64,7 +64,7 @@ if [ -f "$SPECLIB_NAME" ]; then
 else
     echo "Building speclib"
     sleep 2
-    cargo run --release --bin timsseek -- build-library fasta "$FASTA_FILE" \
+    cargo run --release --bin timsseek -- library predict fasta "$FASTA_FILE" \
         --fixed-mod "C[UNIMOD:4]" \
         --max-fragments 10 \
         --out "$SPECLIB_NAME"

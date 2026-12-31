@@ -14,7 +14,7 @@ use crate::output_sink::{
     join_output_uri,
     probe_uri_exists,
 };
-use crate::run_inputs::RawInput;
+use tims_stage::NamedRun;
 
 pub(crate) const RESULTS_PARQUET: &str = "results.parquet";
 pub(crate) const PRECURSOR_TRACE_TSV: &str = "precursor_trace.tsv";
@@ -60,7 +60,7 @@ pub(crate) const PER_SAMPLE_ARTIFACTS: &[&str] = &[
 
 /// The suffix a library predicted by a search is written under: mzSpecLib text,
 /// gzipped. msspeculator picks the format from the suffix, and this is the
-/// spelling `build-library` recommends.
+/// spelling `library predict` recommends.
 pub(crate) const BUILT_LIBRARY_SUFFIX: &str = ".mzspeclib.txt.gz";
 
 /// Where `--build-if-missing` writes when it was given no URI to write to:
@@ -68,7 +68,7 @@ pub(crate) const BUILT_LIBRARY_SUFFIX: &str = ".mzspeclib.txt.gz";
 ///
 /// The stem is the file name with one extension off, and a `.gz` before it, so
 /// `proteome.fasta` and `proteome.fasta.gz` name the same library. Not
-/// `sample_name_from_uri`, which strips the `.d`/`.tar`/`.idx` a raw input
+/// [`NamedRun`], whose run name drops the `.d`/`.tar`/`.idx` a raw input
 /// carries and would leave a FASTA's own suffix in front of `.mzspeclib`.
 pub(crate) fn built_library_path(output_uri: &str, fasta: &Path) -> PathBuf {
     let name = fasta
@@ -88,7 +88,7 @@ pub(crate) fn built_library_path(output_uri: &str, fasta: &Path) -> PathBuf {
 /// predict and describes whatever FASTA and settings produced it.
 pub(crate) fn probe_collisions(
     output_uri: &str,
-    raw_inputs: &[RawInput],
+    raw_inputs: &[NamedRun],
     built_library: Option<&Path>,
 ) -> Result<Vec<String>, CliError> {
     let mut collisions: Vec<String> = Vec::new();
@@ -103,7 +103,7 @@ pub(crate) fn probe_collisions(
             }
         }
     }
-    for RawInput { run_id, uri: _ } in raw_inputs {
+    for NamedRun { run_id, uri: _ } in raw_inputs {
         for artifact in PER_SAMPLE_ARTIFACTS {
             let uri = join_output_uri(output_uri, &format!("{run_id}/{artifact}"));
             if probe_uri_exists(&uri)? {
@@ -124,8 +124,8 @@ pub(crate) fn probe_collisions(
 mod tests {
     use super::*;
 
-    fn raw_input() -> RawInput {
-        RawInput {
+    fn raw_input() -> NamedRun {
+        NamedRun {
             run_id: "run".into(),
             uri: "/data/run.d".into(),
         }

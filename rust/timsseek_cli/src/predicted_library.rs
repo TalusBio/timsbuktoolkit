@@ -947,7 +947,7 @@ mod tests {
     }
 
     /// The other route: msspeculator's own mzSpecLib writer to a file, then this
-    /// project's reader back off it, which is what a `build-library` followed by
+    /// project's reader back off it, which is what a `library predict` followed by
     /// a `search` does.
     fn via_file_table(rows: &[SpectrumRow<'_>]) -> TargetTable {
         via_file_table_with_scale(rows, Some(TEST_PROVENANCE.retention.normalized.scale))

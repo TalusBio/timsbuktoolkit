@@ -22,8 +22,9 @@ use crate::config::{
     SequencesConfig,
 };
 use crate::errors::CliError;
-use crate::output_sink::sample_name_from_uri;
 use tims_stage::{
+    NamedRun,
+    NamedRunError,
     expand_local_uri,
     is_remote_uri,
 };
@@ -35,18 +36,11 @@ use tims_stage::{
 /// from the merged [`Config`], which is what `config_used.json` is written from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedInputs {
-    pub raw_inputs: Vec<RawInput>,
+    pub raw_inputs: Vec<NamedRun>,
     pub library: LibrarySource,
     pub calib_lib_uri: Option<String>,
     pub output_uri: String,
     pub overwrite: bool,
-}
-
-/// One raw file and the name its results go under.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawInput {
-    pub run_id: String,
-    pub uri: String,
 }
 
 /// Where the library a run scores against comes from.
@@ -142,7 +136,7 @@ fn library_source(
 /// A library is written through the filesystem, so a remote destination is
 /// named rather than left to fail at open.
 ///
-/// The same limitation `build-library` states for `--out`, reached the same way:
+/// The same limitation `library predict` states for `--out`, reached the same way:
 /// a search stages the remote inputs it *reads*, and staging a write back is a
 /// separate piece of machinery.
 fn reject_remote_build(destination: &str) -> Result<(), CliError> {
@@ -152,7 +146,7 @@ fn reject_remote_build(destination: &str) -> Result<(), CliError> {
     Err(CliError::Config {
         message: format!(
             "{destination} is a remote URI, and --build-if-missing writes a library through the \
-             filesystem. Build it locally with `timsseek build-library`, upload it, and name it \
+             filesystem. Build it locally with `timsseek library predict`, upload it, and name it \
              with --speclib-uri."
         ),
     })
@@ -224,52 +218,22 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     }
 }
 
-/// Read each `[NAME::]URI`; an input without a name is named after its file.
-///
-/// `::` is legal in a path. `a::b.d` names a run `a`; `file://a::b.d` and
-/// `/data/a::b.d` are paths.
-///
-/// # Errors
-/// If a given name has other characters than ASCII letters, digits, `-`, `_` and
-/// `.`, if a name cannot be a folder, or if two inputs share one.
-fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
+/// Read each `[NAME::]URI`; no two may share a name.
+fn name_runs(inputs: &[String]) -> Result<Vec<NamedRun>, CliError> {
     let config_error = |message| CliError::Config { message };
-    let mut named = Vec::with_capacity(inputs.len());
-    let mut seen: HashMap<String, String> = HashMap::with_capacity(inputs.len());
+    let mut named: Vec<NamedRun> = Vec::with_capacity(inputs.len());
+    let mut seen = HashMap::with_capacity(inputs.len());
     for input in inputs {
-        let (run_id, uri) = match input.split_once("::") {
-            Some((name, uri)) if !name.contains(['/', '\\']) => {
-                let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-                if !name.chars().all(allowed) {
-                    return Err(config_error(format!(
-                        "raw input {input:?}: a run name takes ASCII letters, digits, '-', '_' and '.'; \
-                         if it is all one path, pass file://{input}"
-                    )));
-                }
-                (name.to_string(), expand_local_uri(uri))
-            }
-            Some(_) | None => {
-                let uri = expand_local_uri(input);
-                let name = sample_name_from_uri(&uri).ok_or_else(|| {
-                    config_error(format!("cannot name a run after {uri}; pass NAME::{uri}"))
-                })?;
-                (name, uri)
-            }
-        };
-        if matches!(run_id.as_str(), "" | "." | "..") {
+        let input: NamedRun = input
+            .parse()
+            .map_err(|error: NamedRunError| config_error(error.to_string()))?;
+        if let Some(first) = seen.insert(input.run_id.clone(), input.uri.clone()) {
             return Err(config_error(format!(
-                "raw input {input:?}: the run name {run_id:?} cannot name a folder"
+                "two raw inputs are named {:?}; tell them apart with NAME::PATH:\n  - {first}\n  - {}",
+                input.run_id, input.uri
             )));
         }
-        if uri.is_empty() {
-            return Err(config_error(format!("raw input {input:?} has no path")));
-        }
-        if let Some(first) = seen.insert(run_id.clone(), uri.clone()) {
-            return Err(config_error(format!(
-                "two raw inputs are named {run_id:?}; tell them apart with NAME::PATH:\n  - {first}\n  - {uri}"
-            )));
-        }
-        named.push(RawInput { run_id, uri });
+        named.push(input);
     }
     Ok(named)
 }
@@ -385,35 +349,14 @@ mod tests {
     }
 
     #[test]
-    fn a_raw_input_can_carry_its_run_name() {
-        let names = |inputs: &[&str]| {
-            let inputs: Vec<String> = inputs.iter().map(|input| input.to_string()).collect();
-            name_runs(&inputs)
-        };
-        let error = names(&["day1/A01.d", "day2/A01.d"])
-            .unwrap_err()
-            .to_string();
+    fn two_runs_of_one_name_need_telling_apart() {
+        let names = |inputs: [&str; 2]| name_runs(&inputs.map(str::to_owned));
+        let error = names(["day1/A01.d", "day2/A01.d"]).unwrap_err().to_string();
         assert!(
             error.contains("day1/A01.d") && error.contains("day2/A01.d"),
             "{error}"
         );
-
-        let named = names(&["day1/A01.d", "d2::s3://day=2/A01.d"]).unwrap();
-        assert_eq!(named[0].run_id, "A01");
-        assert_eq!(named[1].run_id, "d2");
-        assert_eq!(named[1].uri, "s3://day=2/A01.d");
-
-        for (input, path) in [
-            ("file://a::b.d", "a::b.d"),
-            ("/data/a::b.d", "/data/a::b.d"),
-            ("s3://bucket/a::b.d", "s3://bucket/a::b.d"),
-        ] {
-            assert_eq!(names(&[input]).unwrap()[0].uri, path);
-        }
-
-        for bad in ["..::A01.d", "::A01.d", "b::", "my run::A01.d"] {
-            assert!(names(&[bad]).is_err(), "{bad}");
-        }
+        assert_eq!(names(["day1/A01.d", "d2::day2/A01.d"]).unwrap().len(), 2);
     }
 
     /// The arguments of a `timsseek search` command line.
@@ -447,48 +390,6 @@ quad = { Absolute = [0.1, 0.1] }
 rt = "Unrestricted"
 "#;
         toml::from_str(&format!("{extra}{base}")).expect("test configuration must parse")
-    }
-
-    /// The deprecated aliases still resolve, and to exactly what the canonical
-    /// spellings do.
-    ///
-    /// The values are the invocation the README documented before the rename,
-    /// because that is the one still sitting in scripts and container
-    /// entrypoints. Asserting the two spellings against each other proves the
-    /// aliases are wired up; asserting one of them against literals proves both
-    /// are wired to the right place, which agreement alone would not -- two
-    /// spellings that resolved to the same wrong value would pass.
-    #[test]
-    fn the_deprecated_aliases_resolve_exactly_as_the_canonical_spellings_do() {
-        let aliased = resolve(
-            &[
-                "--speclib-file",
-                "vimentin.ndjson",
-                "--output-dir",
-                "vimentin_search_results",
-                "--dotd-files",
-                "my_data.d",
-            ],
-            Config::default_config(),
-        )
-        .expect("the README invocation resolves");
-        let canonical = resolve(
-            &[
-                "--speclib-uri",
-                "vimentin.ndjson",
-                "--output-uri",
-                "vimentin_search_results",
-                "--raw-inputs",
-                "my_data.d",
-            ],
-            Config::default_config(),
-        )
-        .expect("the canonical invocation resolves");
-
-        assert_eq!(aliased, canonical);
-        assert_eq!(aliased.library, file("vimentin.ndjson"));
-        assert_eq!(aliased.output_uri, "vimentin_search_results");
-        assert_eq!(uris(&aliased), ["my_data.d"]);
     }
 
     #[test]
@@ -716,7 +617,7 @@ uri = "config_results"
         .expect_err("a remote library cannot be written")
         .to_string();
         assert!(named.contains("remote URI"), "got: {named}");
-        assert!(named.contains("build-library"), "got: {named}");
+        assert!(named.contains("library predict"), "got: {named}");
 
         let derived = route_into("s3://bkt/out", None, Some("proteome.fasta"), true, false)
             .expect_err("a remote output directory cannot hold a library a search built")

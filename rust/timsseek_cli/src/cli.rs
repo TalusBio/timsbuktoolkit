@@ -66,76 +66,18 @@ pub enum Command {
     /// Pool finished searches: experiment q-values, and a library to search
     /// the same files again with.
     Merge(crate::merge::MergeArgs),
-    /// Predict a spectral library and write it.
+    /// Make a spectral library.
     #[command(subcommand)]
-    BuildLibrary(BuildLibraryCommand),
-    /// Library prep for the benchmark: keep mzSpecLib spectra in an inclusive precursor m/z range.
-    #[command(hide = true)]
-    FilterLibrary(crate::filter_library::FilterLibraryArgs),
+    Library(LibraryCommand),
 }
 
-/// Flag spellings put on a clock, paired with the flag that replaces each.
-///
-/// Keyed with the leading `--` because these are matched against raw arguments,
-/// where `dotd-files` on its own is a value rather than a flag.
-pub const DEPRECATED_FLAGS: &[(&str, &str)] = &[
-    ("--dotd-files", "--raw-inputs"),
-    ("--speclib-file", "--speclib-uri"),
-    ("--output-dir", "--output-uri"),
-];
-
-/// The date the deprecated spellings stop being accepted, in the first release
-/// after it. The removal is scheduled work rather than a constant nobody reads:
-/// see <https://github.com/TalusBio/timsbuktoolkit/issues/116>.
-pub const DEPRECATION_REMOVAL_DATE: &str = "2026-12-31";
-
-/// Warn once per deprecated spelling actually typed.
-///
-/// Called before the subscriber is installed, so this writes to stderr rather
-/// than going through `tracing`.
-pub fn warn_deprecated_spellings<I, S>(argv: I)
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    for warning in deprecation_warnings(argv) {
-        eprintln!("{warning}");
-    }
-}
-
-/// One warning per distinct deprecated spelling in `argv`, in the order typed.
-///
-/// clap resolves an alias to its canonical name and does not report which
-/// spelling produced it, so the raw arguments are what has to be scanned. That
-/// covers `--flag value` and `--flag=value` alike.
-///
-/// Separate from the printing so the wording is reachable from a test without
-/// capturing stderr.
-pub fn deprecation_warnings<I, S>(argv: I) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut seen: Vec<&str> = Vec::new();
-    let mut warnings = Vec::new();
-    for arg in argv {
-        // `--flag=value` and `--flag value` both have to match, so compare the
-        // part left of any `=`.
-        let arg = arg.as_ref();
-        let typed = arg.split('=').next().unwrap_or(arg);
-        let Some(&(spelling, flag)) = DEPRECATED_FLAGS.iter().find(|(old, _)| *old == typed) else {
-            continue;
-        };
-        if seen.contains(&spelling) {
-            continue;
-        }
-        seen.push(spelling);
-        warnings.push(format!(
-            "warning: `{spelling}` is deprecated and will be removed after \
-             {DEPRECATION_REMOVAL_DATE}; use `{flag}` instead"
-        ));
-    }
-    warnings
+#[derive(clap::Subcommand, Debug)]
+pub enum LibraryCommand {
+    /// Predict a library and write it.
+    #[command(subcommand)]
+    Predict(PredictCommand),
+    /// Keep the spectra of an mzSpecLib library in a precursor m/z range.
+    Filter(crate::filter_library::FilterLibraryArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -157,11 +99,11 @@ pub struct SearchArgs {
     /// Path to the .d file(s) (will over-write the config file)
     /// Can be specified multiple times for batch processing.
     /// `NAME::URI` names the run and its output folder; the default is the file's name.
-    #[arg(long = "raw-inputs", alias = "dotd-files", value_name = "[NAME::]URI")]
+    #[arg(long = "raw-inputs", value_name = "[NAME::]URI")]
     pub raw_inputs: Option<Vec<String>>,
 
     /// Path to the speclib file (will over-write the config file)
-    #[arg(long = "speclib-uri", alias = "speclib-file")]
+    #[arg(long = "speclib-uri")]
     pub speclib_uri: Option<String>,
 
     /// URI of a calibration library (optional).
@@ -195,7 +137,7 @@ pub struct SearchArgs {
     pub build_if_missing: bool,
 
     /// Path to the output directory
-    #[arg(long = "output-uri", short = 'o', alias = "output-dir")]
+    #[arg(long = "output-uri", short = 'o')]
     pub output_uri: Option<String>,
 
     /// Overwrite existing output directory if it exists
@@ -261,15 +203,15 @@ pub struct SearchArgs {
 
 // No acquisition or chromatography context: every prediction here uses one.
 #[derive(clap::Subcommand, Debug)]
-pub enum BuildLibraryCommand {
+pub enum PredictCommand {
     /// Digest a FASTA and predict its peptides.
-    Fasta(Box<BuildFastaArgs>),
+    Fasta(Box<PredictFastaArgs>),
     /// Predict exactly the peptides and charges of a TSV.
-    Peptides(Box<BuildPeptidesArgs>),
+    Peptides(Box<PredictPeptidesArgs>),
 }
 
-impl BuildLibraryCommand {
-    pub fn output(&self) -> &BuildOutputArgs {
+impl PredictCommand {
+    pub fn output(&self) -> &PredictOutputArgs {
         match self {
             Self::Fasta(args) => &args.output,
             Self::Peptides(args) => &args.output,
@@ -279,19 +221,19 @@ impl BuildLibraryCommand {
 
 #[derive(clap::Args, Debug)]
 #[command(mut_args(|arg| crate::build_library::our_defaults().show_default(arg)))]
-pub struct BuildFastaArgs {
+pub struct PredictFastaArgs {
     /// FASTA to digest.
     #[arg(value_name = "PATH")]
     pub path: PathBuf,
     #[command(flatten)]
     pub settings: LibrarySettings,
     #[command(flatten)]
-    pub output: BuildOutputArgs,
+    pub output: PredictOutputArgs,
 }
 
 #[derive(clap::Args, Debug)]
 #[command(mut_args(|arg| crate::build_library::our_defaults().show_default(arg)))]
-pub struct BuildPeptidesArgs {
+pub struct PredictPeptidesArgs {
     /// TSV with columns `proforma`, which includes the charge
     /// (`PEPC[UNIMOD:4]IDEK/2`), and `protein_ids`; optionally `decoy` and
     /// `decoy_group`.
@@ -300,11 +242,11 @@ pub struct BuildPeptidesArgs {
     #[command(flatten)]
     pub settings: PredictionOptions,
     #[command(flatten)]
-    pub output: BuildOutputArgs,
+    pub output: PredictOutputArgs,
 }
 
 #[derive(clap::Args, Debug)]
-pub struct BuildOutputArgs {
+pub struct PredictOutputArgs {
     /// Where to write the library. The suffix picks the format:
     /// `.mzspeclib.txt` writes mzSpecLib, anything else writes DIA-NN TSV, and
     /// a trailing `.gz` compresses either. `.mzspeclib.txt.gz` is the
@@ -337,119 +279,6 @@ pub struct BuildOutputArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every deprecated flag names its replacement and the day it stops
-    /// working, in whichever of the two spellings a script happens to use.
-    #[test]
-    fn a_deprecated_flag_warns_and_names_its_replacement() {
-        for (deprecated, replacement) in DEPRECATED_FLAGS {
-            for argv in [
-                vec![deprecated.to_string(), "value".to_string()],
-                vec![format!("{deprecated}=value")],
-            ] {
-                let warnings = deprecation_warnings(&argv);
-                assert_eq!(warnings.len(), 1, "{argv:?}");
-                let warning = &warnings[0];
-                assert!(warning.contains(deprecated), "{warning}");
-                assert!(warning.contains(replacement), "{warning}");
-                assert!(warning.contains(DEPRECATION_REMOVAL_DATE), "{warning}");
-            }
-        }
-    }
-
-    /// Nobody using the current spellings should be told to change anything.
-    #[test]
-    fn the_canonical_spellings_warn_about_nothing() {
-        let argv = [
-            "--raw-inputs",
-            "my_data.d",
-            "--speclib-uri=lib.ndjson",
-            "--output-uri",
-            "out",
-        ];
-        assert!(deprecation_warnings(argv).is_empty());
-    }
-
-    /// `--dotd-files` is repeatable, and a warning per `.d` file would bury the
-    /// one line that matters.
-    #[test]
-    fn a_repeated_deprecated_flag_warns_once() {
-        let argv = ["--dotd-files", "a.d", "--dotd-files", "b.d"];
-        assert_eq!(deprecation_warnings(argv).len(), 1);
-    }
-
-    /// A value that happens to spell a deprecated flag without the dashes is a
-    /// path, not a flag.
-    #[test]
-    fn a_positional_value_spelled_like_a_flag_warns_about_nothing() {
-        assert!(deprecation_warnings(["--raw-inputs", "dotd-files"]).is_empty());
-    }
-
-    /// Deprecated, not removed: each alias still has to land in the field its
-    /// replacement fills, which is what a later cleanup of the aliases would
-    /// break.
-    #[test]
-    fn the_deprecated_flags_still_parse_to_their_canonical_fields() {
-        let parse = |flag, value| {
-            let cli = Cli::try_parse_from(["timsseek", "search", flag, value])
-                .expect("a deprecated spelling is still accepted");
-            let Command::Search(args) = cli.command else {
-                panic!("not a search")
-            };
-            args
-        };
-        assert_eq!(
-            parse("--dotd-files", "my_data.d").raw_inputs,
-            Some(vec!["my_data.d".to_string()])
-        );
-        assert_eq!(
-            parse("--speclib-file", "lib.ndjson").speclib_uri,
-            Some("lib.ndjson".to_string())
-        );
-        assert_eq!(
-            parse("--output-dir", "out").output_uri,
-            Some("out".to_string())
-        );
-    }
-
-    /// The tables are what the warnings are keyed on, so a flag listed there
-    /// without a matching `alias` in clap would warn about a spelling that does
-    /// not parse.
-    #[test]
-    fn every_deprecated_flag_is_a_clap_alias() {
-        for (deprecated, _) in DEPRECATED_FLAGS {
-            assert!(
-                Cli::try_parse_from(["timsseek", "search", deprecated, "value"]).is_ok(),
-                "{deprecated} is warned about but not accepted"
-            );
-        }
-    }
-
-    /// The direction that bites: an alias added to clap and not to the table is
-    /// accepted forever without ever saying so. clap knows its own aliases, so
-    /// the table can be checked against them rather than against a memory.
-    #[test]
-    fn every_clap_alias_is_a_deprecated_flag() {
-        use clap::CommandFactory;
-        let command = Cli::command();
-        let arguments = command.get_arguments().chain(
-            command
-                .get_subcommands()
-                .flat_map(clap::Command::get_arguments),
-        );
-        for argument in arguments {
-            for alias in argument.get_all_aliases().unwrap_or_default() {
-                let spelling = format!("--{alias}");
-                assert!(
-                    DEPRECATED_FLAGS
-                        .iter()
-                        .any(|(deprecated, _)| *deprecated == spelling),
-                    "{spelling} is an accepted alias of `--{}` but nothing warns about it",
-                    argument.get_long().unwrap_or_default()
-                );
-            }
-        }
-    }
 
     /// `--version` and the `--help` header name the commit the binary was built
     /// from, the same one `summary.json` records.

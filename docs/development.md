@@ -23,7 +23,7 @@ Run any with `--help` for the full flag list.
 | `array2d` | Dense 2D arrays (chromatogram storage) |
 | `timsseek` | Search library: reference library, scoring, RT/m/z calibration, rescoring and q-values, Parquet writer |
 | `timsseek_macros` | `#[derive(ScoreBlock)]` for the score blocks' Parquet columns and ML lanes |
-| `timsseek_cli` | `timsseek` binary: config, inputs, phase orchestration, reports, `build-library` |
+| `timsseek_cli` | `timsseek` binary: config, inputs, phase orchestration, reports, `library` |
 | `tims_stage` | S3 input resolution and staging |
 | `timsquery_cli` | `timsquery_cli` binary: low-level queries |
 | `timsquery_viewer` | GUI viewer: extraction, traces and scores per precursor; loads a search's `calibration.json` to project library RT, fits nothing |

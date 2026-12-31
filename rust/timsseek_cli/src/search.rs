@@ -2,6 +2,7 @@
 //! input, writing one subdirectory per sample plus the run-level artifacts.
 
 use tims_stage::{
+    NamedRun,
     expand_local_uri,
     is_remote_uri,
 };
@@ -33,7 +34,6 @@ use crate::output_sink::OutputSink;
 use crate::processing::precursor_trace::TraceSelection;
 use crate::run_inputs::{
     LibrarySource,
-    RawInput,
     ResolvedInputs,
     resolve_run_inputs,
 };
@@ -125,7 +125,7 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
 
     // Local-path existence only; remote URIs are resolved by tims_stage at
     // staging time.
-    for RawInput {
+    for NamedRun {
         run_id: _,
         uri: raw_uri,
     } in raw_inputs
@@ -741,7 +741,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     let total_files = validated.raw_inputs.len();
     info!("Processing {} raw input(s)", total_files);
     for (idx, input) in validated.raw_inputs.iter().enumerate() {
-        let RawInput {
+        let NamedRun {
             run_id: sample_name,
             uri: raw_uri,
         } = input;

@@ -1999,7 +1999,7 @@ mod tests {
     ///
     /// Stored as plain text, not gzipped, so it can be read in a review; the
     /// gzip path is covered by `diann_export.mzspeclib.txt.gz`. It was written
-    /// by `timsseek build-library` and records how, in its own header: every
+    /// by `timsseek library predict` and records how, in its own header: every
     /// `msspeculator:` attribute in the `<mzSpecLib>` block names one setting,
     /// including the FASTA's path and BLAKE2b digest, the model, and the
     /// digestion bounds. Regenerating it means reading those back off the

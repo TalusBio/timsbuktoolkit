@@ -10,6 +10,7 @@ pub(crate) mod common;
 pub mod download;
 pub mod error;
 pub mod load;
+pub mod named_run;
 pub mod open;
 pub mod probe;
 pub mod resolve;
@@ -30,6 +31,10 @@ pub use load::{
     RawInput,
     RawRead,
     load_raw,
+};
+pub use named_run::{
+    NamedRun,
+    NamedRunError,
 };
 pub use open::{
     DEFAULT_IN_MEMORY_CAP,

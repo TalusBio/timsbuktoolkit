@@ -22,7 +22,7 @@ const FIXTURE: &str = include_str!("test_data/filter-library.mzspeclib.txt");
 
 fn filter(input: &Path, output: &Path, range: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_timsseek"))
-        .arg("filter-library")
+        .args(["library", "filter"])
         .arg("--input")
         .arg(input)
         .arg("--output")

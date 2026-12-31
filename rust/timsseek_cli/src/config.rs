@@ -88,7 +88,7 @@ pub struct DiagnosticsConfig {
     pub phase1_candidates: bool,
 }
 
-/// The slice of a configuration file `build-library` reads.
+/// The slice of a configuration file `library predict` reads.
 ///
 /// A separate type from [`Config`], which requires `[analysis]`: a build has no
 /// analysis, so a library-only file has to parse without one.
@@ -225,7 +225,6 @@ pub struct LibraryInputConfig {
 #[serde(deny_unknown_fields)]
 pub struct AnalysisConfig {
     /// Each `[NAME::]URI`, as `--raw-inputs` takes them.
-    #[serde(alias = "dotd_files")]
     pub raw_inputs: Option<Vec<String>>,
     pub chunk_size: usize,
     pub tolerance: Tolerance,

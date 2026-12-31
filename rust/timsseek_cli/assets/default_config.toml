@@ -151,7 +151,7 @@ calibration_query_rt_window_minutes = 0.083333336   # 5 seconds (5 / 60)
 # uri = "./results"
 
 
-## How to predict a library, for FASTA searches and `timsseek build-library`.
+## How to predict a library, for FASTA searches and `timsseek library predict`.
 ## Every field is optional; the sections can be omitted. A build flag beats a
 ## value here. timsseek defaults to 12 fragments per precursor and decoys on.
 ## `digest` is for a FASTA, `prediction` for a list of peptides and `merge` too.

@@ -9,7 +9,8 @@ fn build_library_writes_a_readable_library_and_sidecar() {
 
     let status = Command::new(env!("CARGO_BIN_EXE_timsseek"))
         .args([
-            "build-library",
+            "library",
+            "predict",
             "fasta",
             fasta.to_str().unwrap(),
             "--out",
@@ -41,7 +42,8 @@ fn build_library_writes_a_readable_library_and_sidecar() {
 
     let rebuilt = Command::new(env!("CARGO_BIN_EXE_timsseek"))
         .args([
-            "build-library",
+            "library",
+            "predict",
             "fasta",
             fasta.to_str().unwrap(),
             "--out",
@@ -78,7 +80,8 @@ fn peptide_tsv_preserves_modified_charges_and_supplied_decoy_groups() {
     let out = dir.path().join("peptides.mzspeclib.txt");
     let result = Command::new(env!("CARGO_BIN_EXE_timsseek"))
         .args([
-            "build-library",
+            "library",
+            "predict",
             "peptides",
             input.to_str().unwrap(),
             "--out",
@@ -143,7 +146,8 @@ fn peptide_tsv_accepts_mixed_lengths_at_one_charge() {
     let out = dir.path().join("peptides.mzspeclib.txt");
     let result = Command::new(env!("CARGO_BIN_EXE_timsseek"))
         .args([
-            "build-library",
+            "library",
+            "predict",
             "peptides",
             input.to_str().unwrap(),
             "--out",
@@ -175,7 +179,8 @@ fn peptide_tsv_generates_seeded_decoys_and_assigns_groups() {
     let out = dir.path().join("peptides.mzspeclib.txt");
     let result = Command::new(env!("CARGO_BIN_EXE_timsseek"))
         .args([
-            "build-library",
+            "library",
+            "predict",
             "peptides",
             input.to_str().unwrap(),
             "--out",
@@ -230,7 +235,8 @@ fn peptide_tsv_keeps_unpaired_targets_when_every_reversal_collides() {
     let out = dir.path().join("peptides.mzspeclib.txt");
     let result = Command::new(env!("CARGO_BIN_EXE_timsseek"))
         .args([
-            "build-library",
+            "library",
+            "predict",
             "peptides",
             input.to_str().unwrap(),
             "--out",
