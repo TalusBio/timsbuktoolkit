@@ -548,8 +548,9 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         ),
         LibrarySource::File(_) => None,
     };
-    if let Some(prediction) = &resolved_prediction {
-        config.library = Some(prediction.settings.clone().into());
+    if resolved_prediction.is_some() {
+        let chosen = config.library.unwrap_or_default();
+        config.library = Some(chosen.or(build_library::our_defaults()).filled());
     }
 
     // Held in `search()`'s scope so the instrumentation flush guard drops after

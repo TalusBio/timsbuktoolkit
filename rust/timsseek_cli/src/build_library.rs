@@ -683,7 +683,7 @@ decoys = true
 decoy_method = "pseudo-reverse"
 "#,
         );
-        assert_eq!(written_out.library, Some(defaults.clone().into()));
+        assert_eq!(written_out.library, Some(our_defaults().filled()));
         assert_eq!(settings(&[], &written_out), defaults);
     }
 
