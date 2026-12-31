@@ -369,7 +369,7 @@ pub(crate) fn parse_config_file<T: serde::de::DeserializeOwned>(
 
 fn read_config_text(config_path: &std::path::Path) -> Result<String, errors::CliError> {
     std::fs::read_to_string(config_path).map_err(|e| errors::CliError::Io {
-        source: e.to_string(),
+        message: e.to_string(),
         path: Some(config_path.to_string_lossy().to_string()),
     })
 }

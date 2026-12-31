@@ -36,7 +36,7 @@ impl OutputSink {
                 .prefix("timsseek-output-")
                 .tempdir()
                 .map_err(|e| errors::CliError::Io {
-                    source: format!("output tempdir: {e}"),
+                    message: format!("output tempdir: {e}"),
                     path: None,
                 })?;
             Destination::Remote {
@@ -45,7 +45,7 @@ impl OutputSink {
             }
         } else {
             std::fs::create_dir_all(dest_uri).map_err(|e| errors::CliError::Io {
-                source: format!("create output dir: {e}"),
+                message: format!("create output dir: {e}"),
                 path: Some(dest_uri.to_string()),
             })?;
             Destination::Local(std::path::PathBuf::from(dest_uri))
@@ -95,7 +95,7 @@ impl OutputSink {
                 continue;
             }
             std::fs::remove_file(&path).map_err(|e| errors::CliError::Io {
-                source: format!("Failed to remove existing {artifact}: {e}"),
+                message: format!("Failed to remove existing {artifact}: {e}"),
                 path: Some(path.to_string_lossy().to_string()),
             })?;
         }
@@ -110,24 +110,24 @@ impl OutputSink {
             Destination::Remote { .. } => {
                 let local = self.sample_dir(sample);
                 for entry in std::fs::read_dir(&local).map_err(|e| errors::CliError::Io {
-                    source: format!("read sample dir: {e}"),
+                    message: format!("read sample dir: {e}"),
                     path: Some(local.to_string_lossy().to_string()),
                 })? {
                     let entry = entry.map_err(|e| errors::CliError::Io {
-                        source: format!("read dir entry: {e}"),
+                        message: format!("read dir entry: {e}"),
                         path: None,
                     })?;
                     let bn = entry.file_name().to_string_lossy().to_string();
                     let dest = self.dest_uri_for(&format!("{sample}/{bn}"));
                     tims_stage::upload_file(&entry.path(), &dest).map_err(|e| {
                         errors::CliError::Io {
-                            source: format!("upload {dest}: {e}"),
+                            message: format!("upload {dest}: {e}"),
                             path: None,
                         }
                     })?;
                 }
                 std::fs::remove_dir_all(&local).map_err(|e| errors::CliError::Io {
-                    source: format!("cleanup sample dir: {e}"),
+                    message: format!("cleanup sample dir: {e}"),
                     path: Some(local.to_string_lossy().to_string()),
                 })?;
                 Ok(())
@@ -148,7 +148,7 @@ impl OutputSink {
                     }
                     let dest = self.dest_uri_for(bn);
                     tims_stage::upload_file(&local, &dest).map_err(|e| errors::CliError::Io {
-                        source: format!("upload {dest}: {e}"),
+                        message: format!("upload {dest}: {e}"),
                         path: None,
                     })?;
                 }
@@ -187,7 +187,7 @@ pub(crate) fn join_output_uri(base: &str, rel: &str) -> String {
 /// Cheap existence probe: local `Path::exists` or remote HEAD.
 pub(crate) fn probe_uri_exists(uri: &str) -> Result<bool, errors::CliError> {
     tims_stage::uri_exists(uri).map_err(|e| errors::CliError::Io {
-        source: format!("existence probe {uri}: {e}"),
+        message: format!("existence probe {uri}: {e}"),
         path: Some(uri.to_string()),
     })
 }

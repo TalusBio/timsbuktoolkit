@@ -19,20 +19,21 @@ use std::path::{
     PathBuf,
 };
 
-use anyhow::{
-    Context,
-    Result,
-    bail,
-    ensure,
-};
 use serde::{
     Deserialize,
     Serialize,
 };
+use thiserror::Error;
+use timsseek::scoring::results_table::ResultsReadError;
+use timsseek::utils::parquet_table::TableReadError;
 use tracing::info;
 
 use crate::artifacts::RESULTS_PARQUET;
-use crate::errors::CliError;
+use crate::errors::{
+    CliError,
+    JsonReadError,
+    read_json,
+};
 use crate::{
     build_library,
     config,
@@ -90,45 +91,103 @@ struct MergeSummary {
     runs: Vec<Run>,
 }
 
-pub fn run(args: &MergeArgs) -> Result<(), CliError> {
-    merge(args).map_err(|error| CliError::DataReading {
-        source: format!("{error:#}"),
-    })
+#[derive(Debug, Error)]
+pub enum MergeError {
+    #[error("{} exists; pass --overwrite", .path.display())]
+    OutputExists { path: PathBuf },
+    #[error("no search results in the inputs")]
+    NoRuns,
+    #[error("{} holds neither a finished search nor a finished merge", .path.display())]
+    NotAResult { path: PathBuf },
+    #[error("two inputs hold run {run_id:?}: {} and {}", .first.display(), .second.display())]
+    DuplicateRun {
+        run_id: String,
+        first: PathBuf,
+        second: PathBuf,
+    },
+    #[error("cannot read {}", .path.display())]
+    Read { path: PathBuf, source: ReadError },
+    #[error("cannot write {}", .path.display())]
+    Write { path: PathBuf, source: WriteError },
 }
 
-fn merge(args: &MergeArgs) -> Result<()> {
+#[derive(Debug, Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] JsonReadError),
+    #[error(transparent)]
+    Results(#[from] ResultsReadError),
+    #[error(transparent)]
+    Table(#[from] TableReadError),
+    #[error("it names the run {run_id:?}, which the merge summary does not list")]
+    UnlistedRun { run_id: String },
+}
+
+#[derive(Debug, Error)]
+pub enum WriteError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Batch(#[from] arrow::error::ArrowError),
+    #[error(transparent)]
+    Parquet(#[from] parquet::errors::ParquetError),
+}
+
+impl MergeError {
+    fn read(path: &Path, source: impl Into<ReadError>) -> Self {
+        Self::Read {
+            path: path.to_owned(),
+            source: source.into(),
+        }
+    }
+
+    fn write(path: &Path, source: impl Into<WriteError>) -> Self {
+        Self::Write {
+            path: path.to_owned(),
+            source: source.into(),
+        }
+    }
+}
+
+pub fn run(args: &MergeArgs) -> Result<(), CliError> {
     let outputs =
         [MERGE_SUMMARY, PRECURSORS, EXPERIMENT_LIBRARY].map(|name| args.output.join(name));
     if !args.overwrite
-        && let Some(existing) = outputs.iter().find(|path| path.exists())
+        && let Some(path) = outputs.iter().find(|path| path.exists())
     {
-        bail!("{} exists; pass --overwrite", existing.display());
+        return Err(MergeError::OutputExists { path: path.clone() }.into());
     }
     let config = match &args.config {
-        Some(path) => config::parse_config_file::<config::BuildConfig>(path)
-            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        Some(path) => config::parse_config_file::<config::BuildConfig>(path)?,
         None => config::BuildConfig::default(),
     };
-    let settings = build_library::resolve_prediction(config.library.unwrap_or_default().prediction)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let settings =
+        build_library::resolve_prediction(config.library.unwrap_or_default().prediction)?;
 
     let mut pool = Pool::default();
     for input in args.inputs.iter().filter(|input| !input.is_file()) {
         pool.combine(read_input(input)?)?;
         info!("Pooled {}", input.display());
     }
-    ensure!(!pool.runs.is_empty(), "no search results in the inputs");
+    if pool.runs.is_empty() {
+        return Err(MergeError::NoRuns.into());
+    }
     pool.warn_about_mixed_runs();
     let Pool { entries, runs } = pool;
     let ranked = pool::rank(&entries);
 
     std::fs::create_dir_all(&args.output)
-        .with_context(|| format!("creating {}", args.output.display()))?;
+        .map_err(|error| MergeError::write(&args.output, error))?;
     // An interrupted overwrite must not leave the old summary on new tables.
     for path in outputs.iter().filter(|path| path.exists()) {
-        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+        std::fs::remove_file(path).map_err(|error| MergeError::write(path, error))?;
     }
-    table::write_precursors(&args.output.join(PRECURSORS), &ranked)?;
+    let path = args.output.join(PRECURSORS);
+    table::write_precursors(&path, &ranked).map_err(|error| MergeError::write(&path, error))?;
     let library = library::write(
         &args.output.join(EXPERIMENT_LIBRARY),
         &ranked,
@@ -145,8 +204,7 @@ fn merge(args: &MergeArgs) -> Result<()> {
         runs,
     };
     let path = args.output.join(MERGE_SUMMARY);
-    std::fs::write(&path, serde_json::to_vec_pretty(&summary)?)
-        .with_context(|| format!("writing {}", path.display()))?;
+    write_json(&path, &summary).map_err(|error| MergeError::write(&path, error))?;
     println!(
         "{} runs -> {} peptides at 1% experiment FDR, {} at {}% in the library -> {}",
         summary.runs.len(),
@@ -158,17 +216,26 @@ fn merge(args: &MergeArgs) -> Result<()> {
     Ok(())
 }
 
-fn read_input(input: &Path) -> Result<Pool> {
+fn write_json(path: &Path, summary: &MergeSummary) -> Result<(), WriteError> {
+    Ok(std::fs::write(path, serde_json::to_vec_pretty(summary)?)?)
+}
+
+fn read_input(input: &Path) -> Result<Pool, MergeError> {
     let summary = input.join(MERGE_SUMMARY);
     if summary.is_file() {
-        let MergeSummary { runs, .. } = serde_json::from_slice(&std::fs::read(&summary)?)
-            .with_context(|| summary.display().to_string())?;
-        return table::read_precursors(&input.join(PRECURSORS), runs);
+        let MergeSummary {
+            timsseek_version: _,
+            timsseek_git_sha: _,
+            library_qvalue: _,
+            library: _,
+            runs,
+        } = read_json(&summary).map_err(|error| MergeError::read(&summary, error))?;
+        let table = input.join(PRECURSORS);
+        return table::read_precursors(&table, runs)
+            .map_err(|error| MergeError::read(&table, error));
     }
-    ensure!(
-        input.join(RESULTS_PARQUET).is_file(),
-        "{} holds neither a finished search nor a finished merge",
-        input.display()
-    );
+    if !input.join(RESULTS_PARQUET).is_file() {
+        return Err(MergeError::NotAResult { path: input.into() });
+    }
     table::read_search(input)
 }

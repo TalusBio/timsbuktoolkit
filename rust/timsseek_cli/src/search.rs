@@ -58,7 +58,7 @@ use crate::{
 /// there was a way to fix it.
 fn missing_library_error(uri: &str) -> errors::CliError {
     errors::CliError::Io {
-        source: "Speclib file does not exist; pass --build-if-missing with --fasta to predict it \
+        message: "Speclib file does not exist; pass --build-if-missing with --fasta to predict it \
                  and write it there"
             .to_string(),
         path: Some(uri.to_string()),
@@ -70,7 +70,7 @@ fn missing_library_error(uri: &str) -> errors::CliError {
 fn validate_fasta(fasta: &std::path::Path) -> std::result::Result<(), errors::CliError> {
     if !fasta.exists() {
         return Err(errors::CliError::Io {
-            source: "Sequence database does not exist".to_string(),
+            message: "Sequence database does not exist".to_string(),
             path: Some(fasta.to_string_lossy().to_string()),
         });
     }
@@ -116,7 +116,7 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
     if let Some(uri) = calib_lib_uri {
         if !is_remote_uri(uri) && !std::path::Path::new(uri).exists() {
             return Err(errors::CliError::Io {
-                source: "Calibration library file does not exist".to_string(),
+                message: "Calibration library file does not exist".to_string(),
                 path: Some(uri.clone()),
             });
         }
@@ -132,7 +132,7 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
     {
         if !is_remote_uri(raw_uri) && !std::path::Path::new(raw_uri.as_str()).exists() {
             return Err(errors::CliError::Io {
-                source: "Raw file does not exist".to_string(),
+                message: "Raw file does not exist".to_string(),
                 path: Some(raw_uri.clone()),
             });
         }
@@ -149,7 +149,7 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
             }
             Err(e) => {
                 return Err(errors::CliError::Io {
-                    source: format!("Failed to create output directory: {}", e),
+                    message: format!("Failed to create output directory: {}", e),
                     path: Some(output_uri.clone()),
                 });
             }
@@ -163,7 +163,7 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
             }
             Err(e) => {
                 return Err(errors::CliError::Io {
-                    source: format!("Output directory is not writable: {}", e),
+                    message: format!("Output directory is not writable: {}", e),
                     path: Some(output_uri.clone()),
                 });
             }
@@ -191,7 +191,7 @@ fn validate_inputs(resolved: &ResolvedInputs) -> std::result::Result<(), errors:
                 String::new()
             };
             return Err(errors::CliError::Config {
-                source: format!(
+                message: format!(
                     "{} output artifact(s) already exist; pass --overwrite/-O to replace or remove them:\n{list}{more}",
                     collisions.len()
                 ),
@@ -221,7 +221,7 @@ fn write_config_used(
         msg: format!("Failed to serialize config: {}", e),
     })?;
     std::fs::write(path, json).map_err(|e| errors::CliError::Io {
-        source: e.to_string(),
+        message: e.to_string(),
         path: Some(path.to_string_lossy().to_string()),
     })?;
     info!("Wrote final configuration to {:?}", path);
@@ -234,7 +234,7 @@ fn get_frag_range_from_index(
     index
         .fragmented_range()
         .ok_or_else(|| errors::CliError::DataReading {
-            source: if index.n_ms2_window_groups() == 0 {
+            message: if index.n_ms2_window_groups() == 0 {
                 "Index has no MS2 window groups -- is this a DIA run?".to_owned()
             } else {
                 "Index contains an MS2 window group with empty or invalid m/z coverage".to_owned()
@@ -290,7 +290,7 @@ impl SearchSetup<'_> {
             source: index_source,
             checksum: input_checksum,
         } = loaded.map_err(|e| errors::CliError::Io {
-            source: format!("load_index({raw_uri}): {e}"),
+            message: format!("load_index({raw_uri}): {e}"),
             path: Some(raw_uri.to_string()),
         })?;
         // Cache reuse vs raw build is otherwise invisible to the user.
@@ -339,7 +339,7 @@ impl SearchSetup<'_> {
         let file_output_dir = self.sink.sample_dir(sample_name);
 
         std::fs::create_dir_all(&file_output_dir).map_err(|e| errors::CliError::Io {
-            source: format!("Failed to create output subdirectory: {}", e),
+            message: format!("Failed to create output subdirectory: {}", e),
             path: Some(file_output_dir.to_string_lossy().to_string()),
         })?;
 
@@ -369,7 +369,7 @@ impl SearchSetup<'_> {
                 Ok(report)
             })
             .map_err(|error| errors::CliError::DataReading {
-                source: error.to_string(),
+                message: error.to_string(),
             })?;
 
         info!("Successfully processed {}", raw_uri);
@@ -398,7 +398,7 @@ fn speclib_from_uri(
         let lib =
             timsseek::data_sources::reference_library::ReferenceLibrary::from_file(path, policy)
                 .map_err(|e| errors::CliError::Config {
-                    source: format!("Failed to load speclib {uri}: {:?}", e),
+                    message: format!("Failed to load speclib {uri}: {:?}", e),
                 })?;
         return Ok(LoadedSpeclib {
             library: lib,
@@ -417,12 +417,12 @@ fn speclib_from_uri(
         .prefix("timsseek-speclib-")
         .tempdir()
         .map_err(|e| errors::CliError::Io {
-            source: format!("speclib tempdir: {e}"),
+            message: format!("speclib tempdir: {e}"),
             path: None,
         })?;
     let local = td.path().join(fname);
     tims_stage::download_to_file(uri, &local).map_err(|e| errors::CliError::Io {
-        source: format!("download speclib {uri}: {e}"),
+        message: format!("download speclib {uri}: {e}"),
         path: Some(uri.to_string()),
     })?;
     if stage_provenance {
@@ -431,7 +431,7 @@ fn speclib_from_uri(
             let local_sidecar = build_library::default_sidecar(&local);
             tims_stage::download_to_file(&sidecar_uri, &local_sidecar).map_err(|e| {
                 errors::CliError::Io {
-                    source: format!("download library provenance {sidecar_uri}: {e}"),
+                    message: format!("download library provenance {sidecar_uri}: {e}"),
                     path: Some(sidecar_uri),
                 }
             })?;
@@ -440,7 +440,7 @@ fn speclib_from_uri(
     let lib =
         timsseek::data_sources::reference_library::ReferenceLibrary::from_file(&local, policy)
             .map_err(|e| errors::CliError::Config {
-                source: format!("Failed to load speclib {uri}: {:?}", e),
+                message: format!("Failed to load speclib {uri}: {:?}", e),
             })?;
     Ok(LoadedSpeclib {
         library: lib,
@@ -469,7 +469,7 @@ fn reload_library(
     let library =
         timsseek::data_sources::reference_library::ReferenceLibrary::from_file(path, policy)
             .map_err(|e| errors::CliError::Config {
-                source: format!("Failed to reload speclib {}: {:?}", path.display(), e),
+                message: format!("Failed to reload speclib {}: {:?}", path.display(), e),
             })?;
     step.finish_with(format_args!("{} entries", library.len()));
     Ok(library)
@@ -484,7 +484,7 @@ fn fingerprint_library(
     let step = TimedStep::begin("Fingerprinting speclib");
     let provenance = LibraryProvenance::new(library_uri, policy, library).map_err(|error| {
         errors::CliError::DataReading {
-            source: format!("fingerprint the library: {error}"),
+            message: format!("fingerprint the library: {error}"),
         }
     })?;
     step.finish();
@@ -501,7 +501,7 @@ fn absolute_uri(uri: &str) -> Result<String, errors::CliError> {
     std::path::absolute(&uri)
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|error| errors::CliError::Io {
-            source: format!("resolve an absolute path: {error}"),
+            message: format!("resolve an absolute path: {error}"),
             path: Some(uri.clone()),
         })
 }
@@ -517,7 +517,7 @@ fn read_trace_selection(
         .and_then(|diagnostics| diagnostics.trace_precursors.as_deref())
         .map(|path| {
             TraceSelection::read(path, speclib).map_err(|source| errors::CliError::Io {
-                source: source.to_string(),
+                message: source.to_string(),
                 path: Some(path.display().to_string()),
             })
         })
@@ -531,7 +531,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     }
     if let Some(ref path) = args.write_default_config {
         std::fs::write(path, config::DEFAULT_CONFIG_TOML).map_err(|e| errors::CliError::Io {
-            source: e.to_string(),
+            message: e.to_string(),
             path: Some(path.to_string_lossy().to_string()),
         })?;
         eprintln!("Wrote default config to {}", path.display());
@@ -571,7 +571,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
         stale_sweep_age_hours: staging_cfg.stale_sweep_age_hours,
     })
     .map_err(|e| errors::CliError::Io {
-        source: format!("staging backend: {e}"),
+        message: format!("staging backend: {e}"),
         path: None,
     })?;
 
@@ -582,7 +582,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
     // Local-only; a remote destination just overwrites on upload.
     if validated.overwrite && config_output_path.exists() {
         std::fs::remove_file(&config_output_path).map_err(|e| errors::CliError::Io {
-            source: format!("Failed to remove existing config file: {}", e),
+            message: format!("Failed to remove existing config file: {}", e),
             path: Some(config_output_path.to_string_lossy().to_string()),
         })?;
     }
@@ -930,7 +930,7 @@ pub(crate) fn search(args: &SearchArgs) -> std::result::Result<(), errors::CliEr
             error!("  {}: {}", file, err);
         }
         return Err(errors::CliError::Config {
-            source: format!("Failed to process {} file(s)", failed_files.len()),
+            message: format!("Failed to process {} file(s)", failed_files.len()),
         });
     }
 

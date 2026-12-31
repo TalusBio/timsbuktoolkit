@@ -148,7 +148,7 @@ pub(crate) fn our_defaults() -> LibrarySettings {
 
 fn settings_error(error: anyhow::Error) -> CliError {
     CliError::Config {
-        source: format!("library settings: {error:#}"),
+        message: format!("library settings: {error:#}"),
     }
 }
 
@@ -222,7 +222,7 @@ fn reject_remote_paths(resolved: &ResolvedBuild) -> Result<(), CliError> {
         let uri = path.to_string_lossy();
         if tims_stage::is_remote_uri(&uri) {
             return Err(CliError::Config {
-                source: format!(
+                message: format!(
                     "{name} {uri} is a remote URI, and build-library reads and writes local \
                      paths only. Build locally and copy, or run a search with --speclib-uri, \
                      which does stage remote inputs."
@@ -249,7 +249,7 @@ fn reject_existing_output(resolved: &ResolvedBuild) -> Result<(), CliError> {
         Ok(())
     } else {
         Err(CliError::Config {
-            source: format!(
+            message: format!(
                 "artifact(s) already exist: {}; pass --overwrite/-O to replace them",
                 existing
                     .iter()
@@ -295,7 +295,7 @@ fn fragmented_mz_range(
     PrecursorMzRange::new(acquired.start().max(min), acquired.end().min(max))
         .map(Some)
         .map_err(|error| CliError::Config {
-            source: format!("no fragmented precursor is in the library's m/z range: {error:#}"),
+            message: format!("no fragmented precursor is in the library's m/z range: {error:#}"),
         })
 }
 
@@ -346,7 +346,7 @@ fn search_library_check(
     let FastaPrediction { fasta, settings } = prediction;
     let request = library_request(settings, fasta.source(), &no_progress);
     check_library(library, None, &request).map_err(|error| CliError::Config {
-        source: format!("checking how {} was built: {error:#}", library.display()),
+        message: format!("checking how {} was built: {error:#}", library.display()),
     })
 }
 
@@ -411,7 +411,7 @@ pub(crate) fn predict_in_memory(
     *mz_range = fragmented_mz_range(*mz_range, precursor)?;
     let request = library_request(&prediction.settings, fasta.source(), &report);
     let stats = stream_library(&request, sink).map_err(|e| CliError::LibraryBuild {
-        source: format!("predicting from {}: {e:#}", fasta.path.display()),
+        message: format!("predicting from {}: {e:#}", fasta.path.display()),
     })?;
     // Before anything else writes: an open bar is a line the next line out would
     // land on the end of.
@@ -474,7 +474,7 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
         },
     )
     .map_err(|e| CliError::LibraryBuild {
-        source: format!("{}: {e:#}", resolved.out.display()),
+        message: format!("{}: {e:#}", resolved.out.display()),
     })?;
     // Before anything else writes: an open bar is a line the summary below
     // would land on the end of.
@@ -514,7 +514,7 @@ pub(crate) fn predict_peptides(
     let (handle, sink) = predicted_library::sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
     let request = library_request(settings, Source::Peptides(peptides), &report);
     let stats = stream_library(&request, sink).map_err(|error| CliError::LibraryBuild {
-        source: format!("{error:#}"),
+        message: format!("{error:#}"),
     })?;
     progress.finish();
     handle.into_library(&stats)
@@ -526,7 +526,7 @@ pub(crate) fn model_limits(
 ) -> Result<msspeculator_core::artifact::Config, CliError> {
     let model = msspeculator_core::load_source(settings.model.clone()).map_err(|error| {
         CliError::LibraryBuild {
-            source: format!("{error:#}"),
+            message: format!("{error:#}"),
         }
     })?;
     Ok(model.artifact.meta.config)
@@ -572,7 +572,7 @@ impl Drop for PendingArtifacts {
 fn publish_artifacts(artifacts: &[(&Path, &Path)], overwrite: bool) -> Result<(), CliError> {
     if !overwrite && let Some((_, path)) = artifacts.iter().find(|(_, path)| path.exists()) {
         return Err(CliError::Config {
-            source: format!(
+            message: format!(
                 "{} appeared while the library was building; refusing to overwrite it",
                 path.display()
             ),
@@ -623,19 +623,19 @@ fn restore_backups(backups: &[(PathBuf, PathBuf)]) {
 
 fn io_error(path: &Path, error: std::io::Error) -> CliError {
     CliError::Io {
-        source: error.to_string(),
+        message: error.to_string(),
         path: Some(path.display().to_string()),
     }
 }
 
 fn rewrite_sidecar_output(path: &Path, final_out: &Path) -> Result<(), CliError> {
     let bytes = std::fs::read(path).map_err(|e| CliError::Io {
-        source: e.to_string(),
+        message: e.to_string(),
         path: Some(path.display().to_string()),
     })?;
     let mut sidecar: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| CliError::LibraryBuild {
-            source: format!("invalid generated sidecar {}: {e}", path.display()),
+            message: format!("invalid generated sidecar {}: {e}", path.display()),
         })?;
     if let Some(output) = sidecar
         .get_mut("output")
@@ -647,10 +647,10 @@ fn rewrite_sidecar_output(path: &Path, final_out: &Path) -> Result<(), CliError>
         );
     }
     let bytes = serde_json::to_vec_pretty(&sidecar).map_err(|e| CliError::LibraryBuild {
-        source: format!("serializing generated sidecar {}: {e}", path.display()),
+        message: format!("serializing generated sidecar {}: {e}", path.display()),
     })?;
     std::fs::write(path, bytes).map_err(|e| CliError::Io {
-        source: e.to_string(),
+        message: e.to_string(),
         path: Some(path.display().to_string()),
     })
 }

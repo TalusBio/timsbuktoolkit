@@ -148,13 +148,13 @@ impl PredictedLibraryHandle {
         }) = completed
         else {
             return Err(CliError::LibraryBuild {
-                source: "the prediction stream handed over no rows, so it did not finish"
+                message: "the prediction stream handed over no rows, so it did not finish"
                     .to_string(),
             });
         };
         if arena_rows.received != stats.precursors {
             return Err(CliError::LibraryBuild {
-                source: format!(
+                message: format!(
                     "the prediction reported {} precursors but the sink received {}, so what it \
                      handed over is a prefix of the library that was asked for",
                     stats.precursors, arena_rows.received,
@@ -162,10 +162,10 @@ impl PredictedLibraryHandle {
             });
         }
         let arena = arena_rows.seal().map_err(|e| CliError::LibraryBuild {
-            source: format!("assembling the predicted library: {e:?}"),
+            message: format!("assembling the predicted library: {e:?}"),
         })?;
         let library = ReferenceLibrary::try_from(arena).map_err(|e| CliError::LibraryBuild {
-            source: format!("finalizing the predicted library: {e:?}"),
+            message: format!("finalizing the predicted library: {e:?}"),
         })?;
         Ok(PredictedLibrary {
             library,

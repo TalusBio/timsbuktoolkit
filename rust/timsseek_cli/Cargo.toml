@@ -14,6 +14,7 @@ tims_stage = { path = "../tims_stage" }
 alloc_track = { path = "../alloc_track" }
 rescore_dash = { path = "../rescore_dash", optional = true }
 tempfile = { workspace = true }
+thiserror = { workspace = true }
 # Library prediction. The digestion, modification and prediction logic lives
 # there; this crate owns only the flag surface. Pinned to a revision rather than
 # a branch, and unpublished, so it is a git reference until it reaches crates.io.

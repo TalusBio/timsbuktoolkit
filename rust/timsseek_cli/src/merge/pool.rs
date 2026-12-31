@@ -8,10 +8,6 @@ use std::collections::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{
-    Result,
-    bail,
-};
 use serde::{
     Deserialize,
     Serialize,
@@ -19,6 +15,8 @@ use serde::{
 use timsseek::ml::TargetDecoy;
 use timsseek::ml::qvalues::assign_qval;
 use tracing::warn;
+
+use super::MergeError;
 
 /// The run q-value at which a peptide counts as found in that run.
 pub(super) const RUN_QVALUE: f32 = 0.01;
@@ -135,15 +133,14 @@ pub(super) struct Ranked<'a> {
 impl Pool {
     /// # Errors
     /// If both hold a run of one name: its peptides would count twice.
-    pub fn combine(&mut self, other: Self) -> Result<()> {
+    pub fn combine(&mut self, other: Self) -> Result<(), MergeError> {
         for run in &other.runs {
             if let Some(first) = self.runs.iter().find(|known| known.run_id == run.run_id) {
-                bail!(
-                    "two inputs hold run {:?}: {} and {}",
-                    run.run_id,
-                    first.path.display(),
-                    run.path.display()
-                );
+                return Err(MergeError::DuplicateRun {
+                    run_id: run.run_id.clone(),
+                    first: first.path.clone(),
+                    second: run.path.clone(),
+                });
             }
         }
         self.runs.extend(other.runs);

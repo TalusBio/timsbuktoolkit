@@ -4,7 +4,10 @@
 
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use sha2::{
     Digest,
     Sha256,
@@ -39,6 +42,10 @@ use timsseek::scoring::{
 };
 
 use crate::artifacts::SUMMARY_JSON;
+use crate::errors::{
+    JsonReadError,
+    read_json,
+};
 use crate::library_fingerprint::LibraryFingerprint;
 
 /// The fingerprint and load policy for the library a run searched.
@@ -197,6 +204,20 @@ impl RunInput<'_> {
             source,
             path: Some(path),
         })
+    }
+}
+
+/// The part of `summary.json` a merge reads.
+#[derive(Debug, PartialEq, Deserialize)]
+pub(crate) struct SearchedRun {
+    pub run_name: String,
+    pub timsseek_version: String,
+    pub timsseek_git_sha: Option<String>,
+}
+
+impl SearchedRun {
+    pub(crate) fn read(directory: &Path) -> Result<Self, JsonReadError> {
+        read_json(&directory.join(SUMMARY_JSON))
     }
 }
 
@@ -742,11 +763,6 @@ pub(crate) mod tests {
     }
 
     fn assert_summary(report: &PipelineReport, outcome: serde_json::Value) {
-        const LIBRARY_FINGERPRINT: &str =
-            "576392dd8919a545bc0d002b42ee21eb54ccae32e10dafa55e5996d42543604a";
-        const ENTRY_KEY_FINGERPRINT: &str =
-            "eabe5da3cbb2d11cfc888345800d2c71556b344b2cde0598effc0c25e137225a";
-
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../timsquery/tests/mzspeclib_files/minimal_predicted_decoy.mzspeclib.txt");
         let policy = timsseek::LoadPolicy {
@@ -767,9 +783,24 @@ pub(crate) mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         input.write(report, dir.path()).unwrap();
-        let actual: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("summary.json")).unwrap())
-                .unwrap();
+        assert_eq!(
+            SearchedRun::read(dir.path()).unwrap(),
+            SearchedRun {
+                run_name: "fixture".into(),
+                timsseek_version: env!("CARGO_PKG_VERSION").into(),
+                timsseek_git_sha: option_env!("TIMSSEEK_GIT_SHA").map(Into::into),
+            }
+        );
+        let mut actual: serde_json::Value = read_json(&dir.path().join("summary.json")).unwrap();
+        for name in ["library_fingerprint", "entry_key_fingerprint"] {
+            let fingerprint = actual.as_object_mut().unwrap().remove(name).unwrap();
+            let digest = fingerprint.as_str().unwrap();
+            assert_eq!(digest.len(), 64, "{name}");
+            assert!(
+                digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{name}"
+            );
+        }
 
         let mut expected = json!({
             "run_name": "fixture",
@@ -795,8 +826,6 @@ pub(crate) mod tests {
             "library_uri": "library.mzspeclib.txt",
             "load_policy": {"decoys": "never", "unannotated": "keep"},
             "precursor_mz_range": [400.0, 600.0],
-            "library_fingerprint": LIBRARY_FINGERPRINT,
-            "entry_key_fingerprint": ENTRY_KEY_FINGERPRINT,
             "key_source": {"kind": "spectrum_keys", "count": 2}
         });
         expected

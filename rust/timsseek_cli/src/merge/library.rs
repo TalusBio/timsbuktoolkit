@@ -14,10 +14,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{
-    Context,
-    Result,
-};
 use msspeculator_core::artifact::Config;
 use msspeculator_core::peptide::Peptide;
 use msspeculator_inference::{
@@ -51,6 +47,7 @@ use timsquery::serde::{
 use timsseek::ReferenceLibrary;
 use tracing::warn;
 
+use super::MergeError;
 use super::pool::{
     Ranked,
     Run,
@@ -59,6 +56,7 @@ use crate::build_library::{
     model_limits,
     predict_peptides,
 };
+use crate::errors::CliError;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct LibraryCounts {
@@ -74,11 +72,16 @@ struct Hit {
     experiment_qvalue: f32,
 }
 
-/// By name in the predicted library, `PEPTIDEK/2`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Precursor {
+    sequence: String,
+    charge: u8,
+}
+
 #[derive(Default)]
 struct Passed {
-    targets: BTreeMap<String, Hit>,
-    decoys: BTreeMap<String, Hit>,
+    targets: BTreeMap<Precursor, Hit>,
+    decoys: BTreeMap<Precursor, Hit>,
 }
 
 /// Predict and write the peptides at or below `cut`, if there are any.
@@ -88,8 +91,8 @@ pub(super) fn write(
     cut: f32,
     settings: &ResolvedPrediction,
     runs: &[Run],
-) -> Result<LibraryCounts> {
-    let limits = model_limits(settings).map_err(|error| anyhow::anyhow!("{error}"))?;
+) -> Result<LibraryCounts, CliError> {
+    let limits = model_limits(settings)?;
     let Passed {
         targets,
         mut decoys,
@@ -102,7 +105,7 @@ pub(super) fn write(
         );
         return Ok(LibraryCounts::default());
     }
-    decoys.retain(|name, _| !targets.contains_key(name));
+    decoys.retain(|precursor, _| !targets.contains_key(precursor));
     let groups: Vec<_> = (targets.values().map(|hit| hit.group(GroupMembers::Target)))
         .chain(decoys.values().map(|hit| hit.group(GroupMembers::Decoy)))
         .collect();
@@ -110,9 +113,7 @@ pub(super) fn write(
     if settings.decoys == Decoys::None {
         settings.decoys = Decoys::PseudoReverse;
     }
-    let predicted = predict_peptides(&groups, &settings)
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .library;
+    let predicted = predict_peptides(&groups, &settings)?.library;
     let geometry = predicted.geometry();
 
     let mut facts = vec![
@@ -135,24 +136,31 @@ pub(super) fn write(
         rt_axis: geometry.rt_axis(),
         facts: &facts,
     };
-    let mut writer =
-        LibraryWriter::create(path, &header).with_context(|| path.display().to_string())?;
+    let failed = |source: std::io::Error| MergeError::write(path, source);
+    let mut writer = LibraryWriter::create(path, &header).map_err(failed)?;
     for row in geometry.rows() {
-        let name = geometry.library_id(row).to_string();
+        let peptide = geometry.analyte(row).peptide.known();
+        let precursor = Precursor {
+            sequence: peptide
+                .and_then(|peptide| peptide.sequence())
+                .expect("only peptides are predicted"),
+            charge: geometry.charge(row),
+        };
         let is_decoy = geometry.is_decoy(row);
         let hit = if is_decoy {
-            decoys.get(&name)
+            decoys.get(&precursor)
         } else {
-            Some(&targets[&name])
+            Some(&targets[&precursor])
         };
-        writer.write(&Entry {
+        let entry = Entry {
             predicted: &predicted,
             row,
             is_decoy,
             experiment_qvalue: hit.map(|hit| hit.experiment_qvalue),
-        })?;
+        };
+        writer.write(&entry).map_err(failed)?;
     }
-    writer.finish()?;
+    writer.finish().map_err(failed)?;
     Ok(LibraryCounts {
         targets: targets.len(),
         decoys: geometry.n_rows() - targets.len(),
@@ -198,12 +206,15 @@ fn passed(ranked: &[Ranked<'_>], cut: f32, limits: &Config) -> Passed {
             &mut passed.decoys
         };
         // Ranked by score, so the first of two spellings is the better one.
-        kind.entry(format!("{}/{charge}", peptide.modified_sequence()))
-            .or_insert(Hit {
-                peptide,
-                charge,
-                experiment_qvalue: row.experiment_qvalue,
-            });
+        let precursor = Precursor {
+            sequence: peptide.modified_sequence(),
+            charge,
+        };
+        kind.entry(precursor).or_insert(Hit {
+            peptide,
+            charge,
+            experiment_qvalue: row.experiment_qvalue,
+        });
     }
     if implicit > 0 {
         warn!(

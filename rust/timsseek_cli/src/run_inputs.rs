@@ -106,7 +106,7 @@ fn library_source(
             }
             let Some(fasta) = fasta else {
                 return Err(CliError::Config {
-                    source: format!(
+                    message: format!(
                         "{uri} does not exist, and --build-if-missing has nothing to predict it \
                          from; name a sequence database with --fasta, in the config file or on \
                          the command line"
@@ -131,7 +131,7 @@ fn library_source(
         }
         (None, Some(fasta)) => Ok(LibrarySource::Fasta(fasta)),
         (None, None) => Err(CliError::Config {
-            source: "No library and no sequences provided; either name a library with \
+            message: "No library and no sequences provided; either name a library with \
                      --speclib-uri or name a sequence database to predict one from with --fasta, \
                      in the config file or on the command line"
                 .to_string(),
@@ -150,7 +150,7 @@ fn reject_remote_build(destination: &str) -> Result<(), CliError> {
         return Ok(());
     }
     Err(CliError::Config {
-        source: format!(
+        message: format!(
             "{destination} is a remote URI, and --build-if-missing writes a library through the \
              filesystem. Build it locally with `timsseek build-library`, upload it, and name it \
              with --speclib-uri."
@@ -233,7 +233,7 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
 /// If a given name has other characters than ASCII letters, digits, `-`, `_` and
 /// `.`, if a name cannot be a folder, or if two inputs share one.
 fn name_runs(inputs: &[String]) -> Result<Vec<RawInput>, CliError> {
-    let config_error = |source| CliError::Config { source };
+    let config_error = |message| CliError::Config { message };
     let mut named = Vec::with_capacity(inputs.len());
     let mut seen: HashMap<String, String> = HashMap::with_capacity(inputs.len());
     for input in inputs {
@@ -279,7 +279,7 @@ fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, Cli
         Some(inputs) => name_runs(inputs)?,
         None => {
             return Err(CliError::Config {
-                source: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
+                message: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
             });
         }
     };
@@ -290,7 +290,7 @@ fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, Cli
         Some(output) => expand_local_uri(&output.uri),
         None => {
             return Err(CliError::Config {
-                source: "No output directory specified".to_string(),
+                message: "No output directory specified".to_string(),
             });
         }
     };
