@@ -174,6 +174,10 @@ Mass-shifted decoys (from a library that has none) cannot be predicted. `merge`
 warns when some passed: the next search will underestimate its error rate. A run
 searched without any decoys has no q-values and cannot be merged.
 
+In all results `library_id` is unique within the library, for joining tables. Do not
+parse it: a mass-shifted decoy has the id of its target with `|decoy1` or `|decoy2`
+added, and its shift is in `sequence`.
+
 ## S3 inputs
 
 A search accepts `s3://` URIs anywhere a path is accepted (AWS / MinIO / R2). `.d` can be a directory, `.tar`, or S3 prefix; `.idx` sidecars short-circuit staging.

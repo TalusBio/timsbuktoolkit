@@ -94,7 +94,7 @@ fn non_sequential_ids_survive_the_reader() {
     let TargetTable::Mzpaf { geom, .. } = arena else {
         panic!("mzpaf labels")
     };
-    let ids: Vec<SourceId<'_>> = geom.rows().map(|r| geom.output_id(r)).collect();
+    let ids: Vec<SourceId<'_>> = geom.rows().map(|r| geom.library_id(r)).collect();
     assert_eq!(
         ids,
         vec![SourceId::Numeric(7), SourceId::Numeric(42)],
@@ -198,9 +198,9 @@ fn an_id_comes_back_in_the_shape_it_arrived() {
         panic!("mzpaf labels")
     };
     let row = geom.rows().next().unwrap();
-    assert_eq!(geom.output_id(row), SourceId::Numeric(7));
+    assert_eq!(geom.library_id(row), SourceId::Numeric(7));
     assert_eq!(
-        serde_json::to_string(&geom.output_id(row).to_owned_id()).unwrap(),
+        serde_json::to_string(&geom.library_id(row).to_owned_id()).unwrap(),
         "7",
         "Carafe reads `id` with fastjson and keys results by it: a number must \
          stay a bare number, not become \"7\". Serialized as `OwnedSourceId`, \
@@ -218,9 +218,9 @@ fn an_id_comes_back_in_the_shape_it_arrived() {
         panic!("mzpaf labels")
     };
     let row = geom.rows().next().unwrap();
-    assert_eq!(geom.output_id(row), SourceId::Text("PEPTIDEK2"));
+    assert_eq!(geom.library_id(row), SourceId::Text("PEPTIDEK2"));
     assert_eq!(
-        serde_json::to_string(&geom.output_id(row).to_owned_id()).unwrap(),
+        serde_json::to_string(&geom.library_id(row).to_owned_id()).unwrap(),
         r#""PEPTIDEK2""#
     );
 }

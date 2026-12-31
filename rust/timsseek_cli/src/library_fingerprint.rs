@@ -79,7 +79,7 @@ impl LibraryFingerprint {
                 &mut content,
                 &(
                     key,
-                    FingerprintId::from(geom.output_id(row)),
+                    FingerprintId::from(geom.library_id(row)),
                     FingerprintId::from(geom.decoy_group(row)),
                     group_leader,
                     geom.analyte(row),

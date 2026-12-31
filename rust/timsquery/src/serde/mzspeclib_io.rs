@@ -1422,7 +1422,7 @@ mod tests {
         assert_eq!(geom.n_rows(), 1);
 
         let row = geom.rows().next().expect("one row");
-        assert_eq!(geom.output_id(row).to_string(), "JWH-250-5OH");
+        assert_eq!(geom.library_id(row).to_string(), "JWH-250-5OH");
         assert!(matches!(
             geom.analyte(row).peptide,
             analyte::PropertyRef::Missing
@@ -1660,7 +1660,7 @@ mod tests {
             let count = |library: &TargetColumns<IonAnnot>| {
                 let row = library
                     .rows()
-                    .find(|row| library.output_id(*row).to_string() == id)
+                    .find(|row| library.library_id(*row).to_string() == id)
                     .unwrap();
                 library.frag_labels(row).len()
             };
@@ -1728,7 +1728,7 @@ mod tests {
             geom.decoy_group(rows[9]),
             crate::models::SourceId::Numeric(7)
         );
-        assert_eq!(geom.decoy_group(rows[8]), geom.output_id(rows[8]));
+        assert_eq!(geom.decoy_group(rows[8]), geom.library_id(rows[8]));
     }
 
     /// The two exports disagree on nearly every term, so reading both is what
@@ -1750,7 +1750,10 @@ mod tests {
             None,
             "DIA-NN declares no RT"
         );
-        assert_eq!(diann.output_id(first).to_string(), "AAAAAAAAAAAAAAAASAGGK2");
+        assert_eq!(
+            diann.library_id(first).to_string(),
+            "AAAAAAAAAAAAAAAASAGGK2"
+        );
 
         // Spectronaut writes `MS:1003208|experimental precursor monoisotopic
         // m/z`, which mzannotate routes to the isolation window rather than to
@@ -1803,8 +1806,8 @@ mod tests {
         assert_eq!(plain.n_rows(), gzipped.n_rows());
         for (a, b) in plain.rows().zip(gzipped.rows()) {
             assert_eq!(
-                plain.output_id(a).to_string(),
-                gzipped.output_id(b).to_string()
+                plain.library_id(a).to_string(),
+                gzipped.library_id(b).to_string()
             );
             assert_eq!(plain.precursor_mz(a), gzipped.precursor_mz(b));
             assert_eq!(plain.charge(a), gzipped.charge(b));
@@ -1865,7 +1868,7 @@ mod tests {
         assert_eq!(geom.n_rows(), 3);
         let row = |name: &str| {
             geom.rows()
-                .find(|r| geom.output_id(*r).to_string() == name)
+                .find(|r| geom.library_id(*r).to_string() == name)
                 .expect("fixture names every entry")
         };
         assert_eq!(geom.frag_labels(row("PEPTIDEK/2")).len(), 2, "predicted");
@@ -2028,12 +2031,12 @@ mod tests {
                 geom.frag_labels(row).len(),
                 4,
                 "{} carries the four peaks it declares",
-                geom.output_id(row),
+                geom.library_id(row),
             );
         }
 
         let first = geom.rows().next().unwrap();
-        assert_eq!(geom.output_id(first).to_string(), "VLSAAKPEDR/2");
+        assert_eq!(geom.library_id(first).to_string(), "VLSAAKPEDR/2");
         assert_eq!(geom.charge(first), 2);
         assert!((geom.precursor_mz(first) - 543.301_11).abs() < 1e-4);
         assert!(
@@ -2219,7 +2222,9 @@ mod tests {
         };
         assert_eq!(frag_intens.as_ref().unwrap().len(), geom.n_fragments());
         (
-            geom.rows().map(|r| geom.output_id(r).to_string()).collect(),
+            geom.rows()
+                .map(|r| geom.library_id(r).to_string())
+                .collect(),
             geom,
         )
     }
@@ -2344,7 +2349,7 @@ mod tests {
             let mono = crate::traits::Target::mono_precursor_mz(&query);
             if crate::models::precursor_in_fragmented_range(range, mono) {
                 scored += 1;
-                let id = all.output_id(query.row()).to_string();
+                let id = all.library_id(query.row()).to_string();
                 assert!(
                     kept.contains(&id),
                     "{id} scored at {mono} but dropped at load"

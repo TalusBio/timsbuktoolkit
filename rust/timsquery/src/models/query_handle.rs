@@ -1,11 +1,17 @@
+use std::fmt::Write;
 use std::marker::PhantomData;
+use std::num::NonZeroU8;
 use std::ops::Deref;
 
-use crate::models::TargetColumns;
+use crate::chemistry::analyte::DECOY_TAG;
 use crate::models::capabilities::IsotopeStrategy;
 use crate::models::target_columns::{
     FlatIdx,
     RowIdx,
+};
+use crate::models::{
+    OutputId,
+    TargetColumns,
 };
 use crate::traits::{
     DecoyShift,
@@ -65,6 +71,36 @@ impl<Lib: Deref<Target = TargetColumns<L>>, L: KeyLike + DecoyShift> Query<Lib, 
         self.geom().caps.decoys.variant_shift(self.variant())
     }
 
+    /// Overwrite `buffer` with what is scored, and return it. A derived decoy
+    /// has no sequence of its own, so it is its parent's with the mass added at
+    /// an unknown position, in ProForma:
+    ///
+    /// ```text
+    /// PEPTIDEK  ->  [-14.01565|INFO:decoy]?PEPTIDEK
+    /// ```
+    ///
+    /// `None` when the entry has no peptide, or one with unresolved modifications.
+    pub fn sequence_into<'b>(&self, buffer: &'b mut String) -> Option<&'b str> {
+        let peptide = self.geom().analyte(self.row()).peptide.known()?;
+        buffer.clear();
+        if self.variant != 0 {
+            write!(buffer, "[{:+.5}|{DECOY_TAG}]?", self.variant_shift())
+                .expect("a String takes any text");
+        }
+        peptide.write_sequence(buffer).ok()?;
+        Some(buffer)
+    }
+
+    /// The name the library displays for the entry this is, or is derived from.
+    pub fn entry_name(&self) -> Option<&str> {
+        self.geom().entry_name(self.row())
+    }
+
+    /// The slot this handle was built from.
+    pub fn slot(&self) -> FlatIdx {
+        self.geom().flat_for(self.row, self.variant)
+    }
+
     /// Number of precursor isotopes this item will be scored with, from the
     /// library's isotope strategy.
     fn n_isotopes(&self) -> u8 {
@@ -83,12 +119,12 @@ impl<Lib: Deref<Target = TargetColumns<L>>, L: KeyLike + DecoyShift> Query<Lib, 
 impl<Lib: Deref<Target = TargetColumns<L>>, L: KeyLike + DecoyShift> Target for Query<Lib, L> {
     type Label = L;
 
-    fn source_id(&self) -> Option<crate::models::SourceId<'_>> {
-        self.geom().source_id(self.row())
-    }
-
-    fn output_id(&self) -> crate::models::SourceId<'_> {
-        self.geom().output_id(self.row())
+    fn output_id(&self) -> OutputId<'_> {
+        let id = self.geom().library_id(self.row());
+        match NonZeroU8::new(self.variant) {
+            None => OutputId::Entry(id),
+            Some(decoy) => OutputId::Derived { parent: id, decoy },
+        }
     }
 
     fn mono_precursor_mz(&self) -> f64 {
@@ -197,7 +233,7 @@ mod tests {
     fn target_variant_is_unshifted() {
         let lib = one_target_lib();
         let q = Query::new(&lib, lib.flat_for(first_row(&lib), 0));
-        assert_eq!(q.output_id(), SourceId::Numeric(0));
+        assert_eq!(q.output_id(), OutputId::Entry(SourceId::Numeric(0)));
         assert!((q.mono_precursor_mz() - 654.855).abs() < 1e-9);
         let frags: Vec<_> = q.iter_fragments_refs().collect();
         assert!((frags[1].1 - 896.5).abs() < 1e-9);
@@ -214,6 +250,26 @@ mod tests {
         assert!((frags[0].1 - 200.0).abs() < 1e-9);
         // y8 ordinal 8, charge 1 -> +offset/1
         assert!((frags[1].1 - (896.5 + DECOY_CH2_OFFSET_DA / 1.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_derived_decoy_names_its_parent_and_its_shift() {
+        let lib = one_target_lib();
+        let mut sequence = String::new();
+        let named: Vec<_> = lib
+            .flats()
+            .map(|slot| {
+                let query = lib.item_at(slot);
+                let sequence = query.sequence_into(&mut sequence).unwrap().to_owned();
+                (query.output_id().to_string(), sequence)
+            })
+            .collect();
+        let expected = [
+            ("0", "PEPTIDEK"),
+            ("0|decoy1", "[+14.01565|INFO:decoy]?PEPTIDEK"),
+            ("0|decoy2", "[-14.01565|INFO:decoy]?PEPTIDEK"),
+        ];
+        assert_eq!(named, expected.map(|(id, name)| (id.into(), name.into())));
     }
 
     /// Every slot `MASS_SHIFT_VARIANTS` mints must land somewhere `variant_shift`

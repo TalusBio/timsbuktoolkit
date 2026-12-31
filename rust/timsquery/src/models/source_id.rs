@@ -15,6 +15,9 @@
 //! its digits -- because a search result is read by column type, not by the
 //! shape of one value.
 
+use std::fmt::Write;
+use std::num::NonZeroU8;
+
 use serde::{
     Deserialize,
     Serialize,
@@ -51,6 +54,54 @@ impl std::fmt::Display for SourceId<'_> {
     }
 }
 
+/// The id a result carries. It is unique among what a library scores and names
+/// it; nothing parses it.
+///
+/// ```
+/// use std::num::NonZeroU8;
+/// use timsquery::models::{OutputId, SourceId};
+///
+/// let entry = SourceId::Text("AAAK2");
+/// let decoy = OutputId::Derived { parent: entry, decoy: NonZeroU8::MIN };
+/// assert_eq!(OutputId::Entry(entry).to_string(), "AAAK2");
+/// assert_eq!(decoy.to_string(), "AAAK2|decoy1");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OutputId<'a> {
+    /// An entry of the library, by its own id.
+    Entry(SourceId<'a>),
+    /// A decoy derived from an entry; `decoy` counts that entry's from 1.
+    Derived {
+        parent: SourceId<'a>,
+        decoy: NonZeroU8,
+    },
+}
+
+/// What sets a derived decoy's id apart from its parent's.
+const DERIVED_MARK: &str = "|decoy";
+
+impl OutputId<'_> {
+    /// An entry's id keeps its shape; a derived decoy's is text.
+    pub fn to_owned_id(self) -> OwnedSourceId {
+        match self {
+            Self::Entry(id) => id.to_owned_id(),
+            Self::Derived {
+                parent: _,
+                decoy: _,
+            } => OwnedSourceId::Text(self.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for OutputId<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entry(id) => id.fmt(f),
+            Self::Derived { parent, decoy } => write!(f, "{parent}{DERIVED_MARK}{decoy}"),
+        }
+    }
+}
+
 /// [`SourceId`] detached from the arena, for result structs that outlive the
 /// borrow.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -71,11 +122,18 @@ impl OwnedSourceId {
     /// Overwrite in place, reusing the existing `String` capacity when both
     /// sides are text. `OwnedTarget::reset_from` runs per query on the scoring hot
     /// path, so a fresh allocation there is a per-query cost.
-    pub fn set_from(&mut self, src: SourceId<'_>) {
+    pub fn set_from(&mut self, src: OutputId<'_>) {
         match (&mut *self, src) {
-            (Self::Text(dst), SourceId::Text(s)) => {
+            (
+                Self::Text(dst),
+                OutputId::Entry(SourceId::Text(_))
+                | OutputId::Derived {
+                    parent: _,
+                    decoy: _,
+                },
+            ) => {
                 dst.clear();
-                dst.push_str(s);
+                write!(dst, "{src}").expect("a String takes any text");
             }
             (_, other) => *self = other.to_owned_id(),
         }
@@ -112,7 +170,7 @@ impl OwnedSourceId {
     /// Deliberately not `Default`, and deliberately not `Numeric(0)`: every
     /// `u64` is a valid id, so a numeric placeholder that leaked into a result
     /// would look exactly like a row keyed on 0 -- the same reason
-    /// `RowIdx::default()` is `u32::MAX` rather than 0. An empty id is visibly
+    /// `FlatIdx::default()` is `u32::MAX` rather than 0. An empty id is visibly
     /// unset.
     pub fn placeholder() -> Self {
         Self::Text(String::new())
@@ -154,6 +212,11 @@ pub enum SourceIdError {
     /// Callers key results by this id, so a repeat makes one row unreachable.
     #[error("duplicate source id {id}; ids must be unique per row")]
     Duplicate { id: String },
+    #[error(
+        "source id {id} is what a decoy derived from another entry would be called; rename it, or \
+         search the library without deriving decoys"
+    )]
+    NamesDerivedDecoy { id: String },
     #[error("source id blob exceeds u32 offset range")]
     BlobTooLarge,
     /// A library names its rows one way or the other. Storing both shapes
@@ -274,6 +337,24 @@ impl SourceIds {
     /// column, reported in output, and no longer tied to where the row sits.
     pub fn minted(n_rows: usize) -> Self {
         Self::Numeric((0..n_rows as u64).collect())
+    }
+
+    /// Refuse ids that end like a derived decoy's, for a library that derives
+    /// decoys.
+    pub(super) fn leave_room_for_decoys(&self) -> Result<(), SourceIdError> {
+        let Self::Text { blob: _, offsets } = self else {
+            return Ok(());
+        };
+        for row in 0..offsets.len() - 1 {
+            let Some(SourceId::Text(id)) = self.get(row) else {
+                unreachable!("a text column holds text");
+            };
+            let number = id.rsplit_once(DERIVED_MARK).map(|(_, number)| number);
+            if number.is_some_and(|number| number.parse::<NonZeroU8>().is_ok()) {
+                return Err(SourceIdError::NamesDerivedDecoy { id: id.to_string() });
+            }
+        }
+        Ok(())
     }
 
     pub fn get(&self, row: usize) -> Option<SourceId<'_>> {

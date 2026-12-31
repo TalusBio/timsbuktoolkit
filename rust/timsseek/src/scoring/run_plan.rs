@@ -290,9 +290,9 @@ impl<'a> RunPlan<'a> {
             out.push(&scores.nonlinear_feature_array());
             out.push(&derived.nonlinear_feature_array());
         }
-        let row = candidate.scoring.identity.row;
+        let geometry = self.library.geometry();
         self.library.scoring_plan().project(
-            || self.library.geometry().analyte(row),
+            || geometry.analyte(geometry.row_of(candidate.scoring.identity.slot)),
             |values| out.push(values),
         );
     }

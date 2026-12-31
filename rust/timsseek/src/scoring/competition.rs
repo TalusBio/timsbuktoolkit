@@ -7,6 +7,7 @@
 //! targets. Callers that record outcomes (the precursor trace) receive them
 //! as [`CompetitionEvents`] from the same pass that selects the winners.
 
+use timsquery::traits::Target;
 use tracing::{
     debug,
     info,
@@ -126,7 +127,7 @@ fn preview(rows: &[ScoredCandidate], library: &ReferenceLibrary) -> Vec<String> 
         .map(|row| {
             format!(
                 "{} {} {} {}",
-                library.geometry().output_id(row.scoring.identity.row),
+                library.item_at(row.scoring.identity.slot).output_id(),
                 row.scoring.identity.precursor_charge,
                 row.scoring.identity.precursor_mz,
                 row.scoring.primary.main_score
@@ -145,15 +146,14 @@ fn dedup_by_sequence(
     let chemistry_cmp = |a: &ScoredCandidate, b: &ScoredCandidate| {
         let a = &a.scoring.identity;
         let b = &b.scoring.identity;
-        let pa = library
-            .geometry()
-            .analyte(a.row)
+        let geometry = library.geometry();
+        let pa = geometry
+            .analyte(geometry.row_of(a.slot))
             .peptide
             .known()
             .filter(|p| p.modifications.known().is_some());
-        let pb = library
-            .geometry()
-            .analyte(b.row)
+        let pb = geometry
+            .analyte(geometry.row_of(b.slot))
             .peptide
             .known()
             .filter(|p| p.modifications.known().is_some());
@@ -174,7 +174,7 @@ fn dedup_by_sequence(
             }),
             (Some(_), None) => std::cmp::Ordering::Less,
             (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => a.row.cmp(&b.row),
+            (None, None) => geometry.row_of(a.slot).cmp(&geometry.row_of(b.slot)),
         }
     };
     // Sort by the entire duplicate key before ranking survivors. Otherwise a
@@ -210,10 +210,11 @@ fn dedup_by_sequence(
             )
             .then_with(|| {
                 let geom = library.geometry();
-                geom.output_id(a.scoring.identity.row)
-                    .cmp(&geom.output_id(b.scoring.identity.row))
+                let id =
+                    |row: &ScoredCandidate| geom.library_id(geom.row_of(row.scoring.identity.slot));
+                id(a).cmp(&id(b))
             })
-            .then(a.scoring.identity.row.cmp(&b.scoring.identity.row))
+            .then(a.scoring.identity.slot.cmp(&b.scoring.identity.slot))
     });
     rows.dedup_by(|later, kept| {
         let duplicate = key_cmp(later, kept).is_eq();
@@ -287,8 +288,8 @@ mod tests {
         static SEQUENCES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// One arena row per registered candidate, in registration order, with
-    /// minted ids (the row position).
+    /// One slot per registered candidate, in registration order, with minted
+    /// ids (the row position).
     fn fixture_library() -> ReferenceLibrary {
         use timsquery::models::{
             Row,
@@ -313,16 +314,17 @@ mod tests {
             sequences.len()
         });
         ReferenceLibrary::try_from(TargetTable::Mzpaf {
-            geom: builder.seal(Default::default()).unwrap(),
+            geom: builder.seal(crate::DecoyPolicy::Never).unwrap(),
             frag_intens: Some(vec![1.0; n]),
         })
         .unwrap()
     }
 
-    /// The sequence a candidate was registered with, through its row's id.
+    /// The sequence a candidate was registered with, through its id.
     fn sequence(library: &ReferenceLibrary, row: &ScoredCandidate) -> String {
+        let geometry = library.geometry();
         let timsquery::models::SourceId::Numeric(position) =
-            library.geometry().output_id(row.scoring.identity.row)
+            geometry.library_id(geometry.row_of(row.scoring.identity.slot))
         else {
             panic!("fixture ids are minted");
         };
@@ -351,7 +353,7 @@ mod tests {
             sequences.push(seq.to_owned());
             sequences.len() - 1
         });
-        scoring.identity.row = test_handles::row(u32::try_from(position).unwrap());
+        scoring.identity.slot = test_handles::slot(u32::try_from(position).unwrap());
         scoring.identity.is_target = is_target;
         scoring.identity.group = test_handles::group(group);
         // All fixtures tie on score so the (seq, score, is_target) tiebreak arm

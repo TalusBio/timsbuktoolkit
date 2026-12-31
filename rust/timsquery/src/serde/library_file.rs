@@ -574,7 +574,9 @@ mod tests {
     fn arena_ids(path: &Path) -> Vec<String> {
         // Both arms read the same way; the label type is what differs.
         fn ids<L: crate::KeyLike>(geom: &crate::models::TargetColumns<L>) -> Vec<String> {
-            geom.rows().map(|r| geom.output_id(r).to_string()).collect()
+            geom.rows()
+                .map(|r| geom.library_id(r).to_string())
+                .collect()
         }
         match super::read_targets(path).expect("fixture loads") {
             super::TargetTable::Mzpaf { geom, .. } => ids(&geom),
@@ -876,7 +878,10 @@ mod tests {
         else {
             panic!("ion-annotated");
         };
-        let ids: Vec<String> = geom.rows().map(|r| geom.output_id(r).to_string()).collect();
+        let ids: Vec<String> = geom
+            .rows()
+            .map(|r| geom.library_id(r).to_string())
+            .collect();
         assert_eq!(ids, ["1"]);
         assert_eq!(geom.scope().rows_dropped, 1);
     }

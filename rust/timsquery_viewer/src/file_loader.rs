@@ -187,6 +187,16 @@ const BASE_LABELS: [&str; 8] = [
     "Fragments",
 ];
 
+/// What the table shows and filters by: a name for every kind of analyte.
+fn sequence_or_formula(query: &RefQuery<'_>) -> String {
+    let mut sequence = String::new();
+    if query.geom().sequence_into(&mut sequence).is_some() {
+        return sequence;
+    }
+    let formula = query.analyte().formula.known();
+    formula.and_then(|f| f.notation()).unwrap_or_default()
+}
+
 impl ElutionGroupData {
     pub fn new(inner: ReferenceLibrary) -> Self {
         Self { inner }
@@ -245,18 +255,8 @@ impl ElutionGroupData {
         use std::fmt::Write;
         buffer.clear();
         let q = self.item_at(idx);
-        let analyte = self.inner.geometry().analyte(q.handles().row);
-        let sequence = analyte
-            .peptide
-            .known()
-            .and_then(|p| p.sequence())
-            .or_else(|| analyte.formula.known().and_then(|f| f.notation()))
-            .unwrap_or_default();
-        let name = self
-            .inner
-            .geometry()
-            .entry_name(q.handles().row)
-            .unwrap_or_default();
+        let sequence = sequence_or_formula(&q);
+        let name = q.geom().entry_name().unwrap_or_default();
         let _ = write!(
             buffer,
             "{}|{}|{}|{}",
@@ -368,13 +368,7 @@ impl ElutionGroupData {
     ) {
         let q = self.item_at(idx);
         let is_selected = Some(idx) == *selected_index;
-        let analyte = self.inner.geometry().analyte(q.handles().row);
-        let sequence = analyte
-            .peptide
-            .known()
-            .and_then(|p| p.sequence())
-            .or_else(|| analyte.formula.known().and_then(|f| f.notation()))
-            .unwrap_or_default();
+        let sequence = sequence_or_formula(&q);
 
         let mut clicked = false;
         let mut add_col = |ui: &mut egui::Ui, text: &str| {
@@ -399,7 +393,7 @@ impl ElutionGroupData {
 
         table_row.col(|ui| {
             let mut label = q.output_id().to_string();
-            if let Some(name) = self.inner.geometry().entry_name(q.handles().row)
+            if let Some(name) = q.geom().entry_name()
                 && name != label
             {
                 label.push_str(" | ");

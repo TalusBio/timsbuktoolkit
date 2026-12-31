@@ -220,6 +220,10 @@ impl ColSink {
         }
     }
 
+    pub fn display(&mut self, name: &str, value: impl std::fmt::Display) {
+        self.str(name, &value.to_string());
+    }
+
     /// Expand a fixed-size `[f32; N]` into `{prefix}_0 .. {prefix}_{N-1}`
     /// nullable columns (matching the pre-block array-column layout).
     pub fn f32_array<const N: usize>(&mut self, prefix: &str, arr: &[f32; N]) {

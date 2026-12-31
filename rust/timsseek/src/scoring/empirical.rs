@@ -22,9 +22,9 @@ use timsquery::ion::{
 };
 use timsquery::models::tolerance::MzTolerance;
 use timsquery::models::{
+    OutputId,
     RowIdx,
     RtCoordinate,
-    SourceId,
 };
 use timsquery::serde::LibraryPeak;
 use timsquery::utils::constants::PROTON_MASS;
@@ -127,7 +127,8 @@ impl<I: ScorerQueriable> Scorer<I> {
         let longest = confident
             .iter()
             .filter_map(|row| {
-                let peptide = library.geometry().analyte(row.scoring.identity.row).peptide;
+                let query = library.item_at(row.scoring.identity.slot);
+                let peptide = query.analyte().peptide;
                 peptide.known().map(|peptide| peptide.residues.len())
             })
             .max()
@@ -141,15 +142,14 @@ impl<I: ScorerQueriable> Scorer<I> {
                     ..Default::default()
                 };
                 for row in rows {
-                    let at = row.apex.expect("main scoring located the apex");
-                    let query = library.item_at(at.flat);
+                    let query = library.item_at(row.scoring.identity.slot);
                     let Some(peptide) = masses.of_query(&query) else {
                         measured.unusable_masses += 1;
                         continue;
                     };
                     let mobility_ook0 = row.obs_mobility();
                     let apex = Apex {
-                        cycle: at.cycle,
+                        cycle: row.apex_cycle.expect("main scoring located the apex"),
                         mobility: bounds.refined_mobility(mobility_ook0),
                     };
                     let Some(fragments) =
@@ -160,7 +160,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                     };
                     let observed = ObservedRTSeconds(row.scoring.rt.obs_rt_seconds);
                     measured.spectra.push(EmpiricalSpectrum {
-                        row: row.scoring.identity.row,
+                        row: query.geom().row(),
                         precursor_mz: peptide.precursor_mz(query.precursor_charge()),
                         library_rt: bounds.library_rt_at(observed).expect("checked for a curve"),
                         mobility_ook0,
@@ -243,7 +243,7 @@ struct PeptideIons<'a> {
 impl Target for PeptideIons<'_> {
     type Label = IonAnnot;
 
-    fn output_id(&self) -> SourceId<'_> {
+    fn output_id(&self) -> OutputId<'_> {
         self.query.output_id()
     }
 

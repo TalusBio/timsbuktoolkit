@@ -177,7 +177,7 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// peak-bucket layouts produce identical features but different vec orderings).
 /// Without a stable sort here, the seeded shuffle sees different inputs across
 /// runs -> different fold assignment -> different q-values -> drifting target
-/// counts across equivalent configs. `(output_id, precursor_charge)` is a
+/// counts across equivalent configs. `(library_id, precursor_charge)` is a
 /// non-FP composite key unique after target-decoy competition (seal rejects
 /// duplicate ids, competition keeps one row per group and charge). Source
 /// identity, unlike arena row, is stable across persisted and in-memory
@@ -198,10 +198,14 @@ pub(crate) fn canonicalize_and_shuffle(
 ) {
     let geom = library.geometry();
     data.sort_unstable_by(|a, b| {
-        let a = &a.scoring.identity;
-        let b = &b.scoring.identity;
-        (geom.output_id(a.row), a.precursor_charge)
-            .cmp(&(geom.output_id(b.row), b.precursor_charge))
+        let key = |candidate: &ScoredCandidate| {
+            let identity = &candidate.scoring.identity;
+            (
+                geom.library_id(geom.row_of(identity.slot)),
+                identity.precursor_charge,
+            )
+        };
+        key(a).cmp(&key(b))
     });
 
     use rand::SeedableRng;
@@ -911,12 +915,13 @@ mod feature_tests {
     };
     use std::sync::Arc;
     use timsquery::models::test_handles;
+    use timsquery::traits::Target;
 
     /// A test row's source id: `library()` mints ids equal to row positions.
     fn id_of(candidate: &ScoredCandidate) -> timsquery::models::OwnedSourceId {
         library()
-            .geometry()
-            .output_id(candidate.scoring.identity.row)
+            .item_at(candidate.scoring.identity.slot)
+            .output_id()
             .to_owned_id()
     }
 
@@ -937,7 +942,7 @@ mod feature_tests {
     /// library context supplying supported structure, the sequence lane reads its counts.
     fn sample_competed_candidate() -> ScoredCandidate {
         let mut s = ScoringFields::sample_default();
-        s.identity.row = test_handles::row(0);
+        s.identity.slot = test_handles::slot(0);
         ScoredCandidate::new(s)
     }
 
@@ -1128,7 +1133,7 @@ mod feature_tests {
         (0..n)
             .map(|i| {
                 let mut c = sample_competed_candidate();
-                c.scoring.identity.row = test_handles::row(i);
+                c.scoring.identity.slot = test_handles::slot(i);
                 let is_target = i % 2 == 0;
                 c.scoring.identity.is_target = is_target;
                 let base: u8 = if is_target { 20 } else { 8 };
@@ -1380,7 +1385,7 @@ mod feature_tests {
             .rows()
             .map(|row| {
                 let mut c = sample_competed_candidate();
-                c.scoring.identity.row = row;
+                c.scoring.identity.slot = geom.flat_for(row, 0);
                 c.scoring.identity.precursor_charge = geom.charge(row);
                 c
             })
@@ -1388,7 +1393,8 @@ mod feature_tests {
         rows.reverse();
         let owned_key = |c: &ScoredCandidate| {
             (
-                geom.output_id(c.scoring.identity.row).to_owned_id(),
+                geom.library_id(geom.row_of(c.scoring.identity.slot))
+                    .to_owned_id(),
                 c.scoring.identity.precursor_charge,
             )
         };
@@ -1827,7 +1833,7 @@ mod feature_tests {
         (0..n)
             .map(|i| {
                 let mut c = sample_competed_candidate();
-                c.scoring.identity.row = test_handles::row(i);
+                c.scoring.identity.slot = test_handles::slot(i);
                 c.scoring.identity.is_target = i % 2 == 0;
                 c
             })

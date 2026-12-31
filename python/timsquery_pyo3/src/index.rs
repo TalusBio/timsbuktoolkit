@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use timscentroid::rt_mapping::RTIndex;
+use timsquery::traits::Target;
 use timsquery::traits::queriable_data::QueriableData;
 use timsquery::{
     ChromatogramCollector,
@@ -153,7 +154,7 @@ impl PyTimsIndex {
         result.collector = ChromatogramCollector::new(&query, ref_rt)
             .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{:?}", e)))?;
 
-        result.source_id.set_from(target.id());
+        result.source_id.set_from(target.output_id());
         self.handle
             .add_query(&mut result.collector, &tol.peak_tolerance());
 

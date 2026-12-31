@@ -10,6 +10,7 @@ use timsquery::{
     MzMobilityStatsCollector,
     QueriableData,
     SpectralCollector,
+    Target,
     TupleRange,
 };
 use timsseek::ExpectedIntensities;
@@ -300,20 +301,23 @@ impl ComputedState {
     ) -> Result<ChromatogramOutput, ViewerError> {
         index.add_query(collector, &tolerance.peak_tolerance());
 
-        let mut output =
-            ChromatogramOutput::try_new(collector, index.ms1_cycle_mapping(), elution_group.id())
-                .map_err(|e| {
-                let msg = match e {
-                    timsquery::errors::DataProcessingError::ExpectedNonEmptyData => {
-                        "No data found with the current tolerances. \
+        let mut output = ChromatogramOutput::try_new(
+            collector,
+            index.ms1_cycle_mapping(),
+            elution_group.output_id(),
+        )
+        .map_err(|e| {
+            let msg = match e {
+                timsquery::errors::DataProcessingError::ExpectedNonEmptyData => {
+                    "No data found with the current tolerances. \
                          Try widening the mass or mobility tolerance, \
                          or removing the retention time restriction."
-                            .to_string()
-                    }
-                    other => format!("Failed to generate chromatogram output: {:?}", other),
-                };
-                ViewerError::General(msg)
-            })?;
+                        .to_string()
+                }
+                other => format!("Failed to generate chromatogram output: {:?}", other),
+            };
+            ViewerError::General(msg)
+        })?;
 
         apply_smoothing_chromatogram(&mut output, smoothing);
 

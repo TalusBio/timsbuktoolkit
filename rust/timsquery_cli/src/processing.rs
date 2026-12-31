@@ -56,7 +56,7 @@ pub struct SpectrumOutput {
 impl SpectrumOutput {
     fn new<T: KeyLike + Display>(
         agg: &SpectralCollector<T, f32>,
-        source_id: timsquery::models::SourceId<'_>,
+        id: timsquery::models::OutputId<'_>,
     ) -> Self {
         let (fragment_mzs, fragment_intensities) = agg
             .iter_fragments()
@@ -69,7 +69,7 @@ impl SpectrumOutput {
             .unzip();
 
         SpectrumOutput {
-            id: source_id.to_owned_id(),
+            id: id.to_owned_id(),
             mobility_ook0: agg.mobility.expected(),
             rt_seconds: agg.rt.center().map_or(f32::NAN, |r| r.0),
             precursor_mz: agg.precursor_mono_mz,

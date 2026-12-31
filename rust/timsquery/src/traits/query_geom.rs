@@ -1,3 +1,4 @@
+use crate::models::OutputId;
 use crate::models::target::OwnedTarget;
 use crate::traits::KeyLike;
 
@@ -6,16 +7,8 @@ use crate::traits::KeyLike;
 pub trait Target {
     type Label: KeyLike;
 
-    /// What the source file called this row, when it said. `None` for formats
-    /// that carry no id.
-    fn source_id(&self) -> Option<crate::models::SourceId<'_>> {
-        None
-    }
-
-    /// The id a result carries; always present, since callers key results by
-    /// it. Not defaulted: a default would need a position accessor on this
-    /// trait, and the position belongs to whoever stores the row.
-    fn output_id(&self) -> crate::models::SourceId<'_>;
+    /// The id a result carries, since callers key results by it.
+    fn output_id(&self) -> OutputId<'_>;
     fn mono_precursor_mz(&self) -> f64;
     fn precursor_charge(&self) -> u8;
     fn rt(&self) -> Option<crate::models::RtCoordinate<'_>>;
@@ -34,12 +27,8 @@ pub trait Target {
 impl<T: KeyLike> Target for OwnedTarget<T> {
     type Label = T;
 
-    fn source_id(&self) -> Option<crate::models::SourceId<'_>> {
-        Some(self.id())
-    }
-
-    fn output_id(&self) -> crate::models::SourceId<'_> {
-        self.id()
+    fn output_id(&self) -> OutputId<'_> {
+        OutputId::Entry(self.id())
     }
 
     fn mono_precursor_mz(&self) -> f64 {

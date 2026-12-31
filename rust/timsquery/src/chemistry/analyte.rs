@@ -379,7 +379,7 @@ impl PeptideRef<'_> {
     }
 }
 
-/// The ProForma tag on a mass-shifted decoy's name in a result table.
+/// The ProForma tag in a mass-shifted decoy's sequence.
 pub const DECOY_TAG: &str = "INFO:decoy";
 
 /// Whether `sequence` names a mass-shifted decoy, which is no peptide.

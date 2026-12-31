@@ -96,7 +96,7 @@ struct Measured<'a> {
 
 impl LibraryEntry for Measured<'_> {
     fn name(&self) -> SourceId<'_> {
-        self.library.geometry().output_id(self.spectrum.row)
+        self.library.geometry().library_id(self.spectrum.row)
     }
 
     fn peptide(&self) -> PeptideRef<'_> {
@@ -263,7 +263,7 @@ MS:1003270|proforma peptidoform ion notation=PEPTM[UNIMOD:35]IDEK/2
         let row = entry.rows().next().unwrap();
         assert_eq!(entry.rt_axis(), geometry.rt_axis());
         assert_eq!(entry.library_rt(row), Some(LibraryRT(-3.25)));
-        assert_eq!(entry.output_id(row).to_string(), "first");
+        assert_eq!(entry.library_id(row).to_string(), "first");
         assert_eq!(
             entry.analyte(row).peptide.known().unwrap().sequence(),
             Some("PEPTM[UNIMOD:35]IDEK".to_string())

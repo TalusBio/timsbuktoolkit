@@ -60,6 +60,12 @@ What the source file called a precursor -- the JSON target payload's `id`,
 mzSpecLib's `<Spectrum=N>` key, DIA-NN's `transition_group_id`. Opaque: carried
 through and echoed back, never used to address anything.
 
+**Output id** (`library_id` in the results):
+What a scored slot is called in the output. A library entry keeps its source id;
+a derived decoy is its parent's with a number, `PEPTIDEK2|decoy1`. Unique within
+a library, so results can be joined on it, and opaque: nothing parses it. What
+was scored is in `sequence`.
+
 Every row has one. A format that names nothing gets ids minted at load, so a
 result is never keyed by where its row happened to land.
 _Avoid_: id, library id, output id

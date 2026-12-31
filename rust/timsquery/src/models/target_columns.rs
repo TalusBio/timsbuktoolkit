@@ -94,17 +94,16 @@ mod index {
         }
     }
 
-    /// `u32::MAX`, not 0, because 0 is a valid row in every non-empty arena: a
-    /// placeholder that leaked would read row 0 and look right, where `u32::MAX`
+    /// `u32::MAX`, not 0, because 0 is a valid slot in every non-empty arena: a
+    /// placeholder that leaked would read slot 0 and look right, where `u32::MAX`
     /// panics on access. A defaulted group likewise competes with the other
     /// placeholders and with nothing real, rather than folding into the arena's
     /// first group.
     ///
     /// These exist for exactly one caller: `Identity::sample_default()`, which
     /// `#[derive(ScoreBlock)]` deliberately leaves un-gated so other crates'
-    /// tests can build a fixture. Nothing in production defaults a handle. There
-    /// is no `Default for FlatIdx` because nothing ever wanted one.
-    impl Default for RowIdx {
+    /// tests can build a fixture. Nothing in production defaults a handle.
+    impl Default for FlatIdx {
         fn default() -> Self {
             Self(u32::MAX)
         }
@@ -127,12 +126,12 @@ mod index {
 #[cfg(feature = "test-support")]
 pub mod test_handles {
     use super::index::{
+        FlatIdx,
         GroupCode,
-        RowIdx,
     };
 
-    pub fn row(i: u32) -> RowIdx {
-        RowIdx::new(i)
+    pub fn slot(i: u32) -> FlatIdx {
+        FlatIdx::new(i)
     }
 
     pub fn group(i: u32) -> GroupCode {
@@ -252,8 +251,7 @@ pub struct TargetColumns<L: KeyLike> {
     /// NaN without one: half the size of an `Option`. Read it through
     /// [`Self::mobility`].
     pub(crate) mobility: Vec<f32>,
-    /// Empty when no row has one, else NaN on a row without. Read it through
-    /// [`Self::experiment_qvalue`].
+    /// NaN without one. Read it through [`Self::experiment_qvalue`].
     pub(crate) experiment_qvalues: Vec<f32>,
     // per-row decoy flag (len = n_rows)
     pub(crate) is_decoy: Vec<bool>,
@@ -271,7 +269,7 @@ pub struct TargetColumns<L: KeyLike> {
     /// the same library. See [`Self::entry_key`].
     entry_keys: EntryKeys,
     /// The competition groups the input declared: a code per row, plus one
-    /// label per declared group. Ungrouped rows use their row code and output id.
+    /// label per declared group. Ungrouped rows use their row code and library id.
     ///
     /// `None` when every group is a singleton. A row then competes only with
     /// its own decoy variants, so both code and label are derived from the row.
@@ -480,13 +478,8 @@ impl<L: KeyLike> TargetColumns<L> {
                 .and_then(crate::models::target::measured_mobility)
                 .unwrap_or(f32::NAN),
         );
-        if experiment_qvalue.is_some() || !self.experiment_qvalues.is_empty() {
-            // The rows before the first one with a q-value have none.
-            self.experiment_qvalues
-                .resize(self.mobility.len() - 1, f32::NAN);
-            self.experiment_qvalues
-                .push(experiment_qvalue.unwrap_or(f32::NAN));
-        }
+        self.experiment_qvalues
+            .push(experiment_qvalue.unwrap_or(f32::NAN));
         self.pending_ids.push(id);
         self.pending_groups.push(decoy_group);
         for (lab, mz) in frags {
@@ -631,13 +624,9 @@ impl<L: KeyLike> TargetColumns<L> {
                 .labels
                 .get(g.codes[tgt.get()].get() - g.singleton_limit)
                 .expect("every declared code indexes a label"),
-            None => self.output_id(tgt),
-            Some(_) => self.output_id(tgt),
+            None => self.library_id(tgt),
+            Some(_) => self.library_id(tgt),
         }
-    }
-
-    pub fn source_id(&self, tgt: RowIdx) -> Option<SourceId<'_>> {
-        self.source_ids.get(tgt.get())
     }
 
     /// Row `tgt`'s stable key: its mzSpecLib spectrum key, or its position in
@@ -671,11 +660,12 @@ impl<L: KeyLike> TargetColumns<L> {
         }
     }
 
-    /// The id a result for row `tgt` carries. Always a source id: [`TargetColumnsBuilder::seal`]
-    /// mints them for formats that carry none, so a row position has no route
-    /// into output.
-    pub fn output_id(&self, tgt: RowIdx) -> SourceId<'_> {
-        self.source_id(tgt)
+    /// What the library calls row `tgt`; [`TargetColumnsBuilder::seal`] mints an
+    /// id for formats that carry none. A result is named by
+    /// [`Target::output_id`](crate::traits::Target::output_id), which also tells a row's decoys apart.
+    pub fn library_id(&self, tgt: RowIdx) -> SourceId<'_> {
+        self.source_ids
+            .get(tgt.get())
             .expect("sealed targets have source ids; seal() mints any that are missing")
     }
 
@@ -715,7 +705,7 @@ impl<L: KeyLike> TargetColumns<L> {
     /// The q-value a merge of several runs gave the entry, in a library that
     /// carries them.
     pub fn experiment_qvalue(&self, tgt: RowIdx) -> Option<f32> {
-        let qvalue = *self.experiment_qvalues.get(tgt.get())?;
+        let qvalue = self.experiment_qvalues[tgt.get()];
         (!qvalue.is_nan()).then_some(qvalue)
     }
 
@@ -789,7 +779,7 @@ impl<L: KeyLike> TargetColumns<L> {
         }
         self.shrink();
         // Groups first. Ungrouped rows retain their row code and use their
-        // output id once source ids have been built.
+        // library id once source ids have been built.
         self.build_decoy_groups()?;
         self.build_source_ids()?;
         let ships_decoys = self.is_decoy.iter().any(|&d| d);
@@ -804,6 +794,10 @@ impl<L: KeyLike> TargetColumns<L> {
             tracing::info!(
                 "Mass-shift decoy generation disabled library-wide: missing fragment chemistry; using retained rows only"
             );
+        }
+        match resolution.strategy {
+            DecoyStrategy::Stored => {}
+            DecoyStrategy::MassShift { offset: _ } => self.source_ids.leave_room_for_decoys()?,
         }
         self.caps.decoys = resolution.strategy;
         self.decoy_resolution = Some(resolution);
@@ -946,6 +940,11 @@ impl<L: KeyLike + DecoyShift> TargetColumns<L> {
         let flat = flat.get();
         let row = u32::try_from(flat / vpr).expect("row index exceeds u32::MAX");
         (RowIdx::new(row), (flat % vpr) as u8)
+    }
+
+    /// The stored row a scored slot is, or is derived from.
+    pub fn row_of(&self, flat: FlatIdx) -> RowIdx {
+        self.split_flat(flat).0
     }
 
     /// The inverse of [`Self::split_flat`]: name one of a row's scored slots.
@@ -1214,7 +1213,7 @@ mod tests {
         assert_ne!(c.decoy_group_code(a), c.decoy_group_code(b));
     }
 
-    /// A row the file left out of a group keeps its row code and output id.
+    /// A row the file left out of a group keeps its row code and library id.
     /// It does not need an allocated group label even when other rows link up.
     #[test]
     fn a_row_outside_every_declared_group_competes_alone() {
@@ -1268,14 +1267,39 @@ mod tests {
         assert_eq!(c.decoy_group(b), SourceId::Numeric(1));
     }
 
-    /// `output_id` expects a source id on every row; this is what makes that
+    /// `library_id` expects a source id on every row; this is what makes that
     /// safe for the formats that carry none.
     #[test]
     fn seal_mints_ids_when_the_input_carried_none() {
         let c = two_rows();
         let c = c.seal(DecoyPolicy::Never).expect("fixture ids are usable");
-        assert_eq!(c.output_id(RowIdx::new(0)), SourceId::Numeric(0));
-        assert_eq!(c.output_id(RowIdx::new(1)), SourceId::Numeric(1));
+        assert_eq!(c.library_id(RowIdx::new(0)), SourceId::Numeric(0));
+        assert_eq!(c.library_id(RowIdx::new(1)), SourceId::Numeric(1));
+    }
+
+    /// A results row is keyed by its id, so none may be another decoy's.
+    #[test]
+    fn an_id_a_derived_decoy_would_get_is_refused_only_when_deriving() {
+        let library = |id: &str| {
+            let mut builder =
+                TargetColumnsBuilder::with_capabilities(TargetCapabilities::default_diann());
+            builder.push_row(Row {
+                id: Some(id.into()),
+                frags: &[(IonAnnot::try_from("y3").unwrap(), 300.0)],
+                analyte: crate::chemistry::analyte::Analyte::from_sequence("PEP").as_input(),
+                ..Default::default()
+            });
+            builder
+        };
+        for id in ["PEP2", "PEP2|decoy", "PEP2|decoy0", "decoy1"] {
+            library(id).seal(DecoyPolicy::IfMissing).unwrap();
+        }
+        let taken = "PEP2|decoy1";
+        assert_eq!(
+            library(taken).seal(DecoyPolicy::IfMissing).unwrap_err(),
+            SourceIdError::NamesDerivedDecoy { id: taken.into() }.into()
+        );
+        library(taken).seal(DecoyPolicy::Never).unwrap();
     }
 
     #[test]

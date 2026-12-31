@@ -591,7 +591,7 @@ mod tests {
                 let geom = lib.library.geometry();
                 format!(
                     "{:?} {:?} {} {} {} {} {:?} {:?} {:?}",
-                    geom.output_id(tgt),
+                    geom.library_id(tgt),
                     geom.decoy_group(tgt),
                     geom.charge(tgt),
                     geom.precursor_mz(tgt),
@@ -655,7 +655,7 @@ mod tests {
             .collect();
         let ids: Vec<String> = geom
             .rows()
-            .map(|tgt| format!("{:?}", geom.output_id(tgt)))
+            .map(|tgt| format!("{:?}", geom.library_id(tgt)))
             .collect();
         assert_eq!(groups[0], groups[1]);
         assert_ne!(
@@ -683,7 +683,7 @@ mod tests {
         for tgt in geom.rows() {
             assert_eq!(
                 format!("{:?}", geom.decoy_group(tgt)),
-                format!("{:?}", geom.output_id(tgt)),
+                format!("{:?}", geom.library_id(tgt)),
                 "a row that competes alone reports its own id as its group",
             );
         }
@@ -1025,7 +1025,7 @@ mod tests {
     /// Find the row carrying `id`; persistence is free to choose storage order.
     fn row_named(geom: &TargetColumns<IonAnnot>, id: &str) -> RowIdx {
         geom.rows()
-            .find(|row| geom.output_id(*row).to_string() == id)
+            .find(|row| geom.library_id(*row).to_string() == id)
             .unwrap_or_else(|| panic!("no row named {id}"))
     }
 
@@ -1064,7 +1064,7 @@ mod tests {
         assert_eq!(sunk.n_rows(), from_file.n_rows());
 
         for row in sunk.rows() {
-            let id = sunk.output_id(row).to_string();
+            let id = sunk.library_id(row).to_string();
             let mirror = row_named(&from_file, &id);
             assert_eq!(
                 sunk.analyte(row).to_owned(),

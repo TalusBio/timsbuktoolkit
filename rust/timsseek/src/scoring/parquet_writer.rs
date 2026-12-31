@@ -12,14 +12,14 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 use timsquery::IonAnnot;
-use timsquery::chemistry::analyte::DECOY_TAG;
 use timsquery::models::{
+    OutputId,
     SourceId,
     TargetColumns,
 };
+use timsquery::traits::Target;
 use tracing::debug;
 
-use super::blocks::identity::Identity;
 use super::blocks::mobility::MobilityScores;
 use super::blocks::result_meta::ResultMeta;
 use super::blocks::{
@@ -52,9 +52,12 @@ use super::run_plan::{
 ///   entry_name, molecular_formula and formula_basis are separate nullable columns.
 /// - 6: removed the unused competition-group margin columns.
 /// - 7: a run without mobility has no mobility columns; they were NaN.
-/// - 8: added `obs_library_rt`; a mass-shifted decoy's `library_id` and
-///   `sequence` carry the shift: `[-14.01565|INFO:decoy]?PEPTIDEK`. Added
-///   `run_qvalue`; `qvalue` is never below the library's experiment q-value.
+/// - 8: added `obs_library_rt`; a mass-shifted decoy's `sequence` carries the
+///   shift, `[-14.01565|INFO:decoy]?PEPTIDEK`, and its `library_id` a number,
+///   `PEPTIDEK2|decoy2`. Added `run_qvalue`; `qvalue` is never below the
+///   library's experiment q-value.
+///
+/// `library_id` is unique in a library and otherwise opaque: do not parse it.
 ///
 /// `decoy_group_id` equals `library_id` on a row whose library declared no
 /// competition group: the row competes only with its own mass-shift variants
@@ -68,33 +71,6 @@ pub const RESULTS_FORMAT_VERSION: u32 = 8;
 // Build a RecordBatch from a slice of scored rows
 // ---------------------------------------------------------------------------
 
-/// Marks a mass-shifted decoy, which has no sequence or id of its own.
-///
-/// Prefixed to its target's, as a ProForma mass at an unknown position:
-///
-/// ```text
-/// PEPTIDEK  ->  [-14.01565|INFO:decoy]?PEPTIDEK
-/// ```
-#[derive(Clone, Copy)]
-struct DecoyLabel {
-    shift: f64,
-}
-
-impl DecoyLabel {
-    fn of(geom: &TargetColumns<IonAnnot>, identity: &Identity) -> Option<Self> {
-        (identity.variant != 0).then(|| Self {
-            shift: geom
-                .decoy_resolution()
-                .strategy
-                .variant_shift(identity.variant),
-        })
-    }
-
-    fn apply(self, name: impl std::fmt::Display) -> String {
-        format!("[{:+.5}|{DECOY_TAG}]?{name}", self.shift)
-    }
-}
-
 /// The ids a reader joins on, resolved from the arena.
 ///
 /// A block rather than two hand-written `o.str` calls in `emit_row` plus two in
@@ -105,37 +81,14 @@ impl DecoyLabel {
 /// Hand-written, like `Identity`, because the derive works on owned scalar
 /// fields and these are borrowed from the arena.
 pub(crate) struct Ids<'a> {
-    label: Option<DecoyLabel>,
-    library_id: SourceId<'a>,
+    library_id: OutputId<'a>,
     decoy_group_id: SourceId<'a>,
-}
-
-impl<'a> Ids<'a> {
-    fn of(geom: &'a TargetColumns<IonAnnot>, identity: &Identity) -> Self {
-        let row = identity.row;
-        Self {
-            label: DecoyLabel::of(geom, identity),
-            library_id: geom.output_id(row),
-            decoy_group_id: geom.decoy_group(row),
-        }
-    }
-
-    /// A text id goes in borrowed; only a numeric one is rendered.
-    fn emit(o: &mut ColSink, name: &str, id: SourceId<'_>) {
-        match id {
-            SourceId::Text(s) => o.str(name, s),
-            SourceId::Numeric(n) => o.str(name, &n.to_string()),
-        }
-    }
 }
 
 impl ScoreBlock for Ids<'_> {
     fn columns(&self, o: &mut ColSink) {
-        match self.label {
-            Some(label) => o.str("library_id", &label.apply(self.library_id)),
-            None => Self::emit(o, "library_id", self.library_id),
-        }
-        Self::emit(o, "decoy_group_id", self.decoy_group_id);
+        o.display("library_id", self.library_id);
+        o.display("decoy_group_id", self.decoy_group_id);
     }
 
     fn column_schema(o: &mut SchemaSink) {
@@ -148,18 +101,14 @@ impl ScoreBlock for Ids<'_> {
 
 /// Context-dependent metadata; schema and values stay together like score blocks.
 pub(crate) struct AnalyteColumns<'a> {
-    label: Option<DecoyLabel>,
+    sequence: Option<&'a str>,
     analyte: timsquery::chemistry::analyte::AnalyteRef<'a>,
     entry_name: Option<&'a str>,
 }
 impl ScoreBlock for AnalyteColumns<'_> {
     fn columns(&self, sink: &mut ColSink) {
-        let mut sequence = self.analyte.peptide.known().and_then(|p| p.sequence());
-        if let Some(label) = self.label {
-            sequence = sequence.map(|sequence| label.apply(sequence));
-        }
         let formula = self.analyte.formula.known().and_then(|f| f.notation());
-        sink.optional_str("sequence", sequence.as_deref());
+        sink.optional_str("sequence", self.sequence);
         sink.optional_str("entry_name", self.entry_name);
         sink.optional_str("molecular_formula", formula.as_deref());
         sink.optional_str(
@@ -184,16 +133,25 @@ impl ScoreBlock for AnalyteColumns<'_> {
 
 /// Emit identifiers and analyte metadata first, then scoring and result metadata.
 ///
-/// Resolve `library_id` and `decoy_group_id` through the result's arena row.
-/// A raw row has no meta, so it emits no meta columns: emission needs no
+/// The library resolves the ids and the analyte through the result's slot;
+/// `sequence` is scratch space. A raw row has no meta, so it emits no meta columns: emission needs no
 /// projection.
-fn emit_row(r: &ScoredCandidate, geom: &TargetColumns<IonAnnot>, sink: &mut ColSink) {
-    let identity = &r.scoring.identity;
-    Ids::of(geom, identity).columns(sink);
+fn emit_row(
+    r: &ScoredCandidate,
+    geom: &TargetColumns<IonAnnot>,
+    sequence: &mut String,
+    sink: &mut ColSink,
+) {
+    let query = geom.item_at(r.scoring.identity.slot);
+    Ids {
+        library_id: query.output_id(),
+        decoy_group_id: geom.decoy_group(query.row()),
+    }
+    .columns(sink);
     AnalyteColumns {
-        label: DecoyLabel::of(geom, identity),
-        analyte: geom.analyte(identity.row),
-        entry_name: geom.entry_name(identity.row),
+        sequence: query.sequence_into(sequence),
+        analyte: geom.analyte(query.row()),
+        entry_name: query.entry_name(),
     }
     .columns(sink);
     r.scoring.columns(sink);
@@ -263,6 +221,7 @@ fn build_record_batch(
     }
     let rescored = columns.mode == ResultMode::Rescored;
     let mut sink = ColSink::new();
+    let mut sequence = String::new();
     for r in results {
         assert_eq!(
             r.meta.is_some(),
@@ -270,7 +229,7 @@ fn build_record_batch(
             "raw output takes unrescored rows; rescored output takes rescored rows"
         );
         assert_eq!(r.mobility.is_some(), columns.mobility);
-        emit_row(r, geom, &mut sink);
+        emit_row(r, geom, &mut sequence, &mut sink);
     }
 
     let (fields, arrays) = sink.finish();
@@ -489,7 +448,7 @@ mod tests {
     /// Point it at a real one before writing.
     fn sample_in(geom: &TargetColumns<IonAnnot>) -> ScoredCandidate {
         let mut r = sample();
-        r.scoring.identity.row = geom.rows().next().expect("one row");
+        r.scoring.identity.slot = geom.flats().next().expect("one row");
         r
     }
 
@@ -587,12 +546,12 @@ mod tests {
             ..Default::default()
         });
         let geom = builder.seal(crate::models::DecoyPolicy::Force).unwrap();
-        let rows = [0, 1, 2].map(|variant| {
-            let mut row = sample_in(&geom);
-            row.scoring.identity.variant = variant;
+        let rows = geom.flats().map(|slot| {
+            let mut row = sample();
+            row.scoring.identity.slot = slot;
             row
         });
-        let batch = build_record_batch(&rows, &geom, RESCORED).unwrap();
+        let batch = build_record_batch(&rows.collect::<Vec<_>>(), &geom, RESCORED).unwrap();
         let column = |name| {
             let array = batch.column_by_name(name).unwrap().as_any();
             let array = array.downcast_ref::<arrow::array::StringArray>().unwrap();
@@ -602,7 +561,7 @@ mod tests {
         assert_eq!(column("sequence"), labels.map(|l| format!("{l}PEPTIDEK")));
         assert_eq!(
             column("library_id"),
-            labels.map(|l| format!("{l}PEPTIDEK/2"))
+            ["PEPTIDEK/2", "PEPTIDEK/2|decoy1", "PEPTIDEK/2|decoy2"]
         );
         assert_eq!(column("decoy_group_id"), ["PEPTIDEK/2"; 3]);
         for label in column("sequence").into_iter().skip(1) {
@@ -648,9 +607,9 @@ mod tests {
             ("AAAAAAALQAK", Some("AAAAAAALQAK2")),
         ]);
 
-        let second = geom.rows().nth(1).expect("two rows");
+        let second = geom.flats().nth(1).expect("two rows");
         let mut result = sample();
-        result.scoring.identity.row = second;
+        result.scoring.identity.slot = second;
 
         let batch = build_record_batch(&[result], &geom, RESCORED).expect("batch");
         let ids = batch

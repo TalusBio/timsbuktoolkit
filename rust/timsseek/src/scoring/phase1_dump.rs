@@ -22,7 +22,6 @@ use timsquery::Target;
 use super::phase1_record::Phase1Record;
 use crate::data_sources::reference_library::{
     RefQuery,
-    ReferenceLibrary,
     ScoredIdentity,
 };
 use crate::scoring::skip::SkipReason;
@@ -99,15 +98,13 @@ impl Phase1Dump {
 /// Rows of one batch, appended to the dump in one piece.
 pub(crate) struct Rows<'a> {
     dump: &'a Phase1Dump,
-    library: &'a ReferenceLibrary,
     text: String,
 }
 
 impl<'a> Rows<'a> {
-    pub(crate) fn new(dump: &'a Phase1Dump, library: &'a ReferenceLibrary) -> Self {
+    pub(crate) fn new(dump: &'a Phase1Dump) -> Self {
         Self {
             dump,
-            library,
             text: String::new(),
         }
     }
@@ -118,10 +115,8 @@ impl<'a> Rows<'a> {
             Ok(record) => ("ok", record),
             Err(reason) => (reason.as_str(), Phase1Record::MISSING),
         };
-        let sequence = self
-            .library
-            .geometry()
-            .analyte(query.handles().row)
+        let sequence = query
+            .analyte()
             .peptide
             .known()
             .and_then(|peptide| peptide.sequence())

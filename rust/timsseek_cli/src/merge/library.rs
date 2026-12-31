@@ -138,7 +138,7 @@ pub(super) fn write(
     let mut writer =
         LibraryWriter::create(path, &header).with_context(|| path.display().to_string())?;
     for row in geometry.rows() {
-        let name = geometry.output_id(row).to_string();
+        let name = geometry.library_id(row).to_string();
         let is_decoy = geometry.is_decoy(row);
         let hit = if is_decoy {
             decoys.get(&name)
@@ -228,7 +228,7 @@ struct Entry<'a> {
 
 impl LibraryEntry for Entry<'_> {
     fn name(&self) -> SourceId<'_> {
-        self.predicted.geometry().output_id(self.row)
+        self.predicted.geometry().library_id(self.row)
     }
 
     fn peptide(&self) -> PeptideRef<'_> {
@@ -353,7 +353,7 @@ mod tests {
         let kinds: Vec<_> = geometry
             .rows()
             .map(|row| {
-                let name = geometry.output_id(row).to_string();
+                let name = geometry.library_id(row).to_string();
                 (
                     name,
                     geometry.is_decoy(row),
@@ -408,9 +408,9 @@ mod tests {
         };
         assert_eq!(geometry.rt_axis(), predicted.rt_axis());
         for row in geometry.rows() {
-            let id = geometry.output_id(row);
+            let id = geometry.library_id(row);
             let mut rows = predicted.rows();
-            let original = rows.find(|&other| predicted.output_id(other) == id);
+            let original = rows.find(|&other| predicted.library_id(other) == id);
             let original = original.unwrap();
             assert_eq!(geometry.precursor_mz(row), predicted.precursor_mz(original));
             assert_eq!(geometry.library_rt(row), predicted.library_rt(original));

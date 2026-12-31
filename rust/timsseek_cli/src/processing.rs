@@ -327,10 +327,11 @@ fn rescore(
         rescore_seed_salt.0
     );
     let (mut data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, plan)?;
+    let geometry = library.geometry();
     for row in &mut data {
-        let library_row = row.scoring.identity.row;
+        let library_row = geometry.row_of(row.scoring.identity.slot);
         if row.scoring.identity.is_target
-            && let Some(qvalue) = library.geometry().experiment_qvalue(library_row)
+            && let Some(qvalue) = geometry.experiment_qvalue(library_row)
         {
             row.apply_experiment_qvalue(qvalue);
         }
