@@ -770,8 +770,25 @@ pub(crate) fn derive_score_block(input: DeriveInput) -> Result<TokenStream> {
     let linear_methods = lane_methods(&linear, linear_len, linear_array);
     let nonlinear_methods = lane_methods(&nonlinear, nonlinear_len, nonlinear_array);
     let sample_calls = sample_field_calls(&fields);
+    let columns_ty = format_ident!("{}Columns", name);
+    let columns_doc = format!(
+        "The Parquet columns of [`{name}`]'s own fields. An array's is the prefix of its elements'."
+    );
+    let vis = &input.vis;
+    let leaves = fields.iter().filter(|field| match &field.kind {
+        FieldKind::Leaf { .. } => true,
+        FieldKind::Block { .. } => false,
+    });
+    let leaves: Vec<_> = leaves.map(|field| &field.ident).collect();
+    let leaf_names = leaves.iter().map(|ident| ident.to_string());
 
     Ok(quote! {
+        #[doc = #columns_doc]
+        #[allow(dead_code)]
+        #vis struct #columns_ty {
+            #(pub #leaves: &'static str,)*
+        }
+
         impl #generics_impl crate::scoring::blocks::ScoreBlock for #name #generics_ty #generics_where {
             fn requirement() -> Option<crate::scoring::plan::Requirement> {
                 #requirement
@@ -794,6 +811,11 @@ pub(crate) fn derive_score_block(input: DeriveInput) -> Result<TokenStream> {
         }
 
         impl #generics_impl #name #generics_ty #generics_where {
+            #[allow(dead_code)]
+            pub const COLUMNS: #columns_ty = #columns_ty {
+                #(#leaves: #leaf_names,)*
+            };
+
             #linear_methods
             #nonlinear_methods
 
@@ -1082,9 +1104,9 @@ mod tests {
         let f = flat(&ts);
         assert!(f.contains(r#"out[at]=(self.aasf64).log2();at+=1;"#), "{ts}");
         assert!(f.contains(r#"out.push("a_log2");"#), "{ts}");
-        // The bare `"a"` survives only as the Parquet column (schema + value);
+        // The bare `"a"` is only the Parquet column: schema, value, `COLUMNS`.
         // The name walk pushes the suffix once. Diagnostics also use it.
-        assert_eq!(f.matches(r#""a""#).count(), 2, "{ts}");
+        assert_eq!(f.matches(r#""a""#).count(), 3, "{ts}");
         assert_eq!(f.matches(r#"out.push("a_log2");"#).count(), 1, "{ts}");
     }
 

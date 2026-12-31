@@ -1,135 +1,33 @@
-use arrow::array::{
-    ArrayRef,
-    new_empty_array,
-};
-use arrow::datatypes::*;
+use std::fs::File;
+use std::path::Path;
+
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use std::fs::File;
-use std::path::Path;
-use std::sync::Arc;
 use timsquery::IonAnnot;
-use timsquery::models::{
-    OutputId,
-    SourceId,
-    TargetColumns,
-};
+use timsquery::models::TargetColumns;
 use timsquery::traits::Target;
 use tracing::debug;
 
-use super::blocks::mobility::MobilityScores;
-use super::blocks::result_meta::ResultMeta;
-use super::blocks::{
+use super::{
+    AnalyteText,
+    Ids,
+    RESULTS_FORMAT_VERSION,
+    metadata,
+    schema,
+};
+use crate::scoring::blocks::{
     ColSink,
-    NameSink,
-    SchemaSink,
     ScoreBlock,
 };
-use super::results::{
-    ScoredCandidate,
-    ScoringFields,
-};
-use super::run_plan::{
+use crate::scoring::results::ScoredCandidate;
+use crate::scoring::run_plan::{
     ResultColumns,
     ResultMode,
     RunPlan,
 };
-
-/// Bumped when a column's meaning or type changes, so a reader can tell a new
-/// file from an old one rather than silently misreading it.
-///
-/// - 2: `library_id` and `decoy_group_id` widened to UInt64. `library_id` was
-///   already the caller's id but was truncated to 32 bits; `decoy_group_id`
-///   used to be the arena row position and is now an id declared by the input
-///   or minted at load.
-/// - 3: both became Utf8, because an id keeps the shape its source used and
-///   DIA-NN names its precursors with a string (`transition_group_id`). A
-///   numeric id is written as its digits.
-/// - 4: sequence is canonical and nullable, resolved from stored analyte facts;
-///   entry_name, molecular_formula and formula_basis are separate nullable columns.
-/// - 6: removed the unused competition-group margin columns.
-/// - 7: a run without mobility has no mobility columns; they were NaN.
-/// - 8: added `obs_library_rt`; a mass-shifted decoy's `sequence` carries the
-///   shift, `[-14.01565|INFO:decoy]?PEPTIDEK`, and its `library_id` a number,
-///   `PEPTIDEK2|decoy2`. Added `run_qvalue`; `qvalue` is never below the
-///   library's experiment q-value.
-///
-/// `library_id` is unique in a library and otherwise opaque: do not parse it.
-///
-/// `decoy_group_id` equals `library_id` on a row whose library declared no
-/// competition group: the row competes only with its own mass-shift variants
-/// and is its own group. mzSpecLib can declare a group (`related spectrum
-/// keys`), and then a target and its shipped decoy share one `decoy_group_id`
-/// across two `library_id`s. Other formats declare nothing, so for them the
-/// duplication is expected, not a bug.
-pub const RESULTS_FORMAT_VERSION: u32 = 8;
-
-// ---------------------------------------------------------------------------
-// Build a RecordBatch from a slice of scored rows
-// ---------------------------------------------------------------------------
-
-/// The ids a reader joins on, resolved from the arena.
-///
-/// A block rather than two hand-written `o.str` calls in `emit_row` plus two in
-/// `column_schema`: that split is exactly the schema/data drift
-/// `#[derive(ScoreBlock)]` exists to prevent. A block keeps the pair adjacent,
-/// so the two bodies cannot disagree about names, types, or order.
-///
-/// Hand-written, like `Identity`, because the derive works on owned scalar
-/// fields and these are borrowed from the arena.
-pub(crate) struct Ids<'a> {
-    library_id: OutputId<'a>,
-    decoy_group_id: SourceId<'a>,
-}
-
-impl ScoreBlock for Ids<'_> {
-    fn columns(&self, o: &mut ColSink) {
-        o.display("library_id", self.library_id);
-        o.display("decoy_group_id", self.decoy_group_id);
-    }
-
-    fn column_schema(o: &mut SchemaSink) {
-        o.str("library_id");
-        o.str("decoy_group_id");
-    }
-
-    fn nonlinear_feature_names(_: &mut NameSink) {}
-}
-
-/// Context-dependent metadata; schema and values stay together like score blocks.
-pub(crate) struct AnalyteColumns<'a> {
-    sequence: Option<&'a str>,
-    analyte: timsquery::chemistry::analyte::AnalyteRef<'a>,
-    entry_name: Option<&'a str>,
-}
-impl ScoreBlock for AnalyteColumns<'_> {
-    fn columns(&self, sink: &mut ColSink) {
-        let formula = self.analyte.formula.known().and_then(|f| f.notation());
-        sink.optional_str("sequence", self.sequence);
-        sink.optional_str("entry_name", self.entry_name);
-        sink.optional_str("molecular_formula", formula.as_deref());
-        sink.optional_str(
-            "formula_basis",
-            self.analyte.formula.known().map(|f| f.basis.as_str()),
-        );
-    }
-
-    fn column_schema(sink: &mut SchemaSink) {
-        for name in [
-            "sequence",
-            "entry_name",
-            "molecular_formula",
-            "formula_basis",
-        ] {
-            sink.optional_str(name);
-        }
-    }
-
-    fn nonlinear_feature_names(_: &mut super::blocks::NameSink) {}
-}
 
 /// Emit identifiers and analyte metadata first, then scoring and result metadata.
 ///
@@ -148,7 +46,7 @@ fn emit_row(
         decoy_group_id: geom.decoy_group(query.row()),
     }
     .columns(sink);
-    AnalyteColumns {
+    AnalyteText {
         sequence: query.sequence_into(sequence),
         analyte: geom.analyte(query.row()),
         entry_name: query.entry_name(),
@@ -164,63 +62,20 @@ fn emit_row(
     sink.end_row();
 }
 
-/// Value-free Parquet schema of `columns`: identifiers, analyte metadata,
-/// scoring blocks, mobility in a run that measures it, then result metadata on
-/// rescored output, matching `emit_row` order.
-///
-/// The ID columns have their own block because the writer resolves them
-/// from the arena, independently of scoring metadata. See [`Ids`].
-fn column_schema(o: &mut SchemaSink, columns: ResultColumns) {
-    <Ids<'_> as ScoreBlock>::column_schema(o);
-    <AnalyteColumns<'_> as ScoreBlock>::column_schema(o);
-    <ScoringFields as ScoreBlock>::column_schema(o);
-    if columns.mobility {
-        <MobilityScores as ScoreBlock>::column_schema(o);
-    }
-    match columns.mode {
-        ResultMode::Raw => {}
-        ResultMode::Rescored => <ResultMeta as ScoreBlock>::column_schema(o),
-    }
-}
-
-/// Zero-row RecordBatch built directly from the block schema -- no fake row.
-fn empty_batch(columns: ResultColumns) -> std::io::Result<RecordBatch> {
-    let mut ss = super::blocks::SchemaSink::new();
-    column_schema(&mut ss, columns);
-    let fields = ss.into_fields();
-    let arrays: Vec<ArrayRef> = fields
-        .iter()
-        .map(|f| new_empty_array(f.data_type()))
-        .collect();
-    let schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, arrays)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-}
-
 /// Build a `RecordBatch` of `columns` from a slice of scored rows.
-///
-/// **COMPILE-TIME SAFETY:** each block's `columns()` is generated by walking
-/// the same field list that defines the block struct (see
-/// `#[derive(ScoreBlock)]` in `timsseek_macros`), so a new field cannot
-/// silently skip the Parquet projection -- there is no hand-written destructure
-/// to fall out of sync.
 ///
 /// # Panics
 ///
 /// Panics if a row's blocks disagree with `columns`: raw output takes
 /// unrescored rows, rescored output rescored rows, and only a run that measures
-/// mobility has rows with it. The empty batch and a populated one then share
-/// one schema.
+/// mobility has rows with it.
 fn build_record_batch(
     results: &[ScoredCandidate],
     geom: &TargetColumns<IonAnnot>,
     columns: ResultColumns,
 ) -> std::io::Result<RecordBatch> {
-    if results.is_empty() {
-        return empty_batch(columns);
-    }
     let rescored = columns.mode == ResultMode::Rescored;
-    let mut sink = ColSink::new();
+    let mut sink = ColSink::new(schema(columns), results.len());
     let mut sequence = String::new();
     for r in results {
         assert_eq!(
@@ -231,11 +86,7 @@ fn build_record_batch(
         assert_eq!(r.mobility.is_some(), columns.mobility);
         emit_row(r, geom, &mut sequence, &mut sink);
     }
-
-    let (fields, arrays) = sink.finish();
-    let schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, arrays)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    sink.finish().map_err(std::io::Error::other)
 }
 
 // ---------------------------------------------------------------------------
@@ -272,31 +123,27 @@ impl<'a> ResultParquetWriter<'a> {
             }
         };
 
-        // Build schema from a zero-row batch
-        let empty_batch = empty_batch(columns)?;
-        let schema = empty_batch.schema();
-
         let kv = vec![
             KeyValue {
-                key: "library_rt_axis".into(),
+                key: metadata::LIBRARY_RT_AXIS.into(),
                 value: Some(serde_json::to_string(geom.rt_axis()).map_err(std::io::Error::other)?),
             },
             KeyValue {
-                key: "result_mode".into(),
+                key: metadata::RESULT_MODE.into(),
                 value: Some(columns.mode.as_str().into()),
             },
             KeyValue {
-                key: "scoring_plan".into(),
+                key: metadata::SCORING_PLAN.into(),
                 value: Some(
                     serde_json::to_string(library.scoring_plan()).map_err(std::io::Error::other)?,
                 ),
             },
             KeyValue {
-                key: "all_sequence_counts_enabled".to_string(),
+                key: metadata::ALL_SEQUENCE_COUNTS_ENABLED.into(),
                 value: Some(library.all_sequence_counts_enabled().to_string()),
             },
             KeyValue {
-                key: "results_format_version".to_string(),
+                key: metadata::FORMAT_VERSION.into(),
                 value: Some(RESULTS_FORMAT_VERSION.to_string()),
             },
         ];
@@ -305,8 +152,8 @@ impl<'a> ResultParquetWriter<'a> {
             .set_key_value_metadata(Some(kv))
             .build();
 
-        let writer =
-            ArrowWriter::try_new(file, schema, Some(props)).map_err(std::io::Error::other)?;
+        let writer = ArrowWriter::try_new(file, schema(columns), Some(props))
+            .map_err(std::io::Error::other)?;
 
         Ok(Self {
             writer,
@@ -352,6 +199,9 @@ impl<'a> ResultParquetWriter<'a> {
 mod tests {
     use super::*;
     use crate::scoring::RunMeasures;
+    use crate::scoring::blocks::mobility::MobilityScores;
+    use crate::scoring::blocks::result_meta::ResultMeta;
+    use crate::scoring::results::ScoringFields;
     use parquet::file::reader::{
         FileReader,
         SerializedFileReader,
@@ -527,10 +377,6 @@ mod tests {
         );
         assert_eq!(column("molecular_formula").value(0), "C2H6O1");
         assert_eq!(column("formula_basis").value(0), "neutral_molecule");
-        assert_eq!(
-            batch.schema(),
-            build_record_batch(&[], &geom, RESCORED).unwrap().schema()
-        );
     }
 
     #[test]
@@ -571,10 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_first_matches_populated_data_path() {
-        // The writer's schema comes from the empty (SchemaSink) batch; real data
-        // goes through the ColSink path. They MUST have identical schemas (name,
-        // dtype, nullability, ORDER) or the writer rejects populated batches.
+    fn only_a_run_with_mobility_has_its_columns() {
         let geom = one_row_arena();
         for mobility in [None, Some(MobilityScores::sample_default())] {
             let columns = ResultColumns {
@@ -583,10 +426,7 @@ mod tests {
             };
             let mut row = sample_in(&geom);
             row.mobility = mobility;
-            let empty = build_record_batch(&[], &geom, columns).expect("empty");
-            let populated = build_record_batch(&[row], &geom, columns).expect("populated");
-            assert_eq!(empty.schema(), populated.schema());
-            let schema = empty.schema();
+            let schema = build_record_batch(&[row], &geom, columns).unwrap().schema();
             let named = schema
                 .fields()
                 .iter()

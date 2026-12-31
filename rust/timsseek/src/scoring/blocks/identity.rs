@@ -30,7 +30,18 @@ pub struct Identity {
     pub is_target: bool,
 }
 
+pub struct IdentityColumns {
+    pub precursor_mz: &'static str,
+    pub precursor_charge: &'static str,
+    pub is_target: &'static str,
+}
+
 impl Identity {
+    pub const COLUMNS: IdentityColumns = IdentityColumns {
+        precursor_mz: "precursor_mz",
+        precursor_charge: "precursor_charge",
+        is_target: "is_target",
+    };
     /// Hand-written twin of what `#[derive(ScoreBlock)]` emits: no identity
     /// field is a linear-lane feature.
     pub const LINEAR_LEN: usize = 0;
@@ -94,15 +105,15 @@ impl Identity {
 
 impl ScoreBlock for Identity {
     fn columns(&self, o: &mut ColSink) {
-        o.f64("precursor_mz", self.precursor_mz);
-        o.u8("precursor_charge", self.precursor_charge);
-        o.bool("is_target", self.is_target);
+        o.f64(Self::COLUMNS.precursor_mz, self.precursor_mz);
+        o.u8(Self::COLUMNS.precursor_charge, self.precursor_charge);
+        o.bool(Self::COLUMNS.is_target, self.is_target);
     }
 
     fn column_schema(o: &mut SchemaSink) {
-        o.f64("precursor_mz");
-        o.u8("precursor_charge");
-        o.bool("is_target");
+        o.f64(Self::COLUMNS.precursor_mz);
+        o.u8(Self::COLUMNS.precursor_charge);
+        o.bool(Self::COLUMNS.is_target);
     }
 
     fn nonlinear_feature_names(o: &mut NameSink) {
@@ -137,26 +148,6 @@ mod tests {
         for (j, (name, value)) in expected.iter().enumerate() {
             assert_eq!(&*names[j], *name);
             assert_eq!(values[j], *value);
-        }
-    }
-
-    #[test]
-    fn column_schema_matches_columns() {
-        let identity = Identity::sample_default();
-
-        let mut cols = ColSink::new();
-        identity.columns(&mut cols);
-        let (col_fields, _) = cols.finish();
-
-        let mut schema = SchemaSink::new();
-        Identity::column_schema(&mut schema);
-        let schema_fields = schema.into_fields();
-
-        assert_eq!(col_fields.len(), schema_fields.len());
-        for (a, b) in col_fields.iter().zip(schema_fields.iter()) {
-            assert_eq!(a.name(), b.name());
-            assert_eq!(a.data_type(), b.data_type());
-            assert_eq!(a.is_nullable(), b.is_nullable());
         }
     }
 }

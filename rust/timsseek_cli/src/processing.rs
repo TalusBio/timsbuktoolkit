@@ -32,11 +32,11 @@ use timsseek::scoring::empirical::{
     EmpiricalSpectra,
     EmpiricalSpectrum,
 };
-use timsseek::scoring::parquet_writer::ResultParquetWriter;
 use timsseek::scoring::pipeline::{
     BatchScorer,
     Scorer,
 };
+use timsseek::scoring::results_table::ResultParquetWriter;
 use timsseek::scoring::timings::{
     TimedStep,
     make_progress_bar,
