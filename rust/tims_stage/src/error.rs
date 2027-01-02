@@ -2,10 +2,15 @@
 
 use thiserror::Error;
 
+use crate::location::LocationError;
+
 #[derive(Debug, Error)]
 pub enum StageError {
     #[error("URI malformed: {0}")]
     InvalidUri(String),
+
+    #[error(transparent)]
+    Location(#[from] LocationError),
 
     #[error("prefix '{prefix}' yields more than {cap} entries; refusing to list")]
     PrefixCapExceeded { prefix: String, cap: usize },

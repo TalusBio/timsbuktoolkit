@@ -29,11 +29,14 @@ use crate::common::{
     transport_err,
 };
 use crate::error::StageError;
+use crate::location::{
+    Location,
+    RemoteUri,
+};
 use crate::tar::{
     LocalTarReader,
     S3TarReader,
 };
-use crate::uri::split_uri;
 
 /// Where a raw artifact's files are read from.
 #[derive(Debug, Clone)]
@@ -42,12 +45,12 @@ pub enum RawSource {
     /// The path is absolute.
     Local { path: PathBuf },
     /// An artifact in an object store. Each member is fetched by its own key.
-    Remote { uri: String },
+    Remote { uri: RemoteUri },
     /// A `.d` packed into a local `.tar`. Members are copied out by name.
     LocalTar { path: PathBuf },
     /// A `.d` packed into a `.tar` in an object store. Members are range-read
     /// out by name, so a member the manifest leaves out is never downloaded.
-    RemoteTar { uri: String },
+    RemoteTar { uri: RemoteUri },
 }
 
 impl RawSource {
@@ -62,8 +65,8 @@ impl RawSource {
             RawSource::LocalTar { path } => {
                 local_uri(Path::new(&tarred_entry(&path.to_string_lossy())))
             }
-            RawSource::Remote { uri } => parse_uri(uri),
-            RawSource::RemoteTar { uri } => parse_uri(&tarred_entry(uri)),
+            RawSource::Remote { uri } => parse_uri(uri.as_str()),
+            RawSource::RemoteTar { uri } => parse_uri(&tarred_entry(uri.as_str())),
         }
     }
 }
@@ -211,7 +214,7 @@ pub fn stage(
             crate::tar::copy_members(&mut LocalTarReader::new(path)?, layout.copies(), dir)
         }),
         RawSource::RemoteTar { uri } => stage_copies(backend, manifest, &layout, |dir| {
-            let (loc, key) = split_uri(uri)?;
+            let (loc, key) = Location::Remote(uri.clone()).in_store()?;
             crate::tar::copy_members(&mut S3TarReader::new(&loc, &key)?, layout.copies(), dir)
         }),
     }
@@ -226,7 +229,6 @@ fn stage_copies(
 ) -> Result<StagedBundle, StageError> {
     let step = timscentroid::TimedStep::begin(format_args!("Staging {}", layout.entry_name));
     let tempdir = backend.new_run_tempdir()?;
-    std::fs::File::create(tempdir.path().join(".lock")).map_err(StageError::Io)?;
     copy(tempdir.path())?;
     for member in layout.placeholders() {
         let dest = tempdir.path().join(&member.relative);
@@ -350,7 +352,7 @@ fn fetch_member(member: &Member<'_>, dir: &Path) -> Result<(), StageError> {
     assert_ne!(member.kind, MemberKind::Placeholder);
     let dest = dir.join(&member.relative);
     let member_uri = member.uri.to_string();
-    let (loc, key) = split_uri(&member_uri)?;
+    let (loc, key) = member_uri.parse::<Location>()?.in_store()?;
     let provider = StorageProvider::open(loc).map_err(transport_err(&member_uri))?;
     match member.kind {
         MemberKind::Required => {}
@@ -414,7 +416,7 @@ mod tests {
         std::fs::write(dotd.join("analysis.tdf_bin"), b"bin").unwrap();
 
         let remote = RawSource::Remote {
-            uri: dotd.to_str().unwrap().to_string(),
+            uri: RemoteUri::stand_in(&dotd),
         };
         let staged = stage(&backend(), &remote, &dotd_manifest(&dotd)).unwrap();
         let entry = staged.source().entry_path();
@@ -436,7 +438,7 @@ mod tests {
         std::fs::write(dotd.join("analysis.tdf"), b"tdf").unwrap();
 
         let remote = RawSource::Remote {
-            uri: dotd.to_str().unwrap().to_string(),
+            uri: RemoteUri::stand_in(&dotd),
         };
         let err = stage(&backend(), &remote, &dotd_manifest(&dotd)).unwrap_err();
         assert!(
@@ -461,7 +463,7 @@ mod tests {
         };
 
         let remote = RawSource::Remote {
-            uri: dotd.to_str().unwrap().to_string(),
+            uri: RemoteUri::stand_in(&dotd),
         };
         let staged = stage(&backend(), &remote, &manifest).unwrap();
         let entry = staged.source().entry_path();
@@ -494,7 +496,7 @@ mod tests {
         assert_eq!(tarred_entry("/data/run.d.tar"), "/data/run.d");
         assert_eq!(tarred_entry("/data/run.tar"), "/data/run.d");
         let remote = RawSource::RemoteTar {
-            uri: "s3://bkt/runs/run.d.tar".to_string(),
+            uri: RemoteUri::stand_in(Path::new("s3://bkt/runs/run.d.tar")),
         };
         assert_eq!(remote.entry().unwrap(), "s3://bkt/runs/run.d");
     }

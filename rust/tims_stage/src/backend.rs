@@ -8,8 +8,7 @@ use std::path::{
 };
 
 pub trait StagingBackend {
-    /// A fresh namespaced tempdir for manifest-driven staging (see
-    /// [`crate::source::stage`]).
+    /// A fresh namespaced tempdir, for files on their way from or to a store.
     fn new_run_tempdir(&self) -> Result<tempfile::TempDir, StageError>;
 }
 
@@ -55,7 +54,7 @@ impl PerRunTempdir {
 
     /// Create a namespaced tempdir under the configured root. The
     /// `timsseek-staging-` prefix is what the startup sweep uses to
-    /// identify our tempdirs.
+    /// identify our tempdirs. The `.lock` in it says a run is using it.
     pub(crate) fn new_tempdir(&self) -> Result<tempfile::TempDir, StageError> {
         let builder = tempfile::Builder::new()
             .prefix("timsseek-staging-")
@@ -64,6 +63,7 @@ impl PerRunTempdir {
             Some(root) => builder.tempdir_in(root).map_err(StageError::Io)?,
             None => builder.tempdir().map_err(StageError::Io)?,
         };
+        std::fs::File::create(td.path().join(".lock")).map_err(StageError::Io)?;
         Ok(td)
     }
 }

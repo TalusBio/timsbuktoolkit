@@ -58,6 +58,7 @@ impl Resolved {
 
 #[cfg(test)]
 mod tests {
+    use crate::location::Location;
     use timscentroid::reader::{
         BrukerTdfReader,
         RangeInputs,
@@ -103,7 +104,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut resolved = resolve(idx.to_str().unwrap()).unwrap();
+        let mut resolved = resolve(&Location::Local(idx)).unwrap();
         let range = resolved.fragmented_range(&backend()).unwrap();
         assert_eq!(range, expected);
         assert!(range.start() < range.end());
@@ -145,7 +146,7 @@ mod tests {
             0
         );
 
-        let mut resolved = resolve(tar.to_str().unwrap()).unwrap();
+        let mut resolved = resolve(&Location::Local(tar)).unwrap();
         let err = resolved.fragmented_range(&backend()).unwrap_err();
         assert!(matches!(err, ProbeError::Read(_)), "{err:?}");
     }

@@ -3,6 +3,12 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use tims_stage::{
+    LocalPath,
+    Location,
+    NamedRun,
+    PerRunTempdir,
+};
 use timscentroid::centroiding::{
     MzTolerance,
     WindowCap,
@@ -82,7 +88,7 @@ pub struct DiagnosticsConfig {
     /// Local TSV with modified sequence and charge. Also writes
     /// `precursor_trace.elution_groups.json`, for `timsquery_cli query-index`
     /// with `"rt": "Unrestricted"` (groups without a Phase 3 apex carry RT 0).
-    pub trace_precursors: Option<std::path::PathBuf>,
+    pub trace_precursors: Option<LocalPath>,
     /// Write every Phase-1 candidate to `phase1_candidates.tsv`.
     #[serde(default)]
     pub phase1_candidates: bool,
@@ -101,6 +107,16 @@ pub struct DiagnosticsConfig {
 pub struct BuildConfig {
     #[serde(default)]
     pub library: Option<LibrarySettings>,
+}
+
+/// The slice of a configuration file `merge` reads. Other sections are ignored,
+/// as in [`BuildConfig`].
+#[derive(Debug, Deserialize, Clone, Default)]
+pub struct MergeConfig {
+    #[serde(default)]
+    pub library: Option<LibrarySettings>,
+    #[serde(default)]
+    pub staging: Option<StagingConfig>,
 }
 
 /// Per-MS-level centroiding overrides on top of
@@ -170,14 +186,14 @@ impl IndexingConfig {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SequencesConfig {
-    pub fasta: std::path::PathBuf,
+    pub fasta: LocalPath,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct StagingConfig {
     #[serde(default)]
-    pub tempdir_root: Option<std::path::PathBuf>,
+    pub tempdir_root: Option<LocalPath>,
     #[serde(default = "default_max_prefix_keys")]
     pub max_prefix_keys: usize,
     #[serde(default)]
@@ -204,13 +220,29 @@ impl Default for StagingConfig {
     }
 }
 
+impl StagingConfig {
+    /// Where files wait on their way from or to a store. Removes what runs that
+    /// crashed left there.
+    pub fn backend(&self) -> Result<PerRunTempdir, errors::CliError> {
+        PerRunTempdir::new(tims_stage::StagingConfig {
+            tempdir_root: self.tempdir_root.as_deref().map(Into::into),
+            max_prefix_keys: self.max_prefix_keys,
+            stale_sweep_age_hours: self.stale_sweep_age_hours,
+        })
+        .map_err(|e| errors::CliError::Io {
+            message: format!("staging backend: {e}"),
+            path: None,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum InputConfig {
     #[serde(rename = "speclib")]
     Speclib {
         #[serde(alias = "path")]
-        uri: String,
+        uri: Location,
     },
 }
 
@@ -218,14 +250,14 @@ pub enum InputConfig {
 #[serde(deny_unknown_fields)]
 pub struct LibraryInputConfig {
     #[serde(alias = "path")]
-    pub uri: String,
+    pub uri: Location,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct AnalysisConfig {
     /// Each `[NAME::]URI`, as `--raw-inputs` takes them.
-    pub raw_inputs: Option<Vec<String>>,
+    pub raw_inputs: Option<Vec<NamedRun>>,
     pub chunk_size: usize,
     pub tolerance: Tolerance,
 
@@ -253,7 +285,7 @@ pub struct AnalysisConfig {
 #[serde(deny_unknown_fields)]
 pub struct OutputConfig {
     #[serde(alias = "directory")]
-    pub uri: String,
+    pub uri: Location,
 }
 
 /// The two spellings a configuration file comes in, told apart by extension.

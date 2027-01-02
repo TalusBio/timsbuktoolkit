@@ -5,7 +5,10 @@
 //! directory and asks the sink to finalize. Remote destinations write into a
 //! tempdir and upload; local ones write in place.
 
-use tims_stage::is_remote_uri;
+use tims_stage::{
+    Location,
+    StagingBackend,
+};
 
 use crate::errors;
 
@@ -14,7 +17,7 @@ use crate::errors;
 enum Destination {
     Local(std::path::PathBuf),
     Remote {
-        uri: String,
+        folder: Location,
         tempdir: tempfile::TempDir,
     },
 }
@@ -26,29 +29,27 @@ pub(crate) struct OutputSink {
 }
 
 impl OutputSink {
-    pub(crate) fn new(dest_uri: &str) -> Result<Self, errors::CliError> {
-        // Normalised once, so `dest_root()` never carries a trailing separator:
-        // the run report formats it into artifact paths verbatim, which would
-        // otherwise read `out//run_report.json`.
-        let dest_uri = trim_trailing_separator(dest_uri);
-        let dest = if is_remote_uri(dest_uri) {
-            let tempdir = tempfile::Builder::new()
-                .prefix("timsseek-output-")
-                .tempdir()
-                .map_err(|e| errors::CliError::Io {
-                    message: format!("output tempdir: {e}"),
-                    path: None,
+    pub(crate) fn new(
+        destination: &Location,
+        backend: &dyn StagingBackend,
+    ) -> Result<Self, errors::CliError> {
+        let dest = match destination {
+            Location::Remote(_) => Destination::Remote {
+                folder: destination.clone(),
+                tempdir: backend
+                    .new_run_tempdir()
+                    .map_err(|e| errors::CliError::Io {
+                        message: format!("output tempdir: {e}"),
+                        path: None,
+                    })?,
+            },
+            Location::Local(folder) => {
+                std::fs::create_dir_all(folder).map_err(|e| errors::CliError::Io {
+                    message: format!("create output dir: {e}"),
+                    path: Some(destination.to_string()),
                 })?;
-            Destination::Remote {
-                uri: dest_uri.to_string(),
-                tempdir,
+                Destination::Local(folder.clone())
             }
-        } else {
-            std::fs::create_dir_all(dest_uri).map_err(|e| errors::CliError::Io {
-                message: format!("create output dir: {e}"),
-                path: Some(dest_uri.to_string()),
-            })?;
-            Destination::Local(std::path::PathBuf::from(dest_uri))
         };
         Ok(Self { dest })
     }
@@ -66,19 +67,13 @@ impl OutputSink {
         }
     }
 
-    /// Where the run's artifacts *end up*, not the working tempdir. Use for
+    /// Where an artifact *ends up*, not where it is written. Use for
     /// user-facing output so users don't see a tempdir that will be wiped.
-    pub(crate) fn dest_root(&self) -> String {
+    pub(crate) fn destination_of(&self, name: &str) -> Location {
         match &self.dest {
-            Destination::Local(dir) => dir.to_string_lossy().into_owned(),
-            Destination::Remote { uri, .. } => uri.clone(),
+            Destination::Local(folder) => Location::Local(folder.join(name)),
+            Destination::Remote { folder, .. } => folder.join(name),
         }
-    }
-
-    /// The only place a relative artifact path is joined onto the destination,
-    /// so local and remote spellings cannot drift apart.
-    pub(crate) fn dest_uri_for(&self, rel: &str) -> String {
-        join_output_uri(&self.dest_root(), rel)
     }
 
     /// Remove whatever an earlier run left in a sample's directory, so fresh
@@ -117,14 +112,8 @@ impl OutputSink {
                         message: format!("read dir entry: {e}"),
                         path: None,
                     })?;
-                    let bn = entry.file_name().to_string_lossy().to_string();
-                    let dest = self.dest_uri_for(&format!("{sample}/{bn}"));
-                    tims_stage::upload_file(&entry.path(), &dest).map_err(|e| {
-                        errors::CliError::Io {
-                            message: format!("upload {dest}: {e}"),
-                            path: None,
-                        }
-                    })?;
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    upload(&entry.path(), &self.destination_of(sample).join(&name))?;
                 }
                 std::fs::remove_dir_all(&local).map_err(|e| errors::CliError::Io {
                     message: format!("cleanup sample dir: {e}"),
@@ -141,16 +130,12 @@ impl OutputSink {
         match &self.dest {
             Destination::Local(_) => Ok(()),
             Destination::Remote { .. } => {
-                for bn in files {
-                    let local = self.root().join(bn);
+                for name in files {
+                    let local = self.root().join(name);
                     if !local.exists() {
                         continue;
                     }
-                    let dest = self.dest_uri_for(bn);
-                    tims_stage::upload_file(&local, &dest).map_err(|e| errors::CliError::Io {
-                        message: format!("upload {dest}: {e}"),
-                        path: None,
-                    })?;
+                    upload(&local, &self.destination_of(name))?;
                 }
                 Ok(())
             }
@@ -158,77 +143,35 @@ impl OutputSink {
     }
 }
 
-/// Strip a trailing `/` so a destination has one spelling. A value that is
-/// nothing but a root (`/`) or a bare scheme (`s3://`) is left alone: trimming
-/// it would leave no destination at all.
-fn trim_trailing_separator(uri: &str) -> &str {
-    let trimmed = uri.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed.ends_with(':') {
-        uri
-    } else {
-        trimmed
-    }
+/// Whether a file is there, locally or in a store.
+pub(crate) fn exists(location: &Location) -> Result<bool, errors::CliError> {
+    location.exists().map_err(|e| errors::CliError::Io {
+        message: format!("existence probe: {e}"),
+        path: Some(location.to_string()),
+    })
 }
 
-/// Join an artifact path onto a base output URI. Remote URIs get a plain
-/// `base/rel` concat; local paths go through `PathBuf::join` so OS-specific
-/// separators are respected.
-pub(crate) fn join_output_uri(base: &str, rel: &str) -> String {
-    if is_remote_uri(base) {
-        format!("{}/{}", base.trim_end_matches('/'), rel)
-    } else {
-        std::path::Path::new(base)
-            .join(rel)
-            .to_string_lossy()
-            .to_string()
-    }
-}
-
-/// Cheap existence probe: local `Path::exists` or remote HEAD.
-pub(crate) fn probe_uri_exists(uri: &str) -> Result<bool, errors::CliError> {
-    tims_stage::uri_exists(uri).map_err(|e| errors::CliError::Io {
-        message: format!("existence probe {uri}: {e}"),
-        path: Some(uri.to_string()),
+pub(crate) fn upload(file: &std::path::Path, to: &Location) -> Result<(), errors::CliError> {
+    tims_stage::upload_file(file, to).map_err(|e| errors::CliError::Io {
+        message: format!("upload {to}: {e}"),
+        path: None,
     })
 }
 
 #[cfg(test)]
 mod destination_tests {
     use super::OutputSink;
-
-    #[test]
-    fn a_local_sink_writes_where_it_says_it_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let sink = OutputSink::new(dir.path().to_str().unwrap()).unwrap();
-
-        assert_eq!(sink.dest_root(), dir.path().to_string_lossy());
-        assert_eq!(
-            sink.dest_uri_for("run"),
-            dir.path().join("run").to_string_lossy()
-        );
-    }
-
-    #[test]
-    fn a_local_destination_spelled_with_a_trailing_separator_reports_one_root() {
-        let dir = tempfile::tempdir().unwrap();
-        let with_separator = format!("{}/", dir.path().to_string_lossy());
-        let sink = OutputSink::new(&with_separator).unwrap();
-
-        assert_eq!(
-            sink.dest_root(),
-            dir.path().to_string_lossy(),
-            "the run report quotes `dest_root()` verbatim, so it cannot carry a separator"
-        );
-        let uri = sink.dest_uri_for("run");
-        assert!(!uri.contains("//"), "doubled separator in {uri}");
-    }
+    use crate::config::StagingConfig;
 
     #[test]
     fn a_remote_sink_reports_the_remote_uri_rather_than_its_tempdir() {
-        let sink = OutputSink::new("s3://bkt/out/").unwrap();
+        let sink = OutputSink::new(
+            &"s3://bkt/out/".parse().unwrap(),
+            &StagingConfig::default().backend().unwrap(),
+        )
+        .unwrap();
 
-        assert_eq!(sink.dest_root(), "s3://bkt/out");
-        assert_eq!(sink.dest_uri_for("run"), "s3://bkt/out/run");
+        assert_eq!(sink.destination_of("run").to_string(), "s3://bkt/out/run");
         assert!(
             sink.root().is_dir() && !sink.root().starts_with("s3:"),
             "a remote run stages locally first: {:?}",
@@ -239,13 +182,20 @@ mod destination_tests {
 
 #[cfg(test)]
 mod cleanup_tests {
+    use tims_stage::Location;
+
     use super::OutputSink;
     use crate::artifacts::FEATURE_STATS_TSV;
+    use crate::config::StagingConfig;
 
     #[test]
     fn clearing_a_sample_removes_a_sidecar_this_run_would_not_have_written() {
         let dir = tempfile::tempdir().unwrap();
-        let sink = OutputSink::new(dir.path().to_str().unwrap()).unwrap();
+        let sink = OutputSink::new(
+            &Location::Local(dir.path().into()),
+            &StagingConfig::default().backend().unwrap(),
+        )
+        .unwrap();
         let sample_dir = sink.sample_dir("run");
         std::fs::create_dir_all(&sample_dir).unwrap();
         let sidecar = sample_dir.join(FEATURE_STATS_TSV);

@@ -133,19 +133,6 @@ impl ScoredCandidate {
         self.meta
             .expect("read before rescoring assigned the result meta")
     }
-
-    /// A peptide counts in a run only if it also counts in the experiment.
-    ///
-    /// # Panics
-    ///
-    /// Panics before rescoring, as [`Self::rescored`].
-    pub fn apply_experiment_qvalue(&mut self, experiment: f32) {
-        let meta = self
-            .meta
-            .as_mut()
-            .expect("the run's q-value comes from rescoring");
-        meta.qvalue = meta.run_qvalue.max(experiment);
-    }
 }
 
 impl alloc_track::HeapSize for ScoringFields {

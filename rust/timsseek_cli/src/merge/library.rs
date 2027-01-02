@@ -23,10 +23,7 @@ use msspeculator_inference::{
     PeptideEntry,
     ResolvedPrediction,
 };
-use serde::{
-    Deserialize,
-    Serialize,
-};
+use serde::Serialize;
 use timsquery::LibraryRT;
 use timsquery::chemistry::analyte::{
     PeptideRef,
@@ -57,8 +54,9 @@ use crate::build_library::{
     predict_peptides,
 };
 use crate::errors::CliError;
+use crate::predicted_library::ExperimentQvalues;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize)]
 pub(super) struct LibraryCounts {
     pub targets: usize,
     pub decoys: usize,
@@ -72,8 +70,7 @@ struct Hit {
     experiment_qvalue: f32,
 }
 
-/// Spelled by msspeculator: a results file and the predicted library order two
-/// modifications of a residue as timsquery does.
+/// Spelled by msspeculator, which may read two sequences as one peptide.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Precursor {
     sequence: String,
@@ -124,7 +121,14 @@ pub(super) fn write(
     if settings.decoys == Decoys::None {
         settings.decoys = Decoys::PseudoReverse;
     }
-    let predicted = predict_peptides(&groups, &settings)?.library;
+    let mut qvalues = ExperimentQvalues::default();
+    for (hits, is_decoy) in [(&targets, false), (&decoys, true)] {
+        for hit in hits.values() {
+            let charge = i64::from(hit.charge);
+            qvalues.insert(hit.peptide.clone(), charge, is_decoy, hit.experiment_qvalue);
+        }
+    }
+    let predicted = predict_peptides(&groups, &settings, qvalues)?.library;
     let geometry = predicted.geometry();
 
     let mut facts = vec![
@@ -150,23 +154,14 @@ pub(super) fn write(
     let failed = |source: std::io::Error| MergeError::write(path, source);
     let mut writer = LibraryWriter::create(path, &header).map_err(failed)?;
     for row in geometry.rows() {
-        let peptide = geometry.analyte(row).peptide.known();
-        let sequence = peptide
-            .and_then(|peptide| peptide.sequence())
-            .expect("only peptides are predicted");
-        let peptide = Peptide::parse(&sequence).expect("the model took this peptide");
-        let precursor = Precursor::new(&peptide, geometry.charge(row));
-        let is_decoy = geometry.is_decoy(row);
-        let hit = if is_decoy {
-            decoys.get(&precursor)
-        } else {
-            Some(&targets[&precursor])
-        };
+        assert!(
+            geometry.is_decoy(row) || geometry.experiment_qvalue(row).is_some(),
+            "{} was predicted, and did not pass",
+            geometry.library_id(row)
+        );
         let entry = Entry {
             predicted: &predicted,
             row,
-            is_decoy,
-            experiment_qvalue: hit.map(|hit| hit.experiment_qvalue),
         };
         writer.write(&entry).map_err(failed)?;
     }
@@ -239,9 +234,6 @@ fn passed(ranked: &[Ranked<'_>], cut: f32, limits: &Config) -> Passed {
 struct Entry<'a> {
     predicted: &'a ReferenceLibrary,
     row: RowIdx,
-    is_decoy: bool,
-    /// `None` for a new decoy.
-    experiment_qvalue: Option<f32>,
 }
 
 impl LibraryEntry for Entry<'_> {
@@ -274,7 +266,7 @@ impl LibraryEntry for Entry<'_> {
     }
 
     fn is_decoy(&self) -> bool {
-        self.is_decoy
+        self.predicted.geometry().is_decoy(self.row)
     }
 
     fn decoy_group(&self) -> Option<u64> {
@@ -285,8 +277,9 @@ impl LibraryEntry for Entry<'_> {
         }
     }
 
+    /// `None` for a new decoy.
     fn experiment_qvalue(&self) -> Option<f32> {
-        self.experiment_qvalue
+        self.predicted.geometry().experiment_qvalue(self.row)
     }
 
     fn peaks(&self) -> impl Iterator<Item = LibraryPeak> {
@@ -412,14 +405,14 @@ mod tests {
         });
         let hits: Vec<_> = hits.collect();
         let groups: Vec<_> = (hits.iter().map(|hit| hit.group(GroupMembers::Decoy))).collect();
-        let model = predict_peptides(&groups, &settings).unwrap().library;
+        let model = predict_peptides(&groups, &settings, Default::default())
+            .unwrap()
+            .library;
         let predicted = model.geometry();
         let peaks = |library, row| {
             let entry = Entry {
                 predicted: library,
                 row,
-                is_decoy: false,
-                experiment_qvalue: None,
             };
             let mut peaks: Vec<_> = entry.peaks().collect();
             peaks.sort_by(|a, b| a.mz.total_cmp(&b.mz));

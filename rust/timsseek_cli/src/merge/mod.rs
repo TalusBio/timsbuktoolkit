@@ -19,21 +19,31 @@ use std::path::{
     PathBuf,
 };
 
-use serde::{
-    Deserialize,
-    Serialize,
-};
+use serde::Serialize;
 use thiserror::Error;
-use timsseek::scoring::results_table::ResultsReadError;
+use tims_stage::{
+    LocalPath,
+    Location,
+    StageError,
+    StagingBackend,
+};
+use timsseek::scoring::results_table::{
+    RESULTS_FORMAT_VERSION,
+    ResultsReadError,
+};
 use timsseek::utils::parquet_table::TableReadError;
 use tracing::info;
 
-use crate::artifacts::RESULTS_PARQUET;
+use crate::artifacts::{
+    RESULTS_PARQUET,
+    SUMMARY_JSON,
+};
 use crate::errors::{
     CliError,
     JsonReadError,
-    read_json,
 };
+use crate::output_sink::exists;
+use crate::publish::StagedFolder;
 use crate::{
     build_library,
     config,
@@ -46,28 +56,30 @@ use pool::{
 
 const PRECURSORS: &str = "precursors.parquet";
 const EXPERIMENT_LIBRARY: &str = "experiment_library.mzspeclib.txt.gz";
-/// Written last: a folder without it is no finished merge.
 const MERGE_SUMMARY: &str = "merge_summary.json";
+/// The summary is last: with it, the others are complete.
+const OUTPUTS: [&str; 3] = [PRECURSORS, EXPERIMENT_LIBRARY, MERGE_SUMMARY];
 
 #[derive(clap::Args, Debug)]
 pub struct MergeArgs {
-    /// Output folders of finished searches, or of earlier merges. Plain files
-    /// are skipped, so `out/first/*` works.
-    #[arg(required = true, value_name = "DIR")]
-    inputs: Vec<PathBuf>,
+    /// Output folders of finished searches, or of earlier merges, local or
+    /// remote. Plain files are skipped, so `out/first/*` works.
+    #[arg(required = true, value_name = "URI")]
+    inputs: Vec<Location>,
 
-    /// Path to the output directory
-    #[arg(long = "output-uri", short = 'o', value_name = "DIR")]
-    output: PathBuf,
+    /// The output folder, local or remote.
+    #[arg(long = "output-uri", short = 'o', value_name = "URI")]
+    output: Location,
 
     /// Peptides at or below this experiment q-value go into the library.
     #[arg(long, default_value = "0.05", value_name = "Q", value_parser = parse_qvalue)]
     library_qvalue: f32,
 
-    /// Configuration file whose `[library.prediction]` section sets the model and the
-    /// fragments to predict.
+    /// Configuration file. Its `[library.prediction]` section sets the model and
+    /// the fragments to predict, and `[staging]` where files wait on their way
+    /// from or to a store.
     #[arg(short, long)]
-    config: Option<PathBuf>,
+    config: Option<LocalPath>,
 
     /// Overwrite an earlier merge in the output directory
     #[arg(short = 'O', long)]
@@ -82,7 +94,7 @@ fn parse_qvalue(value: &str) -> Result<f32, String> {
 }
 
 /// `merge_summary.json`.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct MergeSummary {
     timsseek_version: String,
     timsseek_git_sha: Option<String>,
@@ -93,20 +105,23 @@ struct MergeSummary {
 
 #[derive(Debug, Error)]
 pub enum MergeError {
-    #[error("{} exists; pass --overwrite", .path.display())]
-    OutputExists { path: PathBuf },
+    #[error("{file} exists; pass --overwrite")]
+    OutputExists { file: Location },
     #[error("no search results in the inputs")]
     NoRuns,
-    #[error("{} holds neither a finished search nor a finished merge", .path.display())]
-    NotAResult { path: PathBuf },
-    #[error("two inputs hold run {run_id:?}: {} and {}", .first.display(), .second.display())]
+    #[error("{folder} holds neither a finished search nor a finished merge")]
+    NotAResult { folder: Location },
+    #[error("two inputs hold run {run_id:?}: {first} and {second}")]
     DuplicateRun {
         run_id: String,
-        first: PathBuf,
-        second: PathBuf,
+        first: Location,
+        second: Location,
     },
-    #[error("cannot read {}", .path.display())]
-    Read { path: PathBuf, source: ReadError },
+    #[error("cannot read {location}")]
+    Read {
+        location: Location,
+        source: ReadError,
+    },
     #[error("cannot write {}", .path.display())]
     Write { path: PathBuf, source: WriteError },
 }
@@ -116,13 +131,27 @@ pub enum ReadError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
+    Stage(Box<StageError>),
+    #[error(transparent)]
     Json(#[from] JsonReadError),
     #[error(transparent)]
     Results(#[from] ResultsReadError),
     #[error(transparent)]
     Table(#[from] TableReadError),
-    #[error("it names the run {run_id:?}, which the merge summary does not list")]
+    #[error("its metadata has no {key:?}; another version may have written the file")]
+    MissingMetadata { key: &'static str },
+    #[error(
+        "its sequences have format {found}, and this timsseek reads {RESULTS_FORMAT_VERSION}; merge the searches again"
+    )]
+    Format { found: String },
+    #[error("it names the run {run_id:?}, which it does not list")]
     UnlistedRun { run_id: String },
+}
+
+impl From<StageError> for ReadError {
+    fn from(error: StageError) -> Self {
+        Self::Stage(error.into())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -138,9 +167,9 @@ pub enum WriteError {
 }
 
 impl MergeError {
-    fn read(path: &Path, source: impl Into<ReadError>) -> Self {
+    fn read(location: &Location, source: impl Into<ReadError>) -> Self {
         Self::Read {
-            path: path.to_owned(),
+            location: location.clone(),
             source: source.into(),
         }
     }
@@ -154,24 +183,29 @@ impl MergeError {
 }
 
 pub fn run(args: &MergeArgs) -> Result<(), CliError> {
-    let outputs =
-        [MERGE_SUMMARY, PRECURSORS, EXPERIMENT_LIBRARY].map(|name| args.output.join(name));
-    if !args.overwrite
-        && let Some(path) = outputs.iter().find(|path| path.exists())
-    {
-        return Err(MergeError::OutputExists { path: path.clone() }.into());
-    }
     let config = match &args.config {
-        Some(path) => config::parse_config_file::<config::BuildConfig>(path)?,
-        None => config::BuildConfig::default(),
+        Some(path) => config::parse_config_file::<config::MergeConfig>(path)?,
+        None => config::MergeConfig::default(),
     };
     let settings =
         build_library::resolve_prediction(config.library.unwrap_or_default().prediction)?;
 
+    let backend = config.staging.unwrap_or_default().backend()?;
+
+    let staged = StagedFolder::new(&args.output, &backend)?;
+    if !args.overwrite {
+        for name in OUTPUTS {
+            let file = args.output.join(name);
+            if exists(&file)? {
+                return Err(MergeError::OutputExists { file }.into());
+            }
+        }
+    }
+
     let mut pool = Pool::default();
-    for input in args.inputs.iter().filter(|input| !input.is_file()) {
-        pool.combine(read_input(input)?)?;
-        info!("Pooled {}", input.display());
+    for folder in args.inputs.iter().filter(|input| !is_plain_file(input)) {
+        pool.combine(read_input(folder, &backend)?)?;
+        info!("Pooled {folder}");
     }
     if pool.runs.is_empty() {
         return Err(MergeError::NoRuns.into());
@@ -180,16 +214,11 @@ pub fn run(args: &MergeArgs) -> Result<(), CliError> {
     let Pool { entries, runs } = pool;
     let ranked = pool::rank(&entries);
 
-    std::fs::create_dir_all(&args.output)
-        .map_err(|error| MergeError::write(&args.output, error))?;
-    // An interrupted overwrite must not leave the old summary on new tables.
-    for path in outputs.iter().filter(|path| path.exists()) {
-        std::fs::remove_file(path).map_err(|error| MergeError::write(path, error))?;
-    }
-    let path = args.output.join(PRECURSORS);
-    table::write_precursors(&path, &ranked).map_err(|error| MergeError::write(&path, error))?;
+    let path = staged.path(PRECURSORS);
+    table::write_precursors(&path, &ranked, &runs)
+        .map_err(|error| MergeError::write(&path, error))?;
     let library = library::write(
-        &args.output.join(EXPERIMENT_LIBRARY),
+        &staged.path(EXPERIMENT_LIBRARY),
         &ranked,
         args.library_qvalue,
         &settings,
@@ -203,15 +232,16 @@ pub fn run(args: &MergeArgs) -> Result<(), CliError> {
         library,
         runs,
     };
-    let path = args.output.join(MERGE_SUMMARY);
+    let path = staged.path(MERGE_SUMMARY);
     write_json(&path, &summary).map_err(|error| MergeError::write(&path, error))?;
+    staged.publish(&OUTPUTS, EXPERIMENT_LIBRARY, args.overwrite)?;
     println!(
         "{} runs -> {} peptides at 1% experiment FDR, {} at {}% in the library -> {}",
         summary.runs.len(),
         pool::count_targets(&ranked, 0.01),
         summary.library.targets,
         args.library_qvalue * 100.0,
-        args.output.display()
+        args.output
     );
     Ok(())
 }
@@ -220,22 +250,66 @@ fn write_json(path: &Path, summary: &MergeSummary) -> Result<(), WriteError> {
     Ok(std::fs::write(path, serde_json::to_vec_pretty(summary)?)?)
 }
 
-fn read_input(input: &Path) -> Result<Pool, MergeError> {
-    let summary = input.join(MERGE_SUMMARY);
-    if summary.is_file() {
-        let MergeSummary {
-            timsseek_version: _,
-            timsseek_git_sha: _,
-            library_qvalue: _,
-            library: _,
-            runs,
-        } = read_json(&summary).map_err(|error| MergeError::read(&summary, error))?;
-        let table = input.join(PRECURSORS);
-        return table::read_precursors(&table, runs)
-            .map_err(|error| MergeError::read(&table, error));
+fn is_plain_file(input: &Location) -> bool {
+    match input {
+        Location::Local(path) => path.is_file(),
+        Location::Remote(_) => false,
     }
-    if !input.join(RESULTS_PARQUET).is_file() {
-        return Err(MergeError::NotAResult { path: input.into() });
+}
+
+fn read_input(folder: &Location, backend: &dyn StagingBackend) -> Result<Pool, MergeError> {
+    let has = |name| {
+        let file = folder.join(name);
+        file.exists()
+            .map_err(|error| MergeError::read(&file, error))
+    };
+    if has(PRECURSORS)? {
+        let files = InputFiles::open(folder, backend, &[PRECURSORS])?;
+        return table::read_precursors(&files.path(PRECURSORS))
+            .map_err(|error| MergeError::read(&folder.join(PRECURSORS), error));
     }
-    table::read_search(input)
+    if has(RESULTS_PARQUET)? {
+        let files = InputFiles::open(folder, backend, &[SUMMARY_JSON, RESULTS_PARQUET])?;
+        return table::read_search(folder, &files);
+    }
+    Err(MergeError::NotAResult {
+        folder: folder.clone(),
+    })
+}
+
+/// Files of an input by local path: where they are, or downloaded for as long
+/// as this lives.
+enum InputFiles {
+    InPlace(PathBuf),
+    Downloaded(tempfile::TempDir),
+}
+
+impl InputFiles {
+    fn open(
+        folder: &Location,
+        backend: &dyn StagingBackend,
+        names: &[&str],
+    ) -> Result<Self, MergeError> {
+        match folder {
+            Location::Local(folder) => Ok(Self::InPlace(folder.clone())),
+            Location::Remote(_) => {
+                let copies = backend
+                    .new_run_tempdir()
+                    .map_err(|error| MergeError::read(folder, error))?;
+                for name in names {
+                    let file = folder.join(name);
+                    tims_stage::download_to_file(&file, &copies.path().join(name))
+                        .map_err(|error| MergeError::read(&file, error))?;
+                }
+                Ok(Self::Downloaded(copies))
+            }
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        match self {
+            Self::InPlace(folder) => folder.join(name),
+            Self::Downloaded(copies) => copies.path().join(name),
+        }
+    }
 }

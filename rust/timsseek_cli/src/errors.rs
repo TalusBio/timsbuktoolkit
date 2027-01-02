@@ -9,8 +9,6 @@ use crate::merge::MergeError;
 pub enum CliError {
     #[error("Error interpreting the config: {message}")]
     Config { message: String },
-    #[error(transparent)]
-    RawInput(#[from] tims_stage::NamedRunError),
     #[error("Error parsing config: {msg}")]
     ParseError { msg: String },
     #[error("Error reading file{}: {message}", .path.as_ref().map(|path| format!(" {path}")).unwrap_or_default())]

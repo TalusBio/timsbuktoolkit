@@ -5,21 +5,23 @@ use std::collections::{
     BTreeMap,
     BTreeSet,
 };
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::{
     Deserialize,
     Serialize,
 };
+use tims_stage::Location;
 use timsseek::ml::TargetDecoy;
 use timsseek::ml::qvalues::assign_qval;
 use tracing::warn;
 
 use super::MergeError;
 
-/// The run q-value at which a peptide counts as found in that run.
-pub(super) const RUN_QVALUE: f32 = 0.01;
+/// A peptide counts as found in a run at or below this. It is held against the
+/// q-value the run reports: in a search with an experiment's library, also that
+/// of the experiment.
+const FOUND_QVALUE: f32 = 0.01;
 
 /// A peptide the experiment's runs scored. Runs are matched by it, not by
 /// library ids: each run may have searched its own library.
@@ -34,7 +36,7 @@ pub(super) struct Key {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Run {
     pub run_id: String,
-    pub path: PathBuf,
+    pub path: Location,
     pub timsseek_version: String,
     pub timsseek_git_sha: Option<String>,
     /// The retention time axis of the library it searched, as JSON.
@@ -114,6 +116,70 @@ impl Best {
             .total_cmp(&other.score)
             .then_with(|| other.run_id.cmp(&self.run_id))
             .is_gt()
+    }
+}
+
+/// What a run says of a precursor.
+pub(super) struct Observation {
+    pub score: f32,
+    /// As the run reports it.
+    pub qvalue: f32,
+    pub library_rt: Option<f32>,
+}
+
+/// A run while its results are read.
+pub(super) struct OpenRun {
+    run_id: Arc<str>,
+    entries: BTreeMap<Key, Entry>,
+}
+
+impl OpenRun {
+    pub fn new(run_id: &str) -> Self {
+        Self {
+            run_id: run_id.into(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// A library may list a precursor twice. The run counts once, by the better
+    /// of the two.
+    pub fn observe(&mut self, key: Key, seen: Observation) {
+        let Observation {
+            score,
+            qvalue,
+            library_rt,
+        } = seen;
+        let found = qvalue <= FOUND_QVALUE;
+        let entry = Entry {
+            best: Best {
+                score,
+                run_id: self.run_id.clone(),
+                library_rt,
+            },
+            n_runs_scored: 1,
+            n_runs_passed: u32::from(found),
+            rt: library_rt
+                .filter(|_| found)
+                .map_or_else(Moments::default, Moments::of),
+        };
+        match self.entries.entry(key) {
+            MapEntry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+            MapEntry::Occupied(mut slot) => {
+                if entry.best.beats(&slot.get().best) {
+                    slot.insert(entry);
+                }
+            }
+        }
+    }
+
+    pub fn finish(self, run: Run) -> Pool {
+        assert_eq!(*self.run_id, *run.run_id);
+        Pool {
+            entries: self.entries,
+            runs: vec![run],
+        }
     }
 }
 
@@ -247,7 +313,7 @@ mod tests {
             entries: entries.collect(),
             runs: vec![Run {
                 run_id: run_id.to_string(),
-                path: run_id.as_ref().into(),
+                path: run_id.parse().unwrap(),
                 timsseek_version: "0".into(),
                 timsseek_git_sha: None,
                 library_rt_axis: "null".into(),
@@ -282,6 +348,28 @@ mod tests {
         assert_eq!(peptide.best.run_id.as_ref(), "b", "ties go by name");
         assert_eq!(peptide.rt.mean(), Some(13.0));
         assert_eq!(peptide.rt.deviation(), Some(3.0));
+    }
+
+    #[test]
+    fn a_precursor_listed_twice_counts_once_by_its_better_score() {
+        let key = || Key {
+            sequence: "AK".into(),
+            charge: 2,
+            is_target: true,
+        };
+        let seen = |score, qvalue, rt| Observation {
+            score,
+            qvalue,
+            library_rt: Some(rt),
+        };
+        let mut run = OpenRun::new("a");
+        run.observe(key(), seen(1.0, 0.02, 5.0));
+        run.observe(key(), seen(3.0, 0.01, 7.0));
+        run.observe(key(), seen(2.0, 0.01, 9.0));
+        let entry = &run.entries[&key()];
+        assert_eq!((entry.best.score, entry.best.library_rt), (3.0, Some(7.0)));
+        assert_eq!((entry.n_runs_scored, entry.n_runs_passed), (1, 1));
+        assert_eq!(entry.rt, Moments::of(7.0));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! the files staged for it.
 //!
 //! [`RawInput`] is the one place raw dispatch happens. It picks the reader by
-//! sniffing the URI, asks the reader what it needs -- its [`Manifest`](timscentroid::reader::Manifest) for an
+//! sniffing its name, asks the reader what it needs -- its [`Manifest`](timscentroid::reader::Manifest) for an
 //! index, its [`RangeInputs`] for the fragmented range -- and stages exactly
 //! that out of the [`RawSource`] with [`stage`]. Transport never guesses vendor
 //! shape, and no step branches on the format.
@@ -14,7 +14,10 @@
 //! lives) so it can compose `pick` + `manifest` + `read` with the fetch engine
 //! without a dependency cycle.
 
-use std::path::PathBuf;
+use std::path::{
+    Path,
+    PathBuf,
+};
 use std::sync::LazyLock;
 
 use http::Uri;
@@ -32,16 +35,13 @@ use timscentroid::{
 
 use crate::backend::StagingBackend;
 use crate::error::StageError;
+use crate::location::Location;
 use crate::probe::ProbeError;
+use crate::resolve::ArtifactKind;
 use crate::source::{
     RawSource,
     StagedBundle,
     stage,
-};
-use crate::uri::{
-    LocKind,
-    NameKind,
-    parse_uri_shape,
 };
 
 /// The built-in readers, built once. Readers are stateless, so one registry
@@ -66,25 +66,24 @@ pub enum LoadRawError {
     Stage(#[from] StageError),
 }
 
-/// Build an index from a raw URI (local path, `s3://…`, or a `.tar` of a
-/// `.d`), dispatching through the reader registry.
+/// Build an index from a raw artifact (or a `.tar` of a `.d`), dispatching through the reader registry.
 ///
 /// # Errors
-/// A URI that names no raw artifact, an unclaimed format, or a staging or
+/// A location that names no raw artifact, an unclaimed format, or a staging or
 /// read failure.
 pub fn load_raw(
-    uri: &str,
+    location: &Location,
     backend: &dyn StagingBackend,
     cfg: &IndexingCentroidingConfig,
 ) -> Result<RawRead, LoadRawError> {
-    RawInput::from_uri(uri)?.read(backend, cfg)
+    RawInput::new(location)?.read(backend, cfg)
 }
 
-/// A raw artifact: its URI, where its files come from, and the whole-artifact
+/// A raw artifact: where it is, where its files come from, and the whole-artifact
 /// staging a range read already did, if any.
 #[derive(Debug)]
 pub struct RawInput {
-    uri: String,
+    location: Location,
     source: RawSource,
     /// The reader's full [`Manifest`](timscentroid::reader::Manifest), staged
     /// by a range read that needed all of it. [`Self::read`] reuses it.
@@ -92,40 +91,34 @@ pub struct RawInput {
 }
 
 impl RawInput {
-    /// Classify `uri` by shape: a local or remote artifact, or a tar of one.
+    /// Classify a location by its name: an artifact, or a tar of one.
     /// A local path is made absolute here, so relative inputs work everywhere.
-    pub(crate) fn from_uri(uri: &str) -> Result<Self, StageError> {
-        let uri = uri.trim_end_matches('/');
-        let shape = parse_uri_shape(uri)?;
-        let source = match (shape.loc, shape.name) {
-            (LocKind::Local, NameKind::Raw) => RawSource::Local {
-                path: absolute(uri)?,
+    pub(crate) fn new(location: &Location) -> Result<Self, StageError> {
+        let source = match (location, ArtifactKind::of(location)) {
+            (Location::Local(path), ArtifactKind::Raw) => RawSource::Local {
+                path: absolute(path)?,
             },
-            (LocKind::Local, NameKind::Tar) => RawSource::LocalTar {
-                path: absolute(uri)?,
+            (Location::Local(path), ArtifactKind::Tar) => RawSource::LocalTar {
+                path: absolute(path)?,
             },
-            (LocKind::Remote, NameKind::Raw) => RawSource::Remote {
-                uri: uri.to_string(),
-            },
-            (LocKind::Remote, NameKind::Tar) => RawSource::RemoteTar {
-                uri: uri.to_string(),
-            },
-            (LocKind::Local | LocKind::Remote, NameKind::Idx) => {
+            (Location::Remote(uri), ArtifactKind::Raw) => RawSource::Remote { uri: uri.clone() },
+            (Location::Remote(uri), ArtifactKind::Tar) => RawSource::RemoteTar { uri: uri.clone() },
+            (Location::Local(_) | Location::Remote(_), ArtifactKind::Idx) => {
                 return Err(StageError::ShapeMismatch(format!(
-                    "{uri} is a saved index, not a raw input"
+                    "{location} is a saved index, not a raw input"
                 )));
             }
         };
         Ok(Self {
-            uri: uri.to_string(),
+            location: location.clone(),
             source,
             artifact: None,
         })
     }
 
-    /// The URI this input was resolved from.
-    pub fn uri(&self) -> &str {
-        &self.uri
+    /// The location this input was resolved from.
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     /// Where this input's files come from.
@@ -170,7 +163,7 @@ impl RawInput {
     ///
     /// # Panics
     /// If the reused staging holds a different manifest than the reader now
-    /// declares (a programmer error: both come from the same reader and URI).
+    /// declares (a programmer error: both come from the same reader and input).
     pub fn read(
         self,
         backend: &dyn StagingBackend,
@@ -178,14 +171,14 @@ impl RawInput {
     ) -> Result<RawRead, LoadRawError> {
         let (reader, entry) = self.reader()?;
         let Self {
-            uri,
+            location,
             source,
             artifact,
         } = self;
         let manifest = reader.manifest(&entry);
         let staged = match artifact {
             Some(staged) => {
-                assert_eq!(staged.manifest(), &manifest, "uri={uri}");
+                assert_eq!(staged.manifest(), &manifest, "location={location}");
                 staged
             }
             None => stage(backend, &source, &manifest)?,
@@ -215,7 +208,7 @@ impl RawInput {
 #[path = "../../timscentroid/tests/support/synthetic_mzml.rs"]
 mod synthetic_mzml;
 
-fn absolute(path: &str) -> Result<PathBuf, StageError> {
+fn absolute(path: &Path) -> Result<PathBuf, StageError> {
     std::fs::canonicalize(path)
         .map_err(|e| StageError::InvalidUri(format!("cannot resolve local path {path:?}: {e}")))
 }
@@ -230,6 +223,7 @@ mod tests {
         PerRunTempdir,
         StagingConfig,
     };
+    use crate::location::RemoteUri;
 
     fn backend() -> PerRunTempdir {
         PerRunTempdir::new(StagingConfig {
@@ -241,10 +235,10 @@ mod tests {
 
     /// An object-store input, played by a local directory: `Remote` fetches
     /// each member by URI through the same storage provider either way.
-    fn remote(path: &std::path::Path) -> RawInput {
-        let uri = path.to_str().unwrap().to_string();
+    fn remote(path: &Path) -> RawInput {
+        let uri = RemoteUri::stand_in(path);
         RawInput {
-            uri: uri.clone(),
+            location: Location::Remote(uri.clone()),
             source: RawSource::Remote { uri },
             artifact: None,
         }
@@ -312,7 +306,7 @@ mod tests {
         let expected = format!("{:x}", Sha256::digest(&bytes));
 
         let cfg = IndexingCentroidingConfig::default();
-        let in_place = RawInput::from_uri(mzml.to_str().unwrap())
+        let in_place = RawInput::new(&Location::Local(mzml.clone()))
             .unwrap()
             .read(&backend(), &cfg)
             .unwrap();
@@ -333,7 +327,7 @@ mod tests {
             for (name, bytes) in files {
                 std::fs::write(dotd.join(name), bytes).unwrap();
             }
-            let input = RawInput::from_uri(dotd.to_str().unwrap()).unwrap();
+            let input = RawInput::new(&Location::Local(dotd.clone())).unwrap();
             let (reader, entry) = input.reader().unwrap();
             let manifest = reader.manifest(&entry);
             stage(&backend(), &input.source, &manifest)
@@ -354,7 +348,7 @@ mod tests {
 
     #[test]
     fn a_saved_index_is_not_a_raw_input() {
-        let err = RawInput::from_uri("s3://bkt/run.d.idx").unwrap_err();
+        let err = RawInput::new(&"s3://bkt/run.d.idx".parse().unwrap()).unwrap_err();
         assert!(matches!(err, StageError::ShapeMismatch(_)), "{err:?}");
     }
 
@@ -362,7 +356,7 @@ mod tests {
     fn a_missing_local_path_does_not_resolve() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent.mzML");
-        let err = RawInput::from_uri(missing.to_str().unwrap()).unwrap_err();
+        let err = RawInput::new(&Location::Local(missing.clone())).unwrap_err();
         assert!(matches!(err, StageError::InvalidUri(_)), "{err:?}");
     }
 }

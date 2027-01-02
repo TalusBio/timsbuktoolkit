@@ -1,6 +1,5 @@
-use std::path::PathBuf;
-
 use clap::Args;
+use tims_stage::LocalPath;
 use timsquery::serde::{
     FilterCounts,
     PrecursorMzRange,
@@ -13,10 +12,10 @@ use crate::errors::CliError;
 pub struct FilterLibraryArgs {
     /// Input mzSpecLib text file, optionally gzipped.
     #[arg(long)]
-    input: PathBuf,
+    input: LocalPath,
     /// Output path. The input determines the compression.
     #[arg(long)]
-    output: PathBuf,
+    output: LocalPath,
     /// Inclusive precursor m/z range (LO:HI).
     #[arg(long, value_name = "LO:HI", allow_hyphen_values = true)]
     precursor_mz: PrecursorMzRange,

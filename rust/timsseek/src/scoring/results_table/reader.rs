@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use super::{
     AnalyteText,
+    RESULTS_FORMAT_VERSION,
     metadata,
 };
 use crate::scoring::blocks::identity::Identity;
@@ -30,6 +31,10 @@ pub enum ResultsReadError {
     NoQvalues,
     #[error("its metadata has no {key:?}; another version may have written the file")]
     MissingMetadata { key: &'static str },
+    #[error(
+        "it has format {found}, and this timsseek reads {RESULTS_FORMAT_VERSION}; search the file again"
+    )]
+    Format { found: String },
 }
 
 /// What a search found for one precursor.
@@ -62,6 +67,12 @@ impl ResultsReader {
             let value = table.metadata(key);
             value.ok_or(ResultsReadError::MissingMetadata { key })
         };
+        let format = value(metadata::FORMAT_VERSION)?;
+        if format != RESULTS_FORMAT_VERSION.to_string() {
+            return Err(ResultsReadError::Format {
+                found: format.to_owned(),
+            });
+        }
         if value(metadata::RESULT_MODE)? != ResultMode::Rescored.as_str() {
             return Err(ResultsReadError::NoQvalues);
         }

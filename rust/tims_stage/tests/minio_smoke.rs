@@ -1,5 +1,6 @@
 mod common;
 use common::minio;
+use tims_stage::Location;
 
 /// Round-trips a synthetic `.d` prefix through MinIO.
 ///
@@ -8,7 +9,6 @@ use common::minio;
 ///
 ///   MINIO_TEST_ENDPOINT=http://localhost:9000 \
 ///   MINIO_TEST_BUCKET=tims-stage-ci \
-///   AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
 ///   cargo test -p tims_stage --features aws --test minio_smoke -- --ignored
 ///
 /// Fixtures are seeded by the test itself (two tiny objects) so no external
@@ -22,6 +22,10 @@ fn stage_remote_prefix_against_minio() {
     let endpoint = minio::minio_endpoint()
         .expect("MINIO_TEST_ENDPOINT must be set when running this ignored test");
     unsafe {
+        // MinIO's own, and ahead of any the user has.
+        std::env::set_var("AWS_ACCESS_KEY_ID", "minioadmin");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "minioadmin");
+        std::env::remove_var("AWS_SESSION_TOKEN");
         std::env::set_var("AWS_ENDPOINT_URL", &endpoint);
         std::env::set_var("AWS_S3_FORCE_PATH_STYLE", "true");
     }
@@ -32,7 +36,9 @@ fn stage_remote_prefix_against_minio() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let entry = format!("s3://{bucket}/smoke/{run_id}/sample.d");
+    let entry: Location = format!("s3://{bucket}/smoke/{run_id}/sample.d")
+        .parse()
+        .unwrap();
 
     let tmp = tempfile::TempDir::new().unwrap();
     let tdf = tmp.path().join("analysis.tdf");
@@ -40,13 +46,13 @@ fn stage_remote_prefix_against_minio() {
     std::fs::write(&tdf, b"fake-tdf-payload").unwrap();
     std::fs::write(&tdf_bin, b"fake-tdf-bin-payload").unwrap();
 
-    tims_stage::upload_file(&tdf, &format!("{entry}/analysis.tdf")).unwrap();
-    tims_stage::upload_file(&tdf_bin, &format!("{entry}/analysis.tdf_bin")).unwrap();
+    tims_stage::upload_file(&tdf, &entry.join("analysis.tdf")).unwrap();
+    tims_stage::upload_file(&tdf_bin, &entry.join("analysis.tdf_bin")).unwrap();
 
     // Manifest-driven staging fetches exactly the declared members, by real
     // name, into `<tempdir>/sample.d/`.
     let manifest = Manifest {
-        entry: entry.parse().unwrap(),
+        entry: entry.to_string().parse().unwrap(),
         required: vec![
             format!("{entry}/analysis.tdf").parse().unwrap(),
             format!("{entry}/analysis.tdf_bin").parse().unwrap(),
@@ -56,7 +62,10 @@ fn stage_remote_prefix_against_minio() {
     };
 
     let backend = tims_stage::PerRunTempdir::new(tims_stage::StagingConfig::default()).unwrap();
-    let source = tims_stage::RawSource::Remote { uri: entry.clone() };
+    let Location::Remote(uri) = entry else {
+        panic!("an s3:// URI is remote");
+    };
+    let source = tims_stage::RawSource::Remote { uri };
     let staged = tims_stage::stage(&backend, &source, &manifest).unwrap();
     let entry_dir = staged.source().entry_path();
 

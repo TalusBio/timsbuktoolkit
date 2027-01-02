@@ -1,18 +1,14 @@
-//! Decision-tree resolution from URI string to Resolved branch.
+//! Decision-tree resolution from a [`Location`] to a [`Resolved`] branch.
 //!
 //! See `docs/superpowers/specs/2026-04-21-s3-staging-design.md` §"Resolution
 //! decision tree".
 
-use crate::error::{
-    StageError,
-    redact_uri,
-};
+use crate::common::transport_err;
+use crate::error::StageError;
 use crate::load::RawInput;
-use crate::uri::{
-    NameKind,
-    parse_uri_shape,
-    sidecar_of,
-};
+use crate::location::Location;
+use std::ffi::OsStr;
+
 use timscentroid::{
     StorageLocation,
     StorageProvider,
@@ -24,69 +20,78 @@ pub enum Resolved {
     Idx { loc: StorageLocation },
     /// A raw artifact: a local or remote `.d`/`.mzML`/…, or a tar of a `.d`.
     /// The reader is picked from the URI when its files are staged.
-    Raw(RawInput),
+    Raw(Box<RawInput>),
 }
 
-/// Resolve a URI to a concrete Resolved variant. May perform at most one
+/// Resolve a location to a concrete [`Resolved`] variant. May perform at most one
 /// remote round-trip: a HEAD for `<sidecar_uri>/metadata.json`. No staging
 /// or downloading happens here.
-pub fn resolve(uri: &str) -> Result<Resolved, StageError> {
-    let shape = parse_uri_shape(uri)?;
-
+pub fn resolve(location: &Location) -> Result<Resolved, StageError> {
     // If user already pointed at an .idx, no sidecar hunt.
-    if shape.name == NameKind::Idx {
+    if ArtifactKind::of(location) == ArtifactKind::Idx {
         return Ok(Resolved::Idx {
-            loc: idx_location_for(uri)?,
+            loc: location.as_storage()?,
         });
     }
 
     // Check for an .idx sidecar. The `.idx` is a DIRECTORY containing
     // `metadata.json` + parquet shards; probe by existence of that metadata
     // file inside the directory.
-    let sidecar = sidecar_of(uri);
+    let sidecar = sidecar_of(location);
     if sidecar_ready(&sidecar)? {
         return Ok(Resolved::Idx {
-            loc: idx_location_for(&sidecar)?,
+            loc: sidecar.as_storage()?,
         });
     }
 
     // No sidecar: a raw artifact. Its source (in place, object store, tar)
-    // follows from the URI's shape; which reader opens it is the registry's
+    // follows from its name; which reader opens it is the registry's
     // call, not this one.
-    Ok(Resolved::Raw(RawInput::from_uri(uri)?))
+    Ok(Resolved::Raw(Box::new(RawInput::new(location)?)))
 }
 
-/// Build a `StorageLocation` that ROOTS at the `.idx` directory itself.
-/// For local paths: `StorageLocation::Local(<path>)`. For remote URIs:
-/// `StorageLocation::Url(<uri>)`.
-fn idx_location_for(idx_uri: &str) -> Result<StorageLocation, StageError> {
-    let trimmed = idx_uri.trim_end_matches('/');
-    if crate::uri::is_remote_uri(trimmed) {
-        StorageLocation::from_url(trimmed)
-            .map_err(|e| StageError::InvalidUri(format!("{idx_uri}: {e}")))
-    } else {
-        Ok(StorageLocation::from_path(trimmed))
+/// Where the saved index of a raw artifact goes: `sample.d.idx`, next to it.
+pub fn sidecar_of(raw: &Location) -> Location {
+    raw.with_suffix(".idx")
+}
+
+/// What kind of artifact a location names, by suffix.
+///
+/// Only two categories matter to staging/resolution: a prebuilt `.idx`, a
+/// `.tar` container, or `Raw` -- any vendor artifact. Vendor SHAPE (`.d`,
+/// `.mzML`, `.wiff`) is NOT classified here; that lives in each reader's
+/// `sniff`, which rejects genuinely unknown formats at dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtifactKind {
+    Idx,
+    Raw,
+    Tar,
+}
+
+impl ArtifactKind {
+    pub(crate) fn of(location: &Location) -> Self {
+        let name = location.file_name().map(OsStr::to_string_lossy);
+        let name = name.as_deref().unwrap_or_default();
+        if name.ends_with(".idx") {
+            Self::Idx
+        } else if name.ends_with(".tar") {
+            Self::Tar
+        } else {
+            Self::Raw
+        }
     }
 }
 
 /// Probe whether an `.idx` directory is ready by checking for its
 /// `metadata.json`. Uses the non-creating `StorageProvider::open` so we
 /// don't inadvertently materialize local directories during resolution.
-fn sidecar_ready(sidecar_uri: &str) -> Result<bool, StageError> {
-    let loc = match idx_location_for(sidecar_uri) {
-        Ok(l) => l,
-        Err(_) => return Ok(false),
-    };
-    let provider = match StorageProvider::open(loc) {
-        Ok(p) => p,
-        Err(_) => return Ok(false),
+fn sidecar_ready(sidecar: &Location) -> Result<bool, StageError> {
+    let Ok(provider) = StorageProvider::open(sidecar.as_storage()?) else {
+        return Ok(false);
     };
     provider
         .exists("metadata.json")
-        .map_err(|e| StageError::Transport {
-            uri: redact_uri(sidecar_uri),
-            source: e,
-        })
+        .map_err(transport_err(&sidecar.to_string()))
 }
 
 #[cfg(test)]
@@ -105,10 +110,24 @@ mod tests {
     }
 
     #[test]
+    fn the_suffix_says_what_an_artifact_is() {
+        for (text, kind) in [
+            ("/tmp/sample.d", ArtifactKind::Raw),
+            ("/tmp/sample.d/", ArtifactKind::Raw),
+            ("/data/foo.mzML", ArtifactKind::Raw),
+            ("/tmp/some.txt", ArtifactKind::Raw),
+            ("s3://bkt/sample.d.tar", ArtifactKind::Tar),
+            ("s3://bkt/sample.d.idx/", ArtifactKind::Idx),
+        ] {
+            assert_eq!(ArtifactKind::of(&text.parse().unwrap()), kind, "{text}");
+        }
+    }
+
+    #[test]
     fn local_idx_resolves_directly() {
         let dir = TempDir::new().unwrap();
         let idx = fake_idx_dir(dir.path(), "sample.d.idx");
-        let r = resolve(idx.to_str().unwrap()).unwrap();
+        let r = resolve(&Location::Local(idx)).unwrap();
         assert!(matches!(r, Resolved::Idx { .. }));
     }
 
@@ -118,7 +137,7 @@ mod tests {
         let dotd = dir.path().join("sample.d");
         std::fs::create_dir(&dotd).unwrap();
         fake_idx_dir(dir.path(), "sample.d.idx");
-        let r = resolve(dotd.to_str().unwrap()).unwrap();
+        let r = resolve(&Location::Local(dotd)).unwrap();
         assert!(matches!(r, Resolved::Idx { .. }));
     }
 
@@ -127,7 +146,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let dotd = dir.path().join("sample.d");
         std::fs::create_dir(&dotd).unwrap();
-        let r = resolve(dotd.to_str().unwrap()).unwrap();
+        let r = resolve(&Location::Local(dotd)).unwrap();
         assert!(matches!(r, Resolved::Raw(_)));
     }
 
@@ -136,7 +155,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let tar = dir.path().join("sample.d.tar");
         std::fs::write(&tar, b"fake").unwrap();
-        let r = resolve(tar.to_str().unwrap()).unwrap();
+        let r = resolve(&Location::Local(tar)).unwrap();
         let Resolved::Raw(input) = r else {
             panic!("a tar resolves to a raw input");
         };
@@ -150,7 +169,7 @@ mod tests {
         let dotd = dir.path().join("sample.d");
         std::fs::create_dir(&dotd).unwrap();
         std::fs::create_dir(dir.path().join("sample.d.idx")).unwrap();
-        let r = resolve(dotd.to_str().unwrap()).unwrap();
+        let r = resolve(&Location::Local(dotd)).unwrap();
         assert!(
             matches!(r, Resolved::Raw(_)),
             "empty .idx dir should not shortcut; got {:?}",

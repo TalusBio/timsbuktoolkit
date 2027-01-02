@@ -154,7 +154,7 @@ It writes:
 - `experiment_library.mzspeclib.txt.gz`: the peptides at or below
   `--library-qvalue`, to search the same files again with. Each has a new decoy, and
   the decoys that passed go in too. Everything about all of them is predicted.
-- `merge_summary.json`: the runs that went in.
+- `merge_summary.json`: the runs that went in. It is written last.
 
 A search with that library reports two q-values. `run_qvalue` compares the
 peptide with the decoys of that run. `qvalue`, the one to filter on, is the worse
@@ -163,6 +163,14 @@ of it and the q-value over the experiment.
 The q-values over the experiment come from the rows the searches wrote.
 `--max-qvalue 1` writes them all; the default leaves out those above 0.5, which
 in a run where little passes can be most of it.
+
+The inputs and the output can be `s3://` folders; the shell does not expand `*` there,
+so name each run. A merge replaces an earlier one (`--overwrite`) only once it is complete.
+A store takes the files one by one: after a failed upload the folder has no `merge_summary.json`,
+but can be merged if it has a `precursors.parquet`.
+
+A merge into a local folder writes to `timsseek-merge-<time>.partial` in it until it is done. If one is
+interrupted, the next clears what it left. Do not run two into one folder at once.
 
 Runs are told apart by name: the file's, or one given in front of it, as in
 `--raw-inputs plate2_A01::plate2/A01.d`. Two inputs of one name are an error.
@@ -180,7 +188,7 @@ added, and its shift is in `sequence`.
 
 ## S3 inputs
 
-A search accepts `s3://` URIs anywhere a path is accepted (AWS / MinIO / R2). `.d` can be a directory, `.tar`, or S3 prefix; `.idx` sidecars short-circuit staging.
+`search` and `merge` accept `s3://` URIs for their inputs and outputs (AWS / MinIO / R2). `.d` can be a directory, `.tar`, or S3 prefix; `.idx` sidecars short-circuit staging.
 
 ```bash
 timsseek search --raw-inputs s3://bkt/sample.d.tar \
@@ -192,7 +200,7 @@ A proteome build takes minutes and reports as it goes: a progress bar per phase 
 
 Not supported by `library predict` right now, having been dropped along with the separate `speclib_build_cli`:
 
-- **Remote paths.** The input and `--out` are filesystem paths; a remote URI is rejected by name rather than staged. Build locally and copy.
+- **Remote paths.** The input and `--out` are filesystem paths; a remote URI is rejected rather than staged. Build locally and copy.
 - **Choosing an acquisition or chromatography context.** Spectra use one fixed setting, [`ACQUISITION`](rust/timsseek_cli/src/build_library.rs). Retention times use the model's index.
 - **Fragment filters** beyond `--min-intensity` and `--max-fragments`: no minimum transition count and no fragment *m/z* bounds.
 - **Decoy generation.** `--decoy-method pseudo-reverse|shuffle` and `--decoy-seed` apply to FASTA and peptide TSV builds. Generated decoys are predicted by default; `--no-decoys` disables generation but retains supplied decoys. A decoy never has the sequence of a target: a reversal that does is left out, a shuffle is tried again. A target can stay without a decoy. Supplied target and decoy rows must share an integer `decoy_group` and charge; each group has one target and at most one supplied decoy. Targets without a group get unique numeric IDs. Peptide TSV builds require an mzSpecLib output suffix so the groups survive serialization.

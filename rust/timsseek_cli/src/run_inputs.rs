@@ -7,10 +7,6 @@
 //! different points.
 
 use std::collections::HashMap;
-use std::path::{
-    Path,
-    PathBuf,
-};
 
 use crate::artifacts::built_library_path;
 use crate::cli::SearchArgs;
@@ -23,13 +19,12 @@ use crate::config::{
 };
 use crate::errors::CliError;
 use tims_stage::{
+    LocalPath,
+    Location,
     NamedRun,
-    expand_local_uri,
-    is_remote_uri,
 };
 
-/// A run's inputs after the merge, with `~` expanded so validation, staging and
-/// existence probes all see the same spelling.
+/// A run's inputs after the merge.
 ///
 /// Holds what the pipeline opens. An input a run records without opening is read
 /// from the merged [`Config`], which is what `config_used.json` is written from.
@@ -37,36 +32,36 @@ use tims_stage::{
 pub struct ResolvedInputs {
     pub raw_inputs: Vec<NamedRun>,
     pub library: LibrarySource,
-    pub calib_lib_uri: Option<String>,
-    pub output_uri: String,
+    pub calib_lib: Option<Location>,
+    pub output: Location,
     pub overwrite: bool,
 }
 
 /// Where the library a run scores against comes from.
 ///
-/// Not an `Option<String>` with the FASTA read from elsewhere, because the two
+/// Not an `Option<Location>` with the FASTA read from elsewhere, because the two
 /// are one decision: a run has exactly one library and either opens it or
 /// predicts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibrarySource {
     /// A library file, named by `--speclib-uri` or `[input]`. May be remote.
-    File(String),
+    File(Location),
     /// No library was named, so one is predicted from this sequence database and
     /// never written down.
-    Fasta(PathBuf),
+    Fasta(LocalPath),
     /// The library to search is not on disk yet, so `--build-if-missing`
     /// predicts one from this sequence database, writes it to `out`, and opens
     /// what it wrote. Local only: writing is done through the filesystem.
-    Build { out: PathBuf, fasta: PathBuf },
+    Build { out: LocalPath, fasta: LocalPath },
 }
 
 /// Whether the library a run named is already there.
 ///
 /// Injected so the routing table can be exercised without touching a filesystem
 /// or making a network round trip; the run itself passes
-/// [`probe_uri_exists`](crate::output_sink::probe_uri_exists), which is the same
-/// probe the collision check uses and answers for remote URIs too.
-type ExistsFn<'a> = &'a dyn Fn(&str) -> Result<bool, CliError>;
+/// [`exists`](crate::output_sink::exists), which is the same
+/// probe the collision check uses and answers for a store too.
+type ExistsFn<'a> = &'a dyn Fn(&Location) -> Result<bool, CliError>;
 
 /// Which of the three supplies the library.
 ///
@@ -84,18 +79,17 @@ fn library_source(
     input: Option<&InputConfig>,
     sequences: Option<&SequencesConfig>,
     build_if_missing: bool,
-    output_uri: &str,
+    output: &Location,
     exists: ExistsFn<'_>,
 ) -> Result<LibrarySource, CliError> {
-    let fasta = sequences.map(|SequencesConfig { fasta }| expand_local_path(fasta));
+    let fasta = sequences.map(|SequencesConfig { fasta }| fasta.clone());
     match (input, fasta) {
         (Some(InputConfig::Speclib { uri }), fasta) => {
-            let uri = expand_local_uri(uri);
             // The probe is skipped without the flag: the library is opened
             // either way, and `validate_inputs` is where a missing one is
             // reported.
-            if !build_if_missing || exists(&uri)? {
-                return Ok(LibrarySource::File(uri));
+            if !build_if_missing || exists(uri)? {
+                return Ok(LibrarySource::File(uri.clone()));
             }
             let Some(fasta) = fasta else {
                 return Err(CliError::Config {
@@ -106,22 +100,18 @@ fn library_source(
                     ),
                 });
             };
-            reject_remote_build(&uri)?;
             Ok(LibrarySource::Build {
-                out: PathBuf::from(uri),
+                out: build_path(uri)?,
                 fasta,
             })
         }
         // A derived library is an output of the run rather than an input it was
         // pointed at, so it is not probed here: the collision check reports one
         // an earlier run left behind, alongside every other artifact in the way.
-        (None, Some(fasta)) if build_if_missing => {
-            reject_remote_build(output_uri)?;
-            Ok(LibrarySource::Build {
-                out: built_library_path(output_uri, &fasta),
-                fasta,
-            })
-        }
+        (None, Some(fasta)) if build_if_missing => Ok(LibrarySource::Build {
+            out: built_library_path(&build_path(output)?, &fasta),
+            fasta,
+        }),
         (None, Some(fasta)) => Ok(LibrarySource::Fasta(fasta)),
         (None, None) => Err(CliError::Config {
             message: "No library and no sequences provided; either name a library with \
@@ -138,22 +128,13 @@ fn library_source(
 /// The same limitation `library predict` states for `--out`, reached the same way:
 /// a search stages the remote inputs it *reads*, and staging a write back is a
 /// separate piece of machinery.
-fn reject_remote_build(destination: &str) -> Result<(), CliError> {
-    if !is_remote_uri(destination) {
-        return Ok(());
-    }
-    Err(CliError::Config {
+fn build_path(destination: &Location) -> Result<LocalPath, CliError> {
+    LocalPath::try_from(destination.clone()).map_err(|error| CliError::Config {
         message: format!(
-            "{destination} is a remote URI, and --build-if-missing writes a library through the \
-             filesystem. Build it locally with `timsseek library predict`, upload it, and name it \
-             with --speclib-uri."
+            "{error}: --build-if-missing writes a library through the filesystem. Build it \
+             locally with `timsseek library predict`, upload it, and name it with --speclib-uri."
         ),
     })
-}
-
-/// `~` expanded on a path, so a FASTA is spelled the way every URI is.
-fn expand_local_path(path: &Path) -> PathBuf {
-    PathBuf::from(expand_local_uri(&path.to_string_lossy()))
 }
 
 /// Merge the command line into `config`, then read the run's inputs back out of
@@ -217,38 +198,33 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     }
 }
 
-/// Read each `[NAME::]URI`; no two may share a name.
-fn name_runs(inputs: &[String]) -> Result<Vec<NamedRun>, CliError> {
-    let mut named: Vec<NamedRun> = Vec::with_capacity(inputs.len());
+/// Each run has an output folder by its name, so no two may share one.
+fn reject_shared_names(inputs: &[NamedRun]) -> Result<(), CliError> {
     let mut seen = HashMap::with_capacity(inputs.len());
     for input in inputs {
-        let input: NamedRun = input.parse()?;
-        if let Some(first) = seen.insert(input.run_id.clone(), input.uri.clone()) {
+        if let Some(first) = seen.insert(&input.run_id, &input.location) {
             let message = format!(
                 "two raw inputs are named {:?}; tell them apart with NAME::PATH:\n  - {first}\n  - {}",
-                input.run_id, input.uri
+                input.run_id, input.location
             );
             return Err(CliError::Config { message });
         }
-        named.push(input);
     }
-    Ok(named)
+    Ok(())
 }
 
 fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, CliError> {
-    let raw_inputs = match &config.analysis.raw_inputs {
-        Some(inputs) => name_runs(inputs)?,
-        None => {
-            return Err(CliError::Config {
+    let Some(raw_inputs) = config.analysis.raw_inputs.clone() else {
+        return Err(CliError::Config {
                 message: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
             });
-        }
     };
+    reject_shared_names(&raw_inputs)?;
 
     // Ahead of the library, which is named after the output directory when
     // `--build-if-missing` was given nowhere else to write it.
-    let output_uri = match &config.output {
-        Some(output) => expand_local_uri(&output.uri),
+    let output = match &config.output {
+        Some(output) => output.uri.clone(),
         None => {
             return Err(CliError::Config {
                 message: "No output directory specified".to_string(),
@@ -260,19 +236,19 @@ fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, Cli
         config.input.as_ref(),
         config.sequences.as_ref(),
         args.build_if_missing,
-        &output_uri,
-        &crate::output_sink::probe_uri_exists,
+        &output,
+        &crate::output_sink::exists,
     )?;
-    let calib_lib_uri = config
+    let calib_lib = config
         .calibration_library
         .as_ref()
-        .map(|library| expand_local_uri(&library.uri));
+        .map(|library| library.uri.clone());
 
     Ok(ResolvedInputs {
         raw_inputs,
         library,
-        calib_lib_uri,
-        output_uri,
+        calib_lib,
+        output,
         overwrite: args.overwrite,
     })
 }
@@ -289,7 +265,7 @@ mod tests {
 
     /// The library a run resolved to, for the runs that name a file.
     fn file(uri: &str) -> LibrarySource {
-        LibrarySource::File(uri.to_string())
+        LibrarySource::File(uri.parse().unwrap())
     }
 
     /// One row of the routing table: what was named, whether the named library
@@ -315,16 +291,16 @@ mod tests {
         exists: bool,
     ) -> Result<LibrarySource, CliError> {
         let input = uri.map(|uri| InputConfig::Speclib {
-            uri: uri.to_string(),
+            uri: uri.parse().unwrap(),
         });
         let sequences = fasta.map(|fasta| SequencesConfig {
-            fasta: PathBuf::from(fasta),
+            fasta: fasta.parse().unwrap(),
         });
         library_source(
             input.as_ref(),
             sequences.as_ref(),
             build_if_missing,
-            output_uri,
+            &output_uri.parse().unwrap(),
             &move |_| Ok(exists),
         )
     }
@@ -332,28 +308,29 @@ mod tests {
     /// The library a run builds, for the rows that predict one and write it.
     fn build(out: &str, fasta: &str) -> LibrarySource {
         LibrarySource::Build {
-            out: PathBuf::from(out),
-            fasta: PathBuf::from(fasta),
+            out: out.parse().unwrap(),
+            fasta: fasta.parse().unwrap(),
         }
     }
 
-    fn uris(resolved: &ResolvedInputs) -> Vec<&str> {
+    fn uris(resolved: &ResolvedInputs) -> Vec<String> {
         resolved
             .raw_inputs
             .iter()
-            .map(|input| input.uri.as_str())
+            .map(|input| input.location.to_string())
             .collect()
     }
 
     #[test]
     fn two_runs_of_one_name_need_telling_apart() {
-        let names = |inputs: [&str; 2]| name_runs(&inputs.map(str::to_owned));
+        let names =
+            |inputs: [&str; 2]| reject_shared_names(&inputs.map(|input| input.parse().unwrap()));
         let error = names(["day1/A01.d", "day2/A01.d"]).unwrap_err().to_string();
         assert!(
             error.contains("day1/A01.d") && error.contains("day2/A01.d"),
             "{error}"
         );
-        assert_eq!(names(["day1/A01.d", "d2::day2/A01.d"]).unwrap().len(), 2);
+        names(["day1/A01.d", "d2::day2/A01.d"]).unwrap();
     }
 
     /// The arguments of a `timsseek search` command line.
@@ -415,7 +392,7 @@ uri = "config_results"
         .unwrap();
 
         assert_eq!(resolved.library, file("from_flag.ndjson"));
-        assert_eq!(resolved.output_uri, "flag_results");
+        assert_eq!(resolved.output, "flag_results".parse().unwrap());
         assert_eq!(uris(&resolved), ["from_flag.d"]);
     }
 
@@ -432,12 +409,12 @@ uri = "config_results"
 "#,
         );
         let mut config = config;
-        config.analysis.raw_inputs = Some(vec!["from_config.d".to_string()]);
+        config.analysis.raw_inputs = Some(vec!["from_config.d".parse().unwrap()]);
 
         let resolved = resolve(&[], config).unwrap();
 
         assert_eq!(resolved.library, file("from_config.ndjson"));
-        assert_eq!(resolved.output_uri, "config_results");
+        assert_eq!(resolved.output, "config_results".parse().unwrap());
         assert_eq!(uris(&resolved), ["from_config.d"]);
     }
 
@@ -506,7 +483,7 @@ uri = "config_results"
         );
         assert_eq!(
             route(None, Some("proteome.fasta"), false, false).expect("a FASTA alone resolves"),
-            LibrarySource::Fasta(PathBuf::from("proteome.fasta")),
+            LibrarySource::Fasta("proteome.fasta".parse().unwrap()),
             "a lone FASTA is predicted into memory and never written down"
         );
     }
@@ -591,12 +568,7 @@ uri = "config_results"
         assert_eq!(
             route_into("results", None, Some("/seq/proteome.fasta"), true, false)
                 .expect("a FASTA and the flag resolve"),
-            build(
-                &PathBuf::from("results")
-                    .join("proteome.mzspeclib.txt.gz")
-                    .to_string_lossy(),
-                "/seq/proteome.fasta"
-            )
+            build("results/proteome.mzspeclib.txt.gz", "/seq/proteome.fasta")
         );
     }
 
@@ -646,7 +618,7 @@ uri = "config_results"
         );
         assert_eq!(
             resolved.library,
-            LibrarySource::Fasta(PathBuf::from("proteome.fasta"))
+            LibrarySource::Fasta("proteome.fasta".parse().unwrap())
         );
     }
 
@@ -693,8 +665,8 @@ uri = "config_results"
         )
         .unwrap();
         assert_eq!(
-            from_flag.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt")
+            from_flag.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap())
         );
 
         let from_config = resolve(
@@ -706,8 +678,8 @@ uri = "config_results"
         )
         .unwrap();
         assert_eq!(
-            from_config.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt")
+            from_config.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap())
         );
     }
 
@@ -732,8 +704,8 @@ uri = "config_results"
         .unwrap();
         assert_eq!(resolved.library, file("flag.mzspeclib.txt"));
         assert_eq!(
-            resolved.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt"),
+            resolved.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap()),
             "the flag replaced the library, not the calibration library"
         );
     }
@@ -756,18 +728,18 @@ uri = "config_results"
 
         assert_eq!(
             resolved.library,
-            LibrarySource::Fasta(PathBuf::from("proteome.fasta"))
+            LibrarySource::Fasta("proteome.fasta".parse().unwrap())
         );
         assert_eq!(
-            resolved.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt")
+            resolved.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap())
         );
         assert_eq!(
             merged
                 .calibration_library
                 .as_ref()
-                .map(|input| input.uri.as_str()),
-            Some("calib.mzspeclib.txt"),
+                .map(|input| input.uri.to_string()),
+            Some("calib.mzspeclib.txt".to_owned()),
             "config_used.json must retain the independent calibration input"
         );
         let encoded = serde_json::to_string(&merged).unwrap();
@@ -801,7 +773,7 @@ uri = "config_results"
         );
         assert_eq!(
             merged.sequences.map(|sequences| sequences.fasta),
-            Some(PathBuf::from("proteome.fasta"))
+            Some("proteome.fasta".parse().unwrap())
         );
     }
 
@@ -818,7 +790,7 @@ uri = "config_results"
         );
         assert_eq!(
             merged.sequences.map(|sequences| sequences.fasta),
-            Some(PathBuf::from("config.fasta"))
+            Some("config.fasta".parse().unwrap())
         );
     }
 
@@ -839,7 +811,7 @@ uri = "config_results"
         );
         assert_eq!(
             merged.sequences.map(|sequences| sequences.fasta),
-            Some(PathBuf::from("flag.fasta"))
+            Some("flag.fasta".parse().unwrap())
         );
     }
 

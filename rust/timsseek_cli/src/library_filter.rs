@@ -61,19 +61,22 @@ pub(crate) struct Probed {
     pub(crate) range: Option<TupleRange<f64>>,
     /// The resolved input, holding whatever the probe staged; load it with
     /// [`timsquery::load_resolved`] so nothing is fetched twice. `None` when
-    /// the URI did not resolve: the index load reports that.
+    /// it did not resolve: the index load reports that.
     pub(crate) input: Option<tims_stage::Resolved>,
 }
 
-/// Resolve `uri` and read its fragmented range. Never an error: a failure
+/// Resolve `raw` and read its fragmented range. Never an error: a failure
 /// leaves the range unknown and the run goes on unfiltered.
-pub(crate) fn probe_input(uri: &str, backend: &dyn tims_stage::StagingBackend) -> Probed {
+pub(crate) fn probe_input(
+    raw: &tims_stage::Location,
+    backend: &dyn tims_stage::StagingBackend,
+) -> Probed {
     let step = timsseek::scoring::timings::TimedStep::begin("Reading isolation windows");
-    let mut input = match tims_stage::resolve(&tims_stage::canonical_uri(uri)) {
+    let mut input = match tims_stage::resolve(&raw.canonical()) {
         Ok(input) => input,
         Err(error) => {
             step.finish_with(format_args!("unavailable"));
-            log_unfiltered(uri, &error);
+            log_unfiltered(raw, &error);
             return Probed {
                 range: None,
                 input: None,
@@ -87,7 +90,7 @@ pub(crate) fn probe_input(uri: &str, backend: &dyn tims_stage::StagingBackend) -
         }
         Err(error) => {
             step.finish_with(format_args!("unavailable"));
-            log_unfiltered(uri, &error);
+            log_unfiltered(raw, &error);
             None
         }
     };
@@ -97,9 +100,9 @@ pub(crate) fn probe_input(uri: &str, backend: &dyn tims_stage::StagingBackend) -
     }
 }
 
-fn log_unfiltered(uri: &str, error: &dyn std::fmt::Display) {
+fn log_unfiltered(raw: &tims_stage::Location, error: &dyn std::fmt::Display) {
     info!(
-        "No metadata-only isolation scheme for {uri} ({error}); the library is read without a \
+        "No metadata-only isolation scheme for {raw} ({error}); the library is read without a \
          precursor filter"
     );
 }

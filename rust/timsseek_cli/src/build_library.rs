@@ -32,6 +32,10 @@ use msspeculator_inference::{
     stream_library,
     write_library,
 };
+use tims_stage::{
+    LocalPath,
+    Location,
+};
 use timsquery::models::PrecursorFilter;
 use timsseek::DecoyPolicy;
 use tracing::info;
@@ -45,13 +49,14 @@ use crate::config::BuildConfig;
 use crate::errors::CliError;
 use crate::predicted_library::{
     self,
+    ExperimentQvalues,
     PredictedLibrary,
 };
 
 /// A FASTA, and which precursors to make of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fasta {
-    pub path: PathBuf,
+    pub path: LocalPath,
     pub digest: ResolvedDigest,
 }
 
@@ -73,15 +78,15 @@ pub struct FastaPrediction {
 pub struct ResolvedBuild {
     pub input: BuildInput,
     pub settings: ResolvedPrediction,
-    pub out: PathBuf,
-    pub config_out: Option<PathBuf>,
+    pub out: LocalPath,
+    pub config_out: Option<LocalPath>,
     pub overwrite: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BuildInput {
     Fasta(Fasta),
-    Peptides(PathBuf),
+    Peptides(LocalPath),
 }
 
 impl BuildInput {
@@ -152,7 +157,7 @@ fn settings_error(error: anyhow::Error) -> CliError {
     }
 }
 
-fn resolve_fasta(path: PathBuf, chosen: LibrarySettings) -> Result<FastaPrediction, CliError> {
+fn resolve_fasta(path: LocalPath, chosen: LibrarySettings) -> Result<FastaPrediction, CliError> {
     let LibrarySettings { digest, prediction } = chosen.or(our_defaults());
     let digest = digest.resolve().map_err(settings_error)?;
     Ok(FastaPrediction {
@@ -178,7 +183,7 @@ pub(crate) fn resolve_prediction(
 /// `ReferenceLibrary::try_from` warns about. Reading the policy here
 /// instead would override a `decoys = false` the user wrote down.
 pub fn resolve_search_prediction(
-    fasta: PathBuf,
+    fasta: LocalPath,
     library: Option<&LibrarySettings>,
 ) -> Result<FastaPrediction, CliError> {
     resolve_fasta(fasta, library.cloned().unwrap_or_default())
@@ -192,8 +197,8 @@ pub fn resolve_search_prediction(
 /// reproduce, and the two routes writing the same pair of files means a library
 /// is the same artifact whichever command made it.
 pub(crate) fn resolve_search_build(
-    out: PathBuf,
-    fasta: PathBuf,
+    out: LocalPath,
+    fasta: LocalPath,
     library: Option<&LibrarySettings>,
     overwrite: bool,
 ) -> Result<ResolvedBuild, CliError> {
@@ -205,32 +210,6 @@ pub(crate) fn resolve_search_build(
         out,
         overwrite,
     })
-}
-
-/// A build reads and writes the filesystem directly, so a remote URI is
-/// rejected by name rather than reaching `File::open` and surfacing as "No such
-/// file or directory".
-///
-/// The staging machinery a search uses is right here in this crate, so wiring it
-/// through is a small change rather than an impossible one; until then the
-/// limitation is stated instead of discovered.
-fn reject_remote_paths(resolved: &ResolvedBuild) -> Result<(), CliError> {
-    for (name, path) in [
-        ("the input", resolved.input.path()),
-        ("--out", &resolved.out),
-    ] {
-        let uri = path.to_string_lossy();
-        if tims_stage::is_remote_uri(&uri) {
-            return Err(CliError::Config {
-                message: format!(
-                    "{name} {uri} is a remote URI, and library predict reads and writes local \
-                     paths only. Build locally and copy, or run a search with --speclib-uri, \
-                     which does stage remote inputs."
-                ),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// Refuse to replace an existing library unless asked.
@@ -264,7 +243,7 @@ fn reject_existing_output(resolved: &ResolvedBuild) -> Result<(), CliError> {
 /// `--config-out <path>`, `<out>.config.json` by default, `None` when
 /// `--no-config-out` was given. A dedicated negative flag rather than an empty
 /// string, so "skip the sidecar" cannot be confused with a path.
-fn sidecar_path(args: &PredictOutputArgs) -> Option<PathBuf> {
+fn sidecar_path(args: &PredictOutputArgs) -> Option<LocalPath> {
     if args.no_config_out {
         return None;
     }
@@ -273,12 +252,13 @@ fn sidecar_path(args: &PredictOutputArgs) -> Option<PathBuf> {
         .or_else(|| Some(default_sidecar(&args.out)))
 }
 
+/// What a library's sidecar has after the library's own name.
+pub(crate) const SIDECAR_SUFFIX: &str = ".config.json";
+
 /// The sidecar that belongs to a library, named after the file rather than a
 /// stem, because the suffix is what picks the format.
-pub(crate) fn default_sidecar(out: &Path) -> PathBuf {
-    let mut path = out.to_path_buf().into_os_string();
-    path.push(".config.json");
-    PathBuf::from(path)
+pub(crate) fn default_sidecar(out: &LocalPath) -> LocalPath {
+    out.with_suffix(SIDECAR_SUFFIX)
 }
 
 /// The part of `chosen` that the acquisition fragmented.
@@ -352,19 +332,19 @@ fn search_library_check(
 
 pub(crate) fn check_search_library(
     library: &Path,
-    display_name: &str,
+    location: &Location,
     prediction: &FastaPrediction,
 ) -> Result<(), CliError> {
     match search_library_check(library, prediction)? {
         LibraryCheck::Same => {
-            info!("Library {display_name} was built with the supplied prediction settings")
+            info!("Library {location} was built with the supplied prediction settings")
         }
         LibraryCheck::Different(differences) => tracing::warn!(
-            "Library {display_name} was built with different prediction settings:{}",
+            "Library {location} was built with different prediction settings:{}",
             differences_text(&differences),
         ),
         LibraryCheck::Unknown => {
-            info!("Library {display_name} carries no comparable msspeculator provenance")
+            info!("Library {location} carries no comparable msspeculator provenance")
         }
     }
     Ok(())
@@ -405,7 +385,7 @@ pub(crate) fn predict_in_memory(
     // dropped before `stream_library` is called.
     let progress = BuildProgress::new();
     let report = progress.callback();
-    let (handle, sink) = predicted_library::sink(decoys, precursor);
+    let (handle, sink) = predicted_library::sink(decoys, precursor, ExperimentQvalues::default());
     let mut fasta = prediction.fasta.clone();
     let mz_range = &mut fasta.digest.precursors.mz_range;
     *mz_range = fragmented_mz_range(*mz_range, precursor)?;
@@ -437,7 +417,6 @@ pub(crate) fn predict_in_memory(
 
 /// Predict a library and write it, with no network and no server.
 pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
-    reject_remote_paths(resolved)?;
     reject_existing_output(resolved)?;
     info!(
         "Predicting a library from {} with {}",
@@ -483,7 +462,7 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
     if let Some(path) = pending_config.as_deref() {
         rewrite_sidecar_output(path, &resolved.out)?;
     }
-    let mut artifacts = vec![(pending_out.as_path(), resolved.out.as_path())];
+    let mut artifacts = vec![(pending_out.as_path(), &*resolved.out)];
     if let (Some(pending), Some(final_path)) =
         (pending_config.as_deref(), resolved.config_out.as_deref())
     {
@@ -508,10 +487,15 @@ pub fn run(resolved: &ResolvedBuild) -> Result<(), CliError> {
 pub(crate) fn predict_peptides(
     peptides: &[DecoyGroup<'_>],
     settings: &ResolvedPrediction,
+    experiment_qvalues: ExperimentQvalues,
 ) -> Result<PredictedLibrary, CliError> {
     let progress = BuildProgress::new();
     let report = progress.callback();
-    let (handle, sink) = predicted_library::sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+    let (handle, sink) = predicted_library::sink(
+        DecoyPolicy::Never,
+        PrecursorFilter::Unrestricted,
+        experiment_qvalues,
+    );
     let request = library_request(settings, Source::Peptides(peptides), &report);
     let stats = stream_library(&request, sink).map_err(|error| CliError::LibraryBuild {
         message: format!("{error:#}"),
@@ -701,7 +685,7 @@ mod tests {
 
     fn tiny_without_decoys() -> FastaPrediction {
         let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/test_data/tiny.fasta");
-        resolve_search_prediction(fasta, Some(&with_decoys(false))).unwrap()
+        resolve_search_prediction(fasta.into(), Some(&with_decoys(false))).unwrap()
     }
 
     fn with_decoys(decoys: bool) -> LibrarySettings {
@@ -767,7 +751,7 @@ decoy_method = "pseudo-reverse"
         let library = dir.path().join("library.tsv");
         std::fs::write(&library, "PrecursorMz\tProductMz\n100.0\t200.0\n").unwrap();
         std::fs::write(
-            default_sidecar(&library),
+            default_sidecar(&library.clone().into()),
             serde_json::to_vec(&predicted.provenance.to_json()).unwrap(),
         )
         .unwrap();
@@ -904,24 +888,9 @@ model = "from-config.safetensors"
     /// `ResolvedBuild` for the guards, which read only the two paths.
     fn paths(input: &str, out: &str) -> ResolvedBuild {
         let mut resolved = resolve_build(&args(&[]), &BuildConfig::default()).unwrap();
-        resolved.input = BuildInput::Peptides(PathBuf::from(input));
-        resolved.out = PathBuf::from(out);
+        resolved.input = BuildInput::Peptides(input.parse().unwrap());
+        resolved.out = out.parse().unwrap();
         resolved
-    }
-
-    /// A remote URI is named, not left to surface as a missing file. A search
-    /// stages these; a build does not.
-    #[test]
-    fn a_remote_path_is_rejected_by_name() {
-        for (flag, resolved) in [
-            ("the input", paths("s3://bkt/p.fasta", "lib.mzspeclib.txt")),
-            ("--out", paths("p.fasta", "s3://bkt/lib.mzspeclib.txt")),
-        ] {
-            let err = reject_remote_paths(&resolved).expect_err("a remote URI must be rejected");
-            let msg = err.to_string();
-            assert!(msg.contains("remote URI"), "{flag}: {msg}");
-            assert!(msg.contains(flag), "names the flag: {msg}");
-        }
     }
 
     /// Predicting a proteome takes minutes, so replacing one by accident costs
@@ -952,7 +921,7 @@ model = "from-config.safetensors"
     fn an_existing_sidecar_is_not_replaced_without_asking() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("lib.mzspeclib.txt.gz");
-        let sidecar = default_sidecar(&out);
+        let sidecar = default_sidecar(&out.clone().into());
         std::fs::write(&sidecar, b"existing").unwrap();
         let mut resolved = paths("p.fasta", &out.to_string_lossy());
         resolved.config_out = Some(sidecar);
@@ -990,7 +959,8 @@ model = "from-config.safetensors"
     fn a_search_that_builds_a_library_writes_what_library_predict_would() {
         let built = resolve_build(&args(&[]), &BuildConfig::default()).unwrap();
         let searched =
-            resolve_search_build(built.out.clone(), "p.fasta".into(), None, false).unwrap();
+            resolve_search_build(built.out.clone(), "p.fasta".parse().unwrap(), None, false)
+                .unwrap();
         assert_eq!(searched, built);
     }
 
@@ -1002,7 +972,8 @@ model = "from-config.safetensors"
     fn the_decoy_policy_does_not_change_what_a_prediction_generates() {
         for configured in [false, true] {
             let library = with_decoys(configured);
-            let prediction = resolve_search_prediction("p.fasta".into(), Some(&library)).unwrap();
+            let prediction =
+                resolve_search_prediction("p.fasta".parse().unwrap(), Some(&library)).unwrap();
             assert_eq!(prediction.settings.decoys != Decoys::None, configured);
         }
     }

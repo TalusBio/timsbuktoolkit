@@ -12,7 +12,6 @@ tracing = { workspace = true }
 tempfile = { workspace = true }
 indicatif = { workspace = true }
 bytes = "1"
-url = "2"
 # RFC-3986 URIs -- matches the reader manifest's `http::Uri` members.
 http = "1"
 sha2 = "0.10"

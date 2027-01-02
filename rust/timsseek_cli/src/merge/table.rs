@@ -1,7 +1,6 @@
 //! The tables `merge` reads and writes.
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry as MapEntry;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,8 +19,14 @@ use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::WriterProperties;
-use timsseek::scoring::results_table::ResultsReader;
+use tims_stage::Location;
+use timsseek::scoring::results_table::{
+    RESULTS_FORMAT_VERSION,
+    ResultsReadError,
+    ResultsReader,
+};
 use timsseek::utils::parquet_table::TableReader;
 use tracing::warn;
 
@@ -30,12 +35,14 @@ use super::pool::{
     Entry,
     Key,
     Moments,
+    Observation,
+    OpenRun,
     Pool,
-    RUN_QVALUE,
     Ranked,
     Run,
 };
 use super::{
+    InputFiles,
     MergeError,
     ReadError,
     WriteError,
@@ -43,6 +50,10 @@ use super::{
 use crate::artifacts::{
     RESULTS_PARQUET,
     SUMMARY_JSON,
+};
+use crate::errors::{
+    JsonReadError,
+    read_json,
 };
 use crate::run_summary::SearchedRun;
 
@@ -64,20 +75,28 @@ mod columns {
     pub const RT_N: &str = "rt_n";
 }
 
+/// The keys of its metadata. Everything another merge needs is in this one file,
+/// so what it reads is of one merge even while the folder is written again.
+mod metadata {
+    /// The pooled runs, as JSON.
+    pub const RUNS: &str = "merged_runs";
+    /// The format of the results the sequences come from: runs are matched by
+    /// them, so they have to be spelled alike.
+    pub const SEQUENCE_FORMAT: &str = "results_format_version";
+}
+
 /// One finished search.
-pub(super) fn read_search(directory: &Path) -> Result<Pool, MergeError> {
+pub(super) fn read_search(folder: &Location, files: &InputFiles) -> Result<Pool, MergeError> {
     let SearchedRun {
         run_name,
         timsseek_version,
         timsseek_git_sha,
-    } = SearchedRun::read(directory)
-        .map_err(|error| MergeError::read(&directory.join(SUMMARY_JSON), error))?;
-    let path = directory.join(RESULTS_PARQUET);
-    let failed = |error| MergeError::read(&path, ReadError::Results(error));
-    let results = ResultsReader::open(&path).map_err(failed)?;
+    } = read_json(&files.path(SUMMARY_JSON))
+        .map_err(|error| MergeError::read(&folder.join(SUMMARY_JSON), error))?;
+    let failed = |error: ResultsReadError| MergeError::read(&folder.join(RESULTS_PARQUET), error);
+    let results = ResultsReader::open(&files.path(RESULTS_PARQUET)).map_err(failed)?;
     let library_rt_axis = results.library_rt_axis().to_owned();
-    let run_id: Arc<str> = run_name.as_str().into();
-    let mut entries = BTreeMap::new();
+    let mut run = OpenRun::new(&run_name);
     let mut unnamed = 0usize;
     results
         .for_each(|row| {
@@ -90,56 +109,45 @@ pub(super) fn read_search(directory: &Path) -> Result<Pool, MergeError> {
                 charge: row.charge,
                 is_target: row.is_target,
             };
-            let passed = row.qvalue <= RUN_QVALUE;
-            let entry = Entry {
-                best: Best {
-                    score: row.score,
-                    run_id: run_id.clone(),
-                    library_rt: row.library_rt,
-                },
-                n_runs_scored: 1,
-                n_runs_passed: u32::from(passed),
-                rt: row
-                    .library_rt
-                    .filter(|_| passed)
-                    .map_or_else(Moments::default, Moments::of),
+            let seen = Observation {
+                score: row.score,
+                qvalue: row.qvalue,
+                library_rt: row.library_rt,
             };
-            // A library may list a peptide twice; the run counts once.
-            match entries.entry(key) {
-                MapEntry::Vacant(slot) => {
-                    slot.insert(entry);
-                }
-                MapEntry::Occupied(mut slot) => {
-                    if entry.best.beats(&slot.get().best) {
-                        slot.insert(entry);
-                    }
-                }
-            }
+            run.observe(key, seen);
         })
         .map_err(failed)?;
     if unnamed > 0 {
-        warn!(
-            "{}: left out {unnamed} results without a readable sequence",
-            directory.display()
-        );
+        warn!("{folder}: left out {unnamed} results without a readable sequence");
     }
-    let absolute =
-        std::path::absolute(directory).map_err(|error| MergeError::read(directory, error))?;
-    Ok(Pool {
-        entries,
-        runs: vec![Run {
-            run_id: run_name,
-            path: absolute,
-            timsseek_version,
-            timsseek_git_sha,
-            library_rt_axis,
-        }],
-    })
+    let absolute = folder
+        .absolute()
+        .map_err(|error| MergeError::read(folder, error))?;
+    Ok(run.finish(Run {
+        run_id: run_name,
+        path: absolute,
+        timsseek_version,
+        timsseek_git_sha,
+        library_rt_axis,
+    }))
 }
 
 /// The table of an earlier merge.
-pub(super) fn read_precursors(path: &Path, runs: Vec<Run>) -> Result<Pool, ReadError> {
+pub(super) fn read_precursors(path: &Path) -> Result<Pool, ReadError> {
     use columns::*;
+    let table = TableReader::open(path)?;
+    let value = |key| {
+        let value = table.metadata(key);
+        value.ok_or(ReadError::MissingMetadata { key })
+    };
+    let format = value(metadata::SEQUENCE_FORMAT)?;
+    if format != RESULTS_FORMAT_VERSION.to_string() {
+        return Err(ReadError::Format {
+            found: format.to_owned(),
+        });
+    }
+    let runs: Vec<Run> =
+        serde_json::from_str(value(metadata::RUNS)?).map_err(JsonReadError::from)?;
     let run_ids: BTreeMap<&str, Arc<str>> = runs
         .iter()
         .map(|run| (run.run_id.as_str(), run.run_id.as_str().into()))
@@ -158,7 +166,7 @@ pub(super) fn read_precursors(path: &Path, runs: Vec<Run>) -> Result<Pool, ReadE
         RT_SD,
         RT_N,
     ];
-    TableReader::open(path)?.for_each_batch(&names, |batch| {
+    table.for_each_batch(&names, |batch| {
         let sequence = batch.get::<StringArray>(SEQUENCE)?;
         let charge = batch.get::<UInt8Array>(CHARGE)?;
         let is_target = batch.get::<BooleanArray>(IS_TARGET)?;
@@ -207,9 +215,22 @@ pub(super) fn read_precursors(path: &Path, runs: Vec<Run>) -> Result<Pool, ReadE
     Ok(Pool { entries, runs })
 }
 
-pub(super) fn write_precursors(path: &Path, ranked: &[Ranked<'_>]) -> Result<(), WriteError> {
+pub(super) fn write_precursors(
+    path: &Path,
+    ranked: &[Ranked<'_>],
+    runs: &[Run],
+) -> Result<(), WriteError> {
+    let metadata = [
+        (metadata::RUNS, serde_json::to_string(runs)?),
+        (
+            metadata::SEQUENCE_FORMAT,
+            RESULTS_FORMAT_VERSION.to_string(),
+        ),
+    ];
+    let metadata = metadata.map(|(key, value)| KeyValue::new(key.to_owned(), value));
     let properties = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
+        .set_key_value_metadata(Some(metadata.into()))
         .build();
     let file = File::create_new(path)?;
     let mut writer = ArrowWriter::try_new(file, precursor_batch(&[])?.schema(), Some(properties))?;
@@ -319,7 +340,7 @@ mod tests {
     fn a_merge_reads_back_as_it_was() {
         let run = |run_id: &str| Run {
             run_id: run_id.into(),
-            path: run_id.into(),
+            path: run_id.parse().unwrap(),
             timsseek_version: "0".into(),
             timsseek_git_sha: None,
             library_rt_axis: "null".into(),
@@ -353,11 +374,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("precursors.parquet");
-        write_precursors(&path, &rank(&entries)).unwrap();
-        let read = read_precursors(&path, vec![run("a"), run("b")]).unwrap();
+        write_precursors(&path, &rank(&entries), &[run("a"), run("b")]).unwrap();
+        let read = read_precursors(&path).unwrap();
         assert_eq!(read.entries, entries);
-
-        let unlisted = read_precursors(&path, vec![run("a")]).unwrap_err();
-        assert!(matches!(unlisted, ReadError::UnlistedRun { run_id } if run_id == "b"));
+        let names: Vec<_> = read.runs.iter().map(|run| run.run_id.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 }

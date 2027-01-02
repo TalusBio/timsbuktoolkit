@@ -195,7 +195,7 @@ calibration_query_rt_window_minutes = 0.083333336   # 5 seconds (5 / 60)
 # window_cap = { max_peaks = 500, window_da = 50.0 }
 
 
-## Staging controls for S3/remote raw inputs (all optional).
+## Staging controls for S3/remote inputs and outputs (all optional).
 ## Tempdirs are created under `tempdir_root` (system temp when unset);
 ## remote prefixes are capped at `max_prefix_keys` keys; `save_sidecar`
 ## persists a `.idx` next to the input so repeat runs skip the build;

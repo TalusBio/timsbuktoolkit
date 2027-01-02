@@ -326,16 +326,7 @@ fn rescore(
         "Phase 5 rescore model: {rescore_model:?}, seed salt: {}",
         rescore_seed_salt.0
     );
-    let (mut data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, plan)?;
-    let geometry = library.geometry();
-    for row in &mut data {
-        let library_row = geometry.row_of(row.scoring.identity.slot);
-        if row.scoring.identity.is_target
-            && let Some(qvalue) = geometry.experiment_qvalue(library_row)
-        {
-            row.apply_experiment_qvalue(qvalue);
-        }
-    }
+    let (data, feature_stats) = rescore_with(rescore_model, rescore_seed_salt, competed, plan)?;
     report.phase5_rescore_ms = step.finish().as_millis() as u64;
     alloc_track::snap!("Phase 5: Rescore");
     mem_log::log_phase("rescore", library, None, Candidates::None);

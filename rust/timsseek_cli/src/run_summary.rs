@@ -42,10 +42,6 @@ use timsseek::scoring::{
 };
 
 use crate::artifacts::SUMMARY_JSON;
-use crate::errors::{
-    JsonReadError,
-    read_json,
-};
 use crate::library_fingerprint::LibraryFingerprint;
 
 /// The fingerprint and load policy for the library a run searched.
@@ -213,12 +209,6 @@ pub(crate) struct SearchedRun {
     pub run_name: String,
     pub timsseek_version: String,
     pub timsseek_git_sha: Option<String>,
-}
-
-impl SearchedRun {
-    pub(crate) fn read(directory: &Path) -> Result<Self, JsonReadError> {
-        read_json(&directory.join(SUMMARY_JSON))
-    }
 }
 
 #[derive(Serialize)]
@@ -633,6 +623,7 @@ fn mz_hull(scheme: &QuadrupoleIsolationScheme) -> (f64, f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::errors::read_json;
     use std::time::Duration;
 
     use serde_json::json;
@@ -784,7 +775,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         input.write(report, dir.path()).unwrap();
         assert_eq!(
-            SearchedRun::read(dir.path()).unwrap(),
+            read_json::<SearchedRun>(&dir.path().join(SUMMARY_JSON)).unwrap(),
             SearchedRun {
                 run_name: "fixture".into(),
                 timsseek_version: env!("CARGO_PKG_VERSION").into(),

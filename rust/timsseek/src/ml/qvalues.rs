@@ -230,12 +230,30 @@ pub fn rescore_with(
     plan: &RunPlan<'_>,
 ) -> RescoreResult {
     canonicalize_and_shuffle(&mut data, plan.library(), salt);
-    match model {
+    let (mut rows, stats) = match model {
         RescoreModel::Gbm => gbm(data, plan, salt),
         RescoreModel::Lda => lda(data, plan),
         RescoreModel::Hybrid => hybrid(data, plan, salt),
         RescoreModel::Mlp => mlp(data, MlpConfig::default(), plan, salt),
+    }?;
+    let geometry = plan.library().geometry();
+    for row in rows.iter_mut().filter(|row| row.scoring.identity.is_target) {
+        let experiment = geometry.experiment_qvalue(geometry.row_of(row.scoring.identity.slot));
+        let meta = row.meta.as_mut().expect("every model assigns q-values");
+        meta.qvalue = reported_qvalue(meta.run_qvalue, experiment);
     }
+    Ok((rows, stats))
+}
+
+/// The q-value to filter a target on: it counts in a run only if it also counts
+/// in the experiment its library comes from. `experiment` is `None` in any
+/// other library.
+///
+/// For targets alone. A decoy that passed the experiment has such a q-value
+/// too, and keeps its run's: held to both, decoys go missing from the count and
+/// more of the targets that pass are wrong.
+pub fn reported_qvalue(run: f32, experiment: Option<f32>) -> f32 {
+    experiment.map_or(run, |experiment| run.max(experiment))
 }
 
 /// The shared tail of all four rescorers: rank by discriminant score, derive
@@ -699,6 +717,13 @@ impl LabelledScore for ScoredCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_is_reported_with_the_worse_of_its_qvalues() {
+        assert_eq!(reported_qvalue(0.01, None), 0.01);
+        assert_eq!(reported_qvalue(0.01, Some(0.04)), 0.04);
+        assert_eq!(reported_qvalue(0.08, Some(0.04)), 0.08);
+    }
 
     #[test]
     fn test_assign_qval() {

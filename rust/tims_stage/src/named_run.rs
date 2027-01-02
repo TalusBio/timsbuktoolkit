@@ -2,11 +2,18 @@
 
 use std::str::FromStr;
 
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use thiserror::Error;
 
-use crate::uri::expand_local_uri;
+use crate::location::{
+    Location,
+    LocationError,
+};
 
-/// One raw file and the name its results go under, read from `[NAME::]URI`.
+/// One raw file and the name its results go under, read from `[NAME::]LOCATION`.
 ///
 /// Without a name, the run takes the file's:
 ///
@@ -16,28 +23,27 @@ use crate::uri::expand_local_uri;
 /// for uri in ["day1/A01.d", "day1/A01.d/", "s3://bucket/A01.d.tar", "A01.d.idx"] {
 ///     let input: NamedRun = uri.parse()?;
 ///     assert_eq!(input.run_id, "A01");
-///     assert_eq!(input.uri, uri);
+///     assert_eq!(input.location, uri.parse()?);
 /// }
 ///
 /// let input: NamedRun = "day2_A01::s3://bucket/day2/A01.d".parse()?;
 /// assert_eq!(input.run_id, "day2_A01");
-/// assert_eq!(input.uri, "s3://bucket/day2/A01.d");
-/// # Ok::<_, tims_stage::NamedRunError>(())
+/// assert_eq!(input.location, "s3://bucket/day2/A01.d".parse()?);
+/// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// `::` is legal in a path, so text with a slash before it is one:
 ///
 /// ```
-/// # use tims_stage::NamedRun;
-/// for (text, uri) in [
+/// # use tims_stage::{Location, NamedRun};
+/// for (text, path) in [
 ///     ("/data/a::b.d", "/data/a::b.d"),
-///     ("s3://bucket/a::b.d", "s3://bucket/a::b.d"),
 ///     ("file://a::b.d", "a::b.d"),
 /// ] {
 ///     let input: NamedRun = text.parse()?;
-///     assert_eq!(input.uri, uri);
+///     assert_eq!(input.location, Location::Local(path.into()));
 /// }
-/// # Ok::<_, tims_stage::NamedRunError>(())
+/// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
 ///
 /// The name is that of a folder, and takes ASCII letters, digits, `-`, `_` and
@@ -49,11 +55,13 @@ use crate::uri::expand_local_uri;
 ///     assert!(text.parse::<NamedRun>().is_err(), "{text}");
 /// }
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct NamedRun {
     pub run_id: String,
-    /// With `~` expanded.
-    pub uri: String,
+    pub location: Location,
+    /// As it was given: whether the name was is not in the fields.
+    text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -65,32 +73,44 @@ pub enum NamedRunError {
     NameCharacters { input: String },
     #[error("raw input {input:?}: the run name {run_id:?} cannot name a folder")]
     NotAFolder { input: String, run_id: String },
-    #[error("cannot name a run after {uri:?}; pass NAME::{uri}")]
-    Unnamed { uri: String },
-    #[error("raw input {input:?} has no path")]
-    NoPath { input: String },
+    #[error("cannot name a run after {input:?}; pass NAME::{input}")]
+    Unnamed { input: String },
+    #[error("raw input {input:?}: {reason}")]
+    Location {
+        input: String,
+        reason: LocationError,
+    },
 }
 
 impl FromStr for NamedRun {
     type Err = NamedRunError;
 
     fn from_str(input: &str) -> Result<Self, NamedRunError> {
-        let (run_id, uri) = match input.split_once("::") {
-            Some((name, uri)) if !name.contains(['/', '\\']) => {
+        let locate = |text: &str| {
+            text.parse::<Location>()
+                .map_err(|reason| NamedRunError::Location {
+                    input: input.into(),
+                    reason,
+                })
+        };
+        let (run_id, location) = match input.split_once("::") {
+            Some((name, text)) if !name.contains(['/', '\\']) => {
                 let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
                 if !name.chars().all(allowed) {
                     return Err(NamedRunError::NameCharacters {
                         input: input.into(),
                     });
                 }
-                (name.to_owned(), expand_local_uri(uri))
+                (name.to_owned(), locate(text)?)
             }
             Some(_) | None => {
-                let uri = expand_local_uri(input);
-                let Some(name) = file_name(&uri) else {
-                    return Err(NamedRunError::Unnamed { uri });
+                let location = locate(input)?;
+                let Some(name) = artifact_name(&location) else {
+                    return Err(NamedRunError::Unnamed {
+                        input: input.into(),
+                    });
                 };
-                (name.to_owned(), uri)
+                (name, location)
             }
         };
         if matches!(run_id.as_str(), "" | "." | "..") {
@@ -99,18 +119,32 @@ impl FromStr for NamedRun {
                 run_id,
             });
         }
-        if uri.is_empty() {
-            return Err(NamedRunError::NoPath {
-                input: input.into(),
-            });
-        }
-        Ok(Self { run_id, uri })
+        Ok(Self {
+            run_id,
+            location,
+            text: input.into(),
+        })
+    }
+}
+
+impl TryFrom<String> for NamedRun {
+    type Error = NamedRunError;
+
+    fn try_from(text: String) -> Result<Self, NamedRunError> {
+        text.parse()
+    }
+}
+
+impl From<NamedRun> for String {
+    fn from(run: NamedRun) -> Self {
+        run.text
     }
 }
 
 /// `sample.d.tar`, `sample.d/`, `sample.d.idx/` all collapse to `sample`.
-fn file_name(uri: &str) -> Option<&str> {
-    let mut stem = uri.trim_end_matches('/').rsplit('/').next()?;
+fn artifact_name(location: &Location) -> Option<String> {
+    let name = location.file_name()?.to_string_lossy();
+    let mut stem = name.as_ref();
     // Loop so chained suffixes collapse fully. Order matters: `.idx`/`.tar`
     // come off before `.d` so they can't leave a bare `.d` behind.
     loop {
@@ -122,5 +156,5 @@ fn file_name(uri: &str) -> Option<&str> {
             break;
         }
     }
-    (!stem.is_empty()).then_some(stem)
+    (!stem.is_empty()).then(|| stem.to_owned())
 }

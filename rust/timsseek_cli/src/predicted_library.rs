@@ -12,6 +12,10 @@
 //! the finished rows come out through shared state: [`sink`] returns a handle
 //! that stays with the caller and the sink that goes into `stream_library`.
 
+use std::collections::{
+    BTreeMap,
+    HashMap,
+};
 use std::sync::{
     Arc,
     Mutex,
@@ -22,6 +26,7 @@ use anyhow::{
     Result,
     bail,
 };
+use msspeculator_core::peptide::Peptide;
 use msspeculator_inference::{
     LibraryProvenance,
     LibrarySink,
@@ -68,6 +73,23 @@ pub(crate) struct PredictedLibraryHandle {
 pub(crate) struct PredictedLibrarySink {
     shared: Arc<Mutex<Handoff>>,
     state: SinkState,
+    experiment_qvalues: ExperimentQvalues,
+}
+
+/// Experiment q-values of some of the entries, by what is predicted.
+#[derive(Debug, Default)]
+pub(crate) struct ExperimentQvalues(HashMap<Peptide, BTreeMap<(i64, bool), f32>>);
+
+impl ExperimentQvalues {
+    pub(crate) fn insert(&mut self, peptide: Peptide, charge: i64, is_decoy: bool, qvalue: f32) {
+        let entries = self.0.entry(peptide).or_default();
+        entries.insert((charge, is_decoy), qvalue);
+    }
+
+    fn of(&self, row: &SpectrumRow<'_>) -> Option<f32> {
+        let entries = self.0.get(row.peptide)?;
+        entries.get(&(row.charge, row.decoy)).copied()
+    }
 }
 
 enum SinkState {
@@ -107,6 +129,7 @@ struct Completed {
 pub(crate) fn sink(
     decoys: DecoyPolicy,
     precursor: PrecursorFilter,
+    experiment_qvalues: ExperimentQvalues,
 ) -> (PredictedLibraryHandle, PredictedLibrarySink) {
     let shared = Arc::new(Mutex::new(Handoff::default()));
     (
@@ -118,6 +141,7 @@ pub(crate) fn sink(
             state: SinkState::AwaitingHeader {
                 arena: ArenaRows::new(decoys, precursor),
             },
+            experiment_qvalues,
         },
     )
 }
@@ -198,7 +222,8 @@ impl LibrarySink for PredictedLibrarySink {
                 normalized_axis,
                 ..
             } => {
-                arena.push(PredictedRow::from_spectrum(row)?, normalized_axis);
+                let qvalue = self.experiment_qvalues.of(row);
+                arena.push(PredictedRow::from_spectrum(row)?, qvalue, normalized_axis);
                 Ok(())
             }
             SinkState::AwaitingHeader { .. } => bail!("prediction spectrum before header"),
@@ -340,7 +365,12 @@ impl ArenaRows {
         }
     }
 
-    fn push(&mut self, row: PredictedRow, normalized_axis: &timsquery::RtAxis) {
+    fn push(
+        &mut self,
+        row: PredictedRow,
+        experiment_qvalue: Option<f32>,
+        normalized_axis: &timsquery::RtAxis,
+    ) {
         self.received += 1;
         // Count every prediction, and span its RT, including decoys excluded
         // by the policy: the library RT extent must not depend on it.
@@ -365,7 +395,7 @@ impl ArenaRows {
                 },
             }),
             mobility: Some(row.mobility),
-            experiment_qvalue: None,
+            experiment_qvalue,
             frags: &row.frags,
             analyte: row.analyte.as_input(),
             entry_name: Some(&row.id),
@@ -423,10 +453,8 @@ impl ArenaRows {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::LazyLock;
 
-    use msspeculator_core::peptide::Peptide;
     use msspeculator_inference::ProteinGroup;
     use timsquery::models::{
         DecoyStrategy,
@@ -448,7 +476,7 @@ mod tests {
             ..Default::default()
         };
         let prediction =
-            crate::build_library::resolve_search_prediction(fasta, Some(&library)).unwrap();
+            crate::build_library::resolve_search_prediction(fasta.into(), Some(&library)).unwrap();
         crate::build_library::predict_in_memory(
             &prediction,
             DecoyPolicy::Never,
@@ -567,7 +595,11 @@ mod tests {
         decoys: DecoyPolicy,
         scale: Option<&'static str>,
     ) -> PredictedLibrary {
-        let (handle, mut collector) = sink(decoys, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            decoys,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector
             .header(&test_provenance(scale))
             .expect("header converts");
@@ -714,7 +746,11 @@ mod tests {
     fn spectrum_pushes_into_columns_before_finish() {
         let target = Fixture::new("PEPTIDEK", "PEPTIDEK");
         let decoy = Fixture::new("PDITPEEK", "PDITPEEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Force, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            DecoyPolicy::Force,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector.record_test_provenance();
         collector
             .spectrum(&target.row(2, false, Some(1), peaks(3)))
@@ -895,7 +931,11 @@ mod tests {
     #[test]
     fn a_stream_that_never_finished_hands_over_no_library() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector.record_test_provenance();
         collector
             .spectrum(&fixture.row(2, false, None, peaks(3)))
@@ -1185,7 +1225,11 @@ mod tests {
     #[test]
     fn a_stream_that_published_fewer_rows_than_it_counted_hands_over_no_library() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector.record_test_provenance();
         for charge in 2..=3 {
             collector
@@ -1208,7 +1252,11 @@ mod tests {
 
     #[test]
     fn a_prediction_that_produced_no_precursors_at_all_is_an_error_and_not_an_empty_library() {
-        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector.record_test_provenance();
         collector.finish().expect("stream finishes");
 
@@ -1224,7 +1272,11 @@ mod tests {
     #[test]
     fn a_stream_that_published_rows_without_a_header_hands_over_no_library() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         let error = collector
             .spectrum(&fixture.row(2, false, None, peaks(3)))
             .expect_err("spectrum before header must fail");
@@ -1243,7 +1295,11 @@ mod tests {
     #[test]
     fn callbacks_after_finish_are_rejected() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (_handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+        let (_handle, mut collector) = sink(
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector.record_test_provenance();
         collector.finish().unwrap();
         assert!(format!("{}", collector.finish().unwrap_err()).contains("more than once"));
@@ -1261,7 +1317,11 @@ mod tests {
     #[test]
     fn a_peak_whose_series_is_not_an_mzpaf_letter_fails_the_row_rather_than_losing_the_peak() {
         let fixture = Fixture::new("PEPTIDEK", "PEPTIDEK");
-        let (handle, mut collector) = sink(DecoyPolicy::Never, PrecursorFilter::Unrestricted);
+        let (handle, mut collector) = sink(
+            DecoyPolicy::Never,
+            PrecursorFilter::Unrestricted,
+            ExperimentQvalues::default(),
+        );
         collector.record_test_provenance();
         let error = collector
             .spectrum(&fixture.row(2, false, None, vec![peak("Q", 3, 1, 300.0, 1.0)]))

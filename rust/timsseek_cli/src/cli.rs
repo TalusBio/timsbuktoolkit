@@ -6,7 +6,11 @@ use msspeculator_inference::{
     LibrarySettings,
     PredictionOptions,
 };
-use std::path::PathBuf;
+use tims_stage::{
+    LocalPath,
+    Location,
+    NamedRun,
+};
 use timsseek::ml::RescoreModel;
 use timsseek::{
     DecoyPolicy,
@@ -86,7 +90,7 @@ pub struct SearchArgs {
     /// Defaults to {output_dir}/timsseek.log.
     /// Use "-" to send logs to stderr instead of a file.
     #[arg(long, value_name = "PATH")]
-    pub log_path: Option<PathBuf>,
+    pub log_path: Option<LocalPath>,
 
     /// Log level for the log file (default: info)
     #[arg(long, value_name = "LEVEL", default_value = "info")]
@@ -94,17 +98,17 @@ pub struct SearchArgs {
 
     /// Path to the configuration file, TOML or JSON (sniffed by extension). Optional; defaults are used if omitted. Use `--write-default-config` to scaffold one.
     #[arg(short, long)]
-    pub config: Option<PathBuf>,
+    pub config: Option<LocalPath>,
 
     /// Path to the .d file(s) (will over-write the config file)
     /// Can be specified multiple times for batch processing.
     /// `NAME::URI` names the run and its output folder; the default is the file's name.
     #[arg(long = "raw-inputs", value_name = "[NAME::]URI")]
-    pub raw_inputs: Option<Vec<String>>,
+    pub raw_inputs: Option<Vec<NamedRun>>,
 
     /// Path to the speclib file (will over-write the config file)
     #[arg(long = "speclib-uri")]
-    pub speclib_uri: Option<String>,
+    pub speclib_uri: Option<Location>,
 
     /// URI of a calibration library (optional).
     /// If provided, Phase 1 prescore uses this library for calibrant selection,
@@ -112,7 +116,7 @@ pub struct SearchArgs {
     /// If not provided, the main speclib is used for both phases.
     /// Accepts local paths or s3:// URIs.
     #[arg(long, value_name = "URI")]
-    pub calib_lib: Option<String>,
+    pub calib_lib: Option<Location>,
 
     /// Sequence database for this run, overriding `[sequences]` in the
     /// configuration file. Local paths only.
@@ -121,7 +125,7 @@ pub struct SearchArgs {
     /// with a library it compares the recorded build provenance against the
     /// requested prediction settings and warns on differences.
     #[arg(long, value_name = "PATH")]
-    pub fasta: Option<PathBuf>,
+    pub fasta: Option<LocalPath>,
 
     /// Predict the library named by `--speclib-uri` when it is not there yet,
     /// write it, and search it. With no library named, it is written to
@@ -138,7 +142,7 @@ pub struct SearchArgs {
 
     /// Path to the output directory
     #[arg(long = "output-uri", short = 'o')]
-    pub output_uri: Option<String>,
+    pub output_uri: Option<Location>,
 
     /// Overwrite existing output directory if it exists
     #[arg(short = 'O', long)]
@@ -187,7 +191,7 @@ pub struct SearchArgs {
 
     /// Write the default TOML configuration to the given path and exit.
     #[arg(long, value_name = "PATH")]
-    pub write_default_config: Option<PathBuf>,
+    pub write_default_config: Option<LocalPath>,
 
     /// Skip writing the post-rescore sidecars (results.feature_stats.tsv and
     /// results.feature_importance.tsv).
@@ -224,7 +228,7 @@ impl PredictCommand {
 pub struct PredictFastaArgs {
     /// FASTA to digest.
     #[arg(value_name = "PATH")]
-    pub path: PathBuf,
+    pub path: LocalPath,
     #[command(flatten)]
     pub settings: LibrarySettings,
     #[command(flatten)]
@@ -238,7 +242,7 @@ pub struct PredictPeptidesArgs {
     /// (`PEPC[UNIMOD:4]IDEK/2`), and `protein_ids`; optionally `decoy` and
     /// `decoy_group`.
     #[arg(value_name = "PATH")]
-    pub path: PathBuf,
+    pub path: LocalPath,
     #[command(flatten)]
     pub settings: PredictionOptions,
     #[command(flatten)]
@@ -252,12 +256,12 @@ pub struct PredictOutputArgs {
     /// a trailing `.gz` compresses either. `.mzspeclib.txt.gz` is the
     /// recommended spelling. Peptide TSV input requires mzSpecLib output.
     #[arg(long, short = 'o', value_name = "PATH")]
-    pub out: PathBuf,
+    pub out: LocalPath,
 
     /// Path to the configuration file, TOML or JSON. Its `[library]` section
     /// supplies anything not given as a flag.
     #[arg(long, short = 'c', value_name = "PATH")]
-    pub config: Option<PathBuf>,
+    pub config: Option<LocalPath>,
 
     /// Replace the library if it already exists.
     ///
@@ -270,7 +274,7 @@ pub struct PredictOutputArgs {
     /// Where to write the resolved-configuration sidecar. Defaults to
     /// `<out>.config.json`.
     #[arg(long, value_name = "PATH", conflicts_with = "no_config_out")]
-    pub config_out: Option<PathBuf>,
+    pub config_out: Option<LocalPath>,
     /// Skip the resolved-configuration sidecar.
     #[arg(long)]
     pub no_config_out: bool,

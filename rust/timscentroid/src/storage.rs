@@ -519,6 +519,20 @@ impl StorageProvider {
         })
     }
 
+    /// Delete an object. One that is not there is no error.
+    pub fn delete(&self, key: &str) -> Result<(), SerializationError> {
+        let full = self.qualified_path(key)?;
+        let store = self.store.clone();
+        let deleted = block_on_or_in_place(async move {
+            store.delete(&full).await.map_err(SerializationError::from)
+        });
+        match deleted {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(with_key(error, key)),
+        }
+    }
+
     /// Stream an object into a local file, ticking the progress bar per chunk.
     pub fn get_to_file(
         &self,
@@ -767,6 +781,14 @@ async fn parse_url(url: &url::Url) -> Result<Arc<dyn ObjectStore>, Serialization
             // 4. Important: Attach the session token if it exists (Critical for MFA/SSO)
             if let Some(token) = credentials.session_token() {
                 builder = builder.with_token(token);
+            }
+
+            // AWS_ENDPOINT_URL: MinIO, R2 and the like, with the bucket in the path.
+            if let Some(endpoint) = sdk_config.endpoint_url() {
+                builder = builder
+                    .with_endpoint(endpoint)
+                    .with_virtual_hosted_style_request(false)
+                    .with_allow_http(endpoint.starts_with("http://"));
             }
 
             Ok(Arc::new(builder.build()?))

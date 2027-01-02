@@ -16,6 +16,7 @@ mod merge;
 mod output_sink;
 mod predicted_library;
 mod processing;
+mod publish;
 mod run_inputs;
 mod run_summary;
 mod search;

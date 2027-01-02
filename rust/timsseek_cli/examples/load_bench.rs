@@ -22,6 +22,7 @@
 use std::time::Instant;
 
 use tims_stage::{
+    Location,
     PerRunTempdir,
     RawSource,
     Resolved,
@@ -43,14 +44,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_writer(std::io::stderr)
         .init();
 
-    let uri = std::env::var("LOAD_BENCH_URI").map_err(|_| "LOAD_BENCH_URI env var required")?;
+    let input: Location = std::env::var("LOAD_BENCH_URI")
+        .map_err(|_| "LOAD_BENCH_URI env var required")?
+        .parse()?;
 
-    info!(%uri, "load_bench start");
+    info!(%input, "load_bench start");
     let t_total = Instant::now();
 
     // Phase 1: resolve (pure + one HEAD for sidecar on non-.idx inputs).
     let t = Instant::now();
-    let resolved = tims_stage::resolve(&uri)?;
+    let resolved = tims_stage::resolve(&input)?;
     let resolve_ms = t.elapsed().as_millis();
     info!(
         elapsed_ms = resolve_ms,
