@@ -1131,6 +1131,7 @@ fn append_arena(dst: &mut TargetColumnsBuilder<IonAnnot>, src: TargetColumnsBuil
     }
     dst.rt_values.append(&mut src.rt_values);
     dst.mobility.append(&mut src.mobility);
+    dst.experiment_qvalues.append(&mut src.experiment_qvalues);
     dst.is_decoy.append(&mut src.is_decoy);
     dst.pending_ids.append(&mut src.pending_ids);
     dst.pending_groups.append(&mut src.pending_groups);
@@ -1575,7 +1576,7 @@ mod tests {
 
         assert!(geom.n_rows() > 1, "one row would not catch a permutation");
         for row in geom.rows() {
-            let source = geom.source_id(row).unwrap().to_string();
+            let source = geom.library_id(row).to_string();
             let charge = geom.charge(row).to_string();
             let annotation = source.strip_suffix(&charge).unwrap();
             let expected = crate::chemistry::analyte::Analyte::from_sequence(annotation);
@@ -1753,7 +1754,7 @@ mod tests {
             let range = geom.frag_range(row);
             hasher.update(format!(
                 "{:?}|{:?}|{:?}|{:?}\n",
-                geom.source_id(row).map(|s| s.to_string()),
+                Some(geom.library_id(row).to_string()),
                 geom.entry_name(row),
                 geom.analyte(row).to_owned(),
                 &geom.frag_labels[range.clone()],

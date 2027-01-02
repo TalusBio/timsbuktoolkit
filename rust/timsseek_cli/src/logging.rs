@@ -1,6 +1,6 @@
 //! Subscriber installation, and the log-file placement rules that go with it.
 
-use tims_stage::is_remote_uri;
+use tims_stage::Location;
 use tracing_subscriber::filter::EnvFilter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use tracing_subscriber::fmt::{
@@ -65,7 +65,7 @@ fn stderr_filter(extra: Option<&str>) -> EnvFilter {
 /// A stderr-only subscriber, for subcommands with no output directory to put a
 /// log file in.
 ///
-/// `build-library` predicts for minutes and has nothing else to say meanwhile,
+/// `library predict` predicts for minutes and has nothing else to say meanwhile,
 /// so its progress has to reach the terminal. Without a subscriber installed
 /// every `info!` on that path is discarded and the command looks hung; the
 /// binary this replaced installed one for the same reason.
@@ -92,14 +92,14 @@ pub(crate) fn init_stderr_logging() {
 pub(crate) fn init_tracing(args: &SearchArgs, resolved: &ResolvedInputs) -> TracingHandle {
     let log_file_path: Option<std::path::PathBuf> = match args.log_path {
         Some(ref p) if p.to_str() == Some("-") => None,
-        Some(ref p) => Some(p.clone()),
+        Some(ref p) => Some(p.to_path_buf()),
         None => {
-            let base: std::path::PathBuf = Some(&resolved.output_uri)
-                .filter(|d| !is_remote_uri(d.as_str()))
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| {
+            let base = match &resolved.output {
+                Location::Local(folder) => folder.clone(),
+                Location::Remote(_) => {
                     std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-                });
+                }
+            };
             let ts = chrono::Local::now().format("%Y%m%dT%H%M%S");
             Some(base.join(format!("timsseek-{ts}.log")))
         }

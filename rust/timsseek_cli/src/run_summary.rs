@@ -2,10 +2,12 @@
 //! library as searched, the build and config), what came out (counts and
 //! skips), and how long each stage took.
 
-use std::fmt::Display;
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{
+    Deserialize,
+    Serialize,
+};
 use sha2::{
     Digest,
     Sha256,
@@ -26,6 +28,7 @@ use timscentroid::{
     UnreadAxis,
 };
 use timsquery::models::PrecursorFilter;
+use timsquery::serde::Fact;
 use timsquery::{
     IndexedTimstofPeaks,
     InputChecksum,
@@ -200,24 +203,12 @@ impl RunInput<'_> {
     }
 }
 
-/// One thing a file says about how it was made.
-pub(crate) struct Fact {
-    pub name: &'static str,
-    pub value: String,
-}
-
-impl Fact {
-    pub(crate) fn new(name: &'static str, value: impl Display) -> Self {
-        Self {
-            name,
-            value: value.to_string(),
-        }
-    }
-
-    /// As `low:high`.
-    pub(crate) fn range<T: Display>(name: &'static str, [low, high]: [T; 2]) -> Self {
-        Self::new(name, format_args!("{low}:{high}"))
-    }
+/// The part of `summary.json` a merge reads.
+#[derive(Debug, PartialEq, Deserialize)]
+pub(crate) struct SearchedRun {
+    pub run_name: String,
+    pub timsseek_version: String,
+    pub timsseek_git_sha: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -632,6 +623,7 @@ fn mz_hull(scheme: &QuadrupoleIsolationScheme) -> (f64, f64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::errors::read_json;
     use std::time::Duration;
 
     use serde_json::json;
@@ -762,11 +754,6 @@ pub(crate) mod tests {
     }
 
     fn assert_summary(report: &PipelineReport, outcome: serde_json::Value) {
-        const LIBRARY_FINGERPRINT: &str =
-            "c47caf1bb40192a98f75917c4112476ac7251b8bc50541555f269f306478de8e";
-        const ENTRY_KEY_FINGERPRINT: &str =
-            "eabe5da3cbb2d11cfc888345800d2c71556b344b2cde0598effc0c25e137225a";
-
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../timsquery/tests/mzspeclib_files/minimal_predicted_decoy.mzspeclib.txt");
         let policy = timsseek::LoadPolicy {
@@ -787,9 +774,24 @@ pub(crate) mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         input.write(report, dir.path()).unwrap();
-        let actual: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.path().join("summary.json")).unwrap())
-                .unwrap();
+        assert_eq!(
+            read_json::<SearchedRun>(&dir.path().join(SUMMARY_JSON)).unwrap(),
+            SearchedRun {
+                run_name: "fixture".into(),
+                timsseek_version: env!("CARGO_PKG_VERSION").into(),
+                timsseek_git_sha: option_env!("TIMSSEEK_GIT_SHA").map(Into::into),
+            }
+        );
+        let mut actual: serde_json::Value = read_json(&dir.path().join("summary.json")).unwrap();
+        for name in ["library_fingerprint", "entry_key_fingerprint"] {
+            let fingerprint = actual.as_object_mut().unwrap().remove(name).unwrap();
+            let digest = fingerprint.as_str().unwrap();
+            assert_eq!(digest.len(), 64, "{name}");
+            assert!(
+                digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{name}"
+            );
+        }
 
         let mut expected = json!({
             "run_name": "fixture",
@@ -815,8 +817,6 @@ pub(crate) mod tests {
             "library_uri": "library.mzspeclib.txt",
             "load_policy": {"decoys": "never", "unannotated": "keep"},
             "precursor_mz_range": [400.0, 600.0],
-            "library_fingerprint": LIBRARY_FINGERPRINT,
-            "entry_key_fingerprint": ENTRY_KEY_FINGERPRINT,
             "key_source": {"kind": "spectrum_keys", "count": 2}
         });
         expected

@@ -22,7 +22,7 @@ const FIXTURE: &str = include_str!("test_data/filter-library.mzspeclib.txt");
 
 fn filter(input: &Path, output: &Path, range: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_timsseek"))
-        .arg("filter-library")
+        .args(["library", "filter"])
         .arg("--input")
         .arg(input)
         .arg("--output")
@@ -91,7 +91,7 @@ fn range_keeps_original_blocks_and_reloads_like_an_arena_filter() {
                 let mz = geometry.precursor_mz(row);
                 range.contains(&mz).then(|| {
                     (
-                        geometry.output_id(row).to_string(),
+                        geometry.library_id(row).to_string(),
                         mz,
                         geometry.is_decoy(row),
                         geometry.decoy_group(row).to_string(),

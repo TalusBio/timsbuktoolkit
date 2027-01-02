@@ -37,6 +37,7 @@ pub use query_handle::{
     QueryRef,
 };
 pub use source_id::{
+    OutputId,
     OwnedSourceId,
     SourceId,
     SourceIdError,

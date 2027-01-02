@@ -89,7 +89,7 @@ impl IsotopePlan {
                     None
                 }
                 Err(message) => {
-                    conflict = Some(format!("entry {:?}: {message}", geom.output_id(row)));
+                    conflict = Some(format!("entry {:?}: {message}", geom.library_id(row)));
                     None
                 }
             }
@@ -111,7 +111,7 @@ impl IsotopePlan {
                 if !model_finite(c, s) {
                     return Err(format!(
                         "entry {}: precursor mass exceeds the C/S isotope model's numerical range",
-                        geom.output_id(row)
+                        geom.library_id(row)
                     ));
                 }
             }

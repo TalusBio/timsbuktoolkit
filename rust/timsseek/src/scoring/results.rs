@@ -87,13 +87,6 @@ pub struct ScoringFields {
     pub by_ions: ByIons,
 }
 
-/// The scored library slot and its apex on the run's cycle axis.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ApexLocation {
-    pub(super) flat: timsquery::models::FlatIdx,
-    pub(super) cycle: u32,
-}
-
 /// One scored candidate, from main scoring to the write. Competition keeps or
 /// drops rows of this type; rescoring fills `meta`.
 #[derive(Debug, Clone)]
@@ -103,8 +96,9 @@ pub struct ScoredCandidate {
     pub mobility: Option<MobilityScores>,
     /// Run-local apex context, read by the scan fit and kept to the write.
     pub(super) scan_context: Option<ScanContext>,
-    /// Where main scoring picked the apex; `None` only for assembled fixtures.
-    pub(super) apex: Option<ApexLocation>,
+    /// The apex main scoring picked, on the run's cycle axis; `None` only for
+    /// assembled fixtures.
+    pub(super) apex_cycle: Option<u32>,
     /// `None` until rescoring assigns the discriminant score and q-value, so a
     /// raw row has no meta columns to emit.
     pub(crate) meta: Option<ResultMeta>,
@@ -118,7 +112,7 @@ impl ScoredCandidate {
             scoring,
             mobility: None,
             scan_context: None,
-            apex: None,
+            apex_cycle: None,
             meta: None,
         }
     }
@@ -177,7 +171,7 @@ impl alloc_track::HeapSize for ScoredCandidate {
             scoring,
             mobility: _,
             scan_context: _,
-            apex: _,
+            apex_cycle: _,
             meta: _,
         } = self;
         scoring.heap_bytes()

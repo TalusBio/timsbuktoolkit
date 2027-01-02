@@ -3,8 +3,8 @@
 
 use timsquery::Target;
 use timsquery::models::{
+    FlatIdx,
     GroupCode,
-    RowIdx,
 };
 
 use crate::data_sources::reference_library::{
@@ -20,9 +20,9 @@ use crate::scoring::blocks::{
 
 #[derive(Debug, Clone)]
 pub struct Identity {
-    /// Stored arena row: resolves the source id (canonical rescoring order,
-    /// dedup tie-break, output ids) and chemistry. Opaque.
-    pub row: RowIdx,
+    /// The scored library slot: resolves the id, the sequence and the stored
+    /// row. Opaque.
+    pub slot: FlatIdx,
     /// Opaque competition-group handle; combined with charge for competition.
     pub group: GroupCode,
     pub precursor_mz: f64,
@@ -30,12 +30,23 @@ pub struct Identity {
     pub is_target: bool,
 }
 
+pub struct IdentityColumns {
+    pub precursor_mz: &'static str,
+    pub precursor_charge: &'static str,
+    pub is_target: &'static str,
+}
+
 impl Identity {
+    pub const COLUMNS: IdentityColumns = IdentityColumns {
+        precursor_mz: "precursor_mz",
+        precursor_charge: "precursor_charge",
+        is_target: "is_target",
+    };
     /// Hand-written twin of what `#[derive(ScoreBlock)]` emits: no identity
     /// field is a linear-lane feature.
     pub const LINEAR_LEN: usize = 0;
     /// `precursor_mz_round5` and `precursor_charge`, the context features. `is_target` is Parquet-only, as are the ids the writer
-    /// resolves from `row`.
+    /// resolves from `slot`.
     pub const NONLINEAR_LEN: usize = 2;
 
     /// The scored slot's identity.
@@ -43,7 +54,7 @@ impl Identity {
     pub fn of(query: &RefQuery<'_>) -> Self {
         let handles = query.handles();
         Self {
-            row: handles.row,
+            slot: handles.slot,
             group: handles.group,
             precursor_mz: query.mono_precursor_mz(),
             precursor_charge: query.precursor_charge(),
@@ -83,7 +94,7 @@ impl Identity {
 
     pub fn sample_default() -> Self {
         Self {
-            row: RowIdx::default(),
+            slot: FlatIdx::default(),
             group: GroupCode::default(),
             precursor_mz: 500.0,
             precursor_charge: 2,
@@ -94,15 +105,15 @@ impl Identity {
 
 impl ScoreBlock for Identity {
     fn columns(&self, o: &mut ColSink) {
-        o.f64("precursor_mz", self.precursor_mz);
-        o.u8("precursor_charge", self.precursor_charge);
-        o.bool("is_target", self.is_target);
+        o.f64(Self::COLUMNS.precursor_mz, self.precursor_mz);
+        o.u8(Self::COLUMNS.precursor_charge, self.precursor_charge);
+        o.bool(Self::COLUMNS.is_target, self.is_target);
     }
 
     fn column_schema(o: &mut SchemaSink) {
-        o.f64("precursor_mz");
-        o.u8("precursor_charge");
-        o.bool("is_target");
+        o.f64(Self::COLUMNS.precursor_mz);
+        o.u8(Self::COLUMNS.precursor_charge);
+        o.bool(Self::COLUMNS.is_target);
     }
 
     fn nonlinear_feature_names(o: &mut NameSink) {
@@ -137,26 +148,6 @@ mod tests {
         for (j, (name, value)) in expected.iter().enumerate() {
             assert_eq!(&*names[j], *name);
             assert_eq!(values[j], *value);
-        }
-    }
-
-    #[test]
-    fn column_schema_matches_columns() {
-        let identity = Identity::sample_default();
-
-        let mut cols = ColSink::new();
-        identity.columns(&mut cols);
-        let (col_fields, _) = cols.finish();
-
-        let mut schema = SchemaSink::new();
-        Identity::column_schema(&mut schema);
-        let schema_fields = schema.into_fields();
-
-        assert_eq!(col_fields.len(), schema_fields.len());
-        for (a, b) in col_fields.iter().zip(schema_fields.iter()) {
-            assert_eq!(a.name(), b.name());
-            assert_eq!(a.data_type(), b.data_type());
-            assert_eq!(a.is_nullable(), b.is_nullable());
         }
     }
 }

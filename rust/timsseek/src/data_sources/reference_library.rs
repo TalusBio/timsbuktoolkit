@@ -20,7 +20,6 @@ use timsquery::models::{
     FlatIdx,
     GroupCode,
     Query,
-    RowIdx,
     TargetColumns,
 };
 use timsquery::traits::Target;
@@ -119,7 +118,7 @@ impl ReferenceLibrary {
     }
 
     /// Every scored slot, ordered by a seeded hash of the slot's identity: its
-    /// row's output id and its variant.
+    /// row's library id and its variant.
     ///
     /// Phase-1 calibration may stop after a prefix, so its traversal cannot
     /// inherit ordering from the source library (RT, sequence, target/decoy
@@ -131,7 +130,7 @@ impl ReferenceLibrary {
         let mut flats: Vec<_> = self.geom.flats().collect();
         flats.sort_by_cached_key(|&flat| {
             let query = self.geom.item_at(flat);
-            let id = self.geom.output_id(query.row());
+            let id = self.geom.library_id(query.row());
             let mut hasher = crate::calibration::CalibrantSplitHasher::default();
             (seed, id, query.variant()).hash(&mut hasher);
             (hasher.finish(), id, query.variant())
@@ -189,7 +188,7 @@ impl ReferenceLibrary {
                         return Err(TargetReadingError::InvalidLibrary {
                             message: format!(
                                 "source {:?}, row {row_index}: {} fragments exceeds the scoring limit of {MAX_FRAGMENTS}",
-                                geom.output_id(row),
+                                geom.library_id(row),
                                 labels.len(),
                             ),
                         });
@@ -201,7 +200,7 @@ impl ReferenceLibrary {
                             return Err(TargetReadingError::InvalidLibrary {
                                 message: format!(
                                     "source {:?}, row {row_index}: duplicate fragment key {label:?}",
-                                    geom.output_id(row),
+                                    geom.library_id(row),
                                 ),
                             });
                         }
@@ -249,13 +248,13 @@ impl ReferenceLibrary {
                             return Err(TargetReadingError::InvalidLibrary {
                                 message: format!(
                                     "source {:?}: duplicate fragment key {label:?}",
-                                    geom.output_id(row)
+                                    geom.library_id(row)
                                 ),
                             });
                         }
                         // Packed unknown keys only identify peaks. Their placeholder
                         // charge is never evidence for a chemistry-dependent operation.
-                        let key = counter.next_unknown(1).map_err(|e| TargetReadingError::UnsupportedFormat { message: format!("source {:?}: opaque scoring currently supports at most 255 peaks per entry: {e}", geom.output_id(row)) })?;
+                        let key = counter.next_unknown(1).map_err(|e| TargetReadingError::UnsupportedFormat { message: format!("source {:?}: opaque scoring currently supports at most 255 peaks per entry: {e}", geom.library_id(row)) })?;
                         fragments.push((key, mz));
                         opaque_labels.push(label.clone());
                     }
@@ -265,11 +264,12 @@ impl ReferenceLibrary {
                         charge: geom.charge(row),
                         rt: geom.rt(row),
                         mobility: geom.mobility(row),
+                        experiment_qvalue: geom.experiment_qvalue(row),
                         frags: &fragments,
                         analyte: analyte.as_input(),
                         entry_name: geom.entry_name(row),
                         is_decoy: geom.is_decoy(row),
-                        id: Some(geom.output_id(row).to_owned_id()),
+                        id: Some(geom.library_id(row).to_owned_id()),
                         decoy_group: Some(geom.decoy_group(row).to_owned_id()),
                     });
                 }
@@ -310,7 +310,7 @@ impl<'a> RefQuery<'a> {
     }
 
     /// Chemistry of the stored row; a derived decoy shares its target's.
-    pub(crate) fn analyte(&self) -> timsquery::chemistry::analyte::AnalyteRef<'_> {
+    pub fn analyte(&self) -> timsquery::chemistry::analyte::AnalyteRef<'_> {
         self.lib.geom.analyte(self.geom.row())
     }
 
@@ -362,11 +362,7 @@ impl<'a> ExpectedIntensity for RefQuery<'a> {
 impl<'a> Target for RefQuery<'a> {
     type Label = IonAnnot;
 
-    fn source_id(&self) -> Option<timsquery::models::SourceId<'_>> {
-        self.geom.source_id()
-    }
-
-    fn output_id(&self) -> timsquery::models::SourceId<'_> {
+    fn output_id(&self) -> timsquery::models::OutputId<'_> {
         self.geom.output_id()
     }
 
@@ -403,15 +399,15 @@ impl<'a> Target for RefQuery<'a> {
     }
 }
 
-/// Which row a scored result came from, and which group it competes in.
+/// Which slot a scored result came from, and which group it competes in.
 ///
 /// The two travel together because the scorer holds the run's raw-data index,
 /// not the library arena, so it cannot derive one from the other. Both are
 /// opaque, so neither can reach an output file or be confused with an id -- the
 /// writer resolves them against the arena at the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowHandles {
-    pub row: RowIdx,
+pub struct ScoredHandles {
+    pub slot: FlatIdx,
     pub group: GroupCode,
 }
 
@@ -421,16 +417,15 @@ pub struct RowHandles {
 pub trait ScoredIdentity {
     /// Whether this item is a target (vs a decoy variant).
     fn is_target(&self) -> bool;
-    /// The arena handles this result carries onward. See [`RowHandles`].
-    fn handles(&self) -> RowHandles;
+    /// The arena handles this result carries onward. See [`ScoredHandles`].
+    fn handles(&self) -> ScoredHandles;
 }
 
 impl<'a> ScoredIdentity for RefQuery<'a> {
-    fn handles(&self) -> RowHandles {
-        let row = self.geom().row();
-        RowHandles {
-            row,
-            group: self.lib.geom.decoy_group_code(row),
+    fn handles(&self) -> ScoredHandles {
+        ScoredHandles {
+            slot: self.geom().slot(),
+            group: self.lib.geom.decoy_group_code(self.geom().row()),
         }
     }
 
@@ -495,7 +490,7 @@ impl ReferenceLibrary {
             return Err(TargetReadingError::UnsupportedFormat {
                 message: format!(
                     "{} is {format}, which timsseek no longer reads. Nothing writes it either; \
-                     rebuild the library with `timsseek build-library --fasta <FASTA> \
+                     rebuild the library with `timsseek library predict fasta <FASTA> \
                      -o <NAME>.mzspeclib.txt.gz`.",
                     path.display(),
                 ),
@@ -643,6 +638,7 @@ mod tests {
     use timsquery::IonAnnot;
     use timsquery::models::{
         Row,
+        RowIdx,
         TargetColumnsBuilder,
     };
 
@@ -974,11 +970,11 @@ mod tests {
         let lib = tiny_ref_lib();
         let scored = lib.item_at(flat(&lib, 0));
         assert!(scored.is_target());
-        // The id is not on the result; it resolves from the arena via the row
+        // The id is not on the result; it resolves from the library via the slot
         // the handles carry.
         assert_eq!(
-            lib.geom.output_id(scored.handles().row),
-            timsquery::models::SourceId::Numeric(0)
+            lib.item_at(scored.handles().slot).output_id().to_string(),
+            "0"
         );
         let got_frags: Vec<(IonAnnot, f32)> = scored.iter_expected_fragments().collect();
         assert_eq!(got_frags.len(), 2);
@@ -1036,7 +1032,7 @@ mod tests {
                 .map(|flat| {
                     let query = lib.geometry().item_at(flat);
                     (
-                        lib.geometry().output_id(query.row()).to_string(),
+                        lib.geometry().library_id(query.row()).to_string(),
                         query.variant(),
                     )
                 })

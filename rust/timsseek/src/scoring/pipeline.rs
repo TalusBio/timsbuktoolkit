@@ -50,6 +50,10 @@ use crate::{
     ScorerQueriable,
     timed,
 };
+use rt_calibration::{
+    LibraryRT,
+    ObservedRTSeconds,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use timscentroid::rt_mapping::{
@@ -94,7 +98,6 @@ use super::rank::{
     calibrant_rank,
 };
 use super::results::{
-    ApexLocation,
     ScoredCandidate,
     ScoringFields,
 };
@@ -350,6 +353,7 @@ fn assemble_row<K: KeyLike>(
     poisson: PoissonEvidence,
     spectral: SpectralBlocks,
     transmission: Transmission,
+    obs_library_rt: Option<LibraryRT<f32>>,
 ) -> ScoringFields {
     let ApexBlocks {
         peak_width_cycles: _,
@@ -375,6 +379,7 @@ fn assemble_row<K: KeyLike>(
             query.library_rt().map_or(f32::NAN, |rt| rt.0),
             chromatograms.rt.center().map_or(f32::NAN, |rt| rt.0),
             located.pick().retention_time_ms() as f32 / 1000.0,
+            obs_library_rt.map_or(f32::NAN, |rt| rt.0),
         ),
         primary,
         evidence,
@@ -562,20 +567,32 @@ impl<I: ScorerQueriable> Scorer<I> {
             pick.cycle(),
             apex.peak_width_cycles,
         );
+        let obs_library_rt =
+            bounds.library_rt_at(ObservedRTSeconds(pick.retention_time_ms() as f32 / 1000.0));
         let scoring = timed!(
             timings.assembly,
-            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row")
-                .in_scope(|| assemble_row(query, &located, apex, poisson, spectral, transmission))
+            tracing::span!(tracing::Level::TRACE, "score_calibrated::assemble_row").in_scope(
+                || {
+                    assemble_row(
+                        query,
+                        &located,
+                        apex,
+                        poisson,
+                        spectral,
+                        transmission,
+                        obs_library_rt,
+                    )
+                }
+            )
         );
         Ok(ScoredCandidate {
             scoring,
             mobility,
             scan_context,
-            apex: Some(ApexLocation {
-                flat,
-                cycle: u32::try_from(extraction.chromatograms.cycle_offset() + pick.cycle())
+            apex_cycle: Some(
+                u32::try_from(extraction.chromatograms.cycle_offset() + pick.cycle())
                     .expect("apex lies on the u32 cycle axis"),
-            }),
+            ),
             meta: None,
         })
     }
@@ -618,18 +635,18 @@ impl<I: ScorerQueriable> Scorer<I> {
         let Some(run) = ByIonRun::new(&self.index, library, bounds) else {
             return;
         };
-        let apex = |row: &ScoredCandidate| row.apex.expect("main scoring located the apex");
+        let apex_cycle =
+            |row: &ScoredCandidate| row.apex_cycle.expect("main scoring located the apex");
         maybe_par::sort_by_cached_key(rows, |row| {
             (
                 run.first_group(row.scoring.identity.precursor_mz),
-                apex(row).cycle,
+                apex_cycle(row),
             )
         });
         maybe_par::for_each_mut(rows, |row| {
-            let at = apex(row);
             row.scoring.by_ions = run.measure(
-                &library.item_at(at.flat),
-                at.cycle as usize,
+                &library.item_at(row.scoring.identity.slot),
+                apex_cycle(row) as usize,
                 bounds.refined_mobility(row.obs_mobility()),
             );
         });
@@ -822,6 +839,7 @@ mod tests {
             PoissonEvidence::MISSING,
             spectral,
             Transmission::MISSING,
+            None,
         )
     }
 

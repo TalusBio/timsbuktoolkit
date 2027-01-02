@@ -136,6 +136,10 @@ const ION_MOBILITY_DRIFT_TIME: u32 = 1_002_476;
 /// msspeculator's numeric competition group, carried as a project-defined
 /// name/value pair because no PSI-MS term identifies it.
 const MSSPECULATOR_DECOY_GROUP: &str = "msspeculator:decoy_group";
+/// Names the scale of normalized retention times.
+const RETENTION_SCALE: &str = "msspeculator:retention.normalized.scale";
+/// The q-value `timsseek merge` gives a peptide over its runs.
+const EXPERIMENT_QVALUE: &str = "timsseek:experiment_qvalue";
 const SELECTED_ION_MZ: mzcv::Curie = mzcv::curie!(MS:1000744);
 const EXPERIMENTAL_PRECURSOR_MZ: mzcv::Curie = mzcv::curie!(MS:1003208);
 const ISOLATION_WINDOW_TARGET_MZ: mzcv::Curie = mzcv::curie!(MS:1000827);
@@ -191,6 +195,15 @@ pub use filter::{
     FilterLibraryError,
     PrecursorMzRange,
     filter_mzspeclib,
+};
+mod write;
+pub use write::{
+    Fact,
+    LibraryEntry,
+    LibraryHeader,
+    LibraryPeak,
+    LibraryWriter,
+    SpectraOrigin,
 };
 
 /// Whether `accession` names a decoy spectrum.
@@ -375,6 +388,7 @@ fn read_counting_degradation(
             charge: row.charge,
             rt,
             mobility: row.mobility,
+            experiment_qvalue: row.experiment_qvalue,
             frags: &row.frags,
             analyte: row.analyte.as_input(),
             entry_name: row.entry_name.as_deref(),
@@ -522,6 +536,7 @@ struct SpectrumRow {
     entry_name: Option<String>,
     charge: u8,
     mobility: Option<f32>,
+    experiment_qvalue: Option<f32>,
     is_decoy: bool,
     declared_group: Option<DeclaredGroup>,
     analyte: crate::chemistry::analyte::Analyte,
@@ -649,6 +664,7 @@ impl SpectrumRow {
                 .then(|| spectrum.description.id.clone()),
             charge: charge(spectrum, peptidoform),
             mobility: mobility(spectrum),
+            experiment_qvalue: experiment_qvalue(spectrum)?,
             is_decoy: is_decoy(spectrum)?,
             declared_group: declared_group(spectrum)?,
             analyte,
@@ -848,7 +864,7 @@ fn normalized_rt_axis(header: HeaderView<'_>) -> RtAxis {
     let scale = header
         .attributes()
         .by_accession(mzcv::curie!(MS:1003275))
-        .find(|attr| attr.raw_value() == "msspeculator:retention.normalized.scale")
+        .find(|attr| attr.raw_value() == RETENTION_SCALE)
         .and_then(|attr| attr.group())
         .and_then(|group| group.by_accession(mzcv::curie!(MS:1003276)).next())
         .map(|value| value.raw_value().to_owned());
@@ -869,6 +885,20 @@ fn mobility(spectrum: &Spectrum) -> Option<f32> {
             .and_then(|p| p.value.to_f32().ok())
     };
     read(INVERSE_REDUCED_MOBILITY).or_else(|| read(ION_MOBILITY_DRIFT_TIME))
+}
+
+fn experiment_qvalue(spectrum: &Spectrum) -> Result<Option<f32>, TargetReadingError> {
+    let params = &spectrum.description.params;
+    let Some(param) = params.iter().find(|p| p.name == EXPERIMENT_QVALUE) else {
+        return Ok(None);
+    };
+    match param.value.to_f32() {
+        Ok(qvalue) if (0.0..=1.0).contains(&qvalue) => Ok(Some(qvalue)),
+        _ => Err(TargetReadingError::SpeclibParse(format!(
+            "spectrum {}: {EXPERIMENT_QVALUE} must be between 0 and 1, got {}",
+            spectrum.key, param.value
+        ))),
+    }
 }
 
 /// Whether the library shipped this entry as a decoy.
@@ -1392,7 +1422,7 @@ mod tests {
         assert_eq!(geom.n_rows(), 1);
 
         let row = geom.rows().next().expect("one row");
-        assert_eq!(geom.output_id(row).to_string(), "JWH-250-5OH");
+        assert_eq!(geom.library_id(row).to_string(), "JWH-250-5OH");
         assert!(matches!(
             geom.analyte(row).peptide,
             analyte::PropertyRef::Missing
@@ -1630,7 +1660,7 @@ mod tests {
             let count = |library: &TargetColumns<IonAnnot>| {
                 let row = library
                     .rows()
-                    .find(|row| library.output_id(*row).to_string() == id)
+                    .find(|row| library.library_id(*row).to_string() == id)
                     .unwrap();
                 library.frag_labels(row).len()
             };
@@ -1698,7 +1728,7 @@ mod tests {
             geom.decoy_group(rows[9]),
             crate::models::SourceId::Numeric(7)
         );
-        assert_eq!(geom.decoy_group(rows[8]), geom.output_id(rows[8]));
+        assert_eq!(geom.decoy_group(rows[8]), geom.library_id(rows[8]));
     }
 
     /// The two exports disagree on nearly every term, so reading both is what
@@ -1720,7 +1750,10 @@ mod tests {
             None,
             "DIA-NN declares no RT"
         );
-        assert_eq!(diann.output_id(first).to_string(), "AAAAAAAAAAAAAAAASAGGK2");
+        assert_eq!(
+            diann.library_id(first).to_string(),
+            "AAAAAAAAAAAAAAAASAGGK2"
+        );
 
         // Spectronaut writes `MS:1003208|experimental precursor monoisotopic
         // m/z`, which mzannotate routes to the isolation window rather than to
@@ -1773,8 +1806,8 @@ mod tests {
         assert_eq!(plain.n_rows(), gzipped.n_rows());
         for (a, b) in plain.rows().zip(gzipped.rows()) {
             assert_eq!(
-                plain.output_id(a).to_string(),
-                gzipped.output_id(b).to_string()
+                plain.library_id(a).to_string(),
+                gzipped.library_id(b).to_string()
             );
             assert_eq!(plain.precursor_mz(a), gzipped.precursor_mz(b));
             assert_eq!(plain.charge(a), gzipped.charge(b));
@@ -1835,7 +1868,7 @@ mod tests {
         assert_eq!(geom.n_rows(), 3);
         let row = |name: &str| {
             geom.rows()
-                .find(|r| geom.output_id(*r).to_string() == name)
+                .find(|r| geom.library_id(*r).to_string() == name)
                 .expect("fixture names every entry")
         };
         assert_eq!(geom.frag_labels(row("PEPTIDEK/2")).len(), 2, "predicted");
@@ -1966,7 +1999,7 @@ mod tests {
     ///
     /// Stored as plain text, not gzipped, so it can be read in a review; the
     /// gzip path is covered by `diann_export.mzspeclib.txt.gz`. It was written
-    /// by `timsseek build-library` and records how, in its own header: every
+    /// by `timsseek library predict` and records how, in its own header: every
     /// `msspeculator:` attribute in the `<mzSpecLib>` block names one setting,
     /// including the FASTA's path and BLAKE2b digest, the model, and the
     /// digestion bounds. Regenerating it means reading those back off the
@@ -1998,12 +2031,12 @@ mod tests {
                 geom.frag_labels(row).len(),
                 4,
                 "{} carries the four peaks it declares",
-                geom.output_id(row),
+                geom.library_id(row),
             );
         }
 
         let first = geom.rows().next().unwrap();
-        assert_eq!(geom.output_id(first).to_string(), "VLSAAKPEDR/2");
+        assert_eq!(geom.library_id(first).to_string(), "VLSAAKPEDR/2");
         assert_eq!(geom.charge(first), 2);
         assert!((geom.precursor_mz(first) - 543.301_11).abs() < 1e-4);
         assert!(
@@ -2189,7 +2222,9 @@ mod tests {
         };
         assert_eq!(frag_intens.as_ref().unwrap().len(), geom.n_fragments());
         (
-            geom.rows().map(|r| geom.output_id(r).to_string()).collect(),
+            geom.rows()
+                .map(|r| geom.library_id(r).to_string())
+                .collect(),
             geom,
         )
     }
@@ -2314,7 +2349,7 @@ mod tests {
             let mono = crate::traits::Target::mono_precursor_mz(&query);
             if crate::models::precursor_in_fragmented_range(range, mono) {
                 scored += 1;
-                let id = all.output_id(query.row()).to_string();
+                let id = all.library_id(query.row()).to_string();
                 assert!(
                     kept.contains(&id),
                     "{id} scored at {mono} but dropped at load"

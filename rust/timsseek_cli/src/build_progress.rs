@@ -87,7 +87,7 @@ impl BuildProgress {
         }
     }
 
-    /// Hand this to `StreamOptions::progress`.
+    /// Hand this to `LibraryRequest::progress`.
     pub fn callback(&self) -> impl Fn(Progress) + Send + Sync + '_ {
         move |progress| self.report(progress)
     }

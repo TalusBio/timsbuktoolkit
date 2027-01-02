@@ -23,7 +23,7 @@ Run any with `--help` for the full flag list.
 | `array2d` | Dense 2D arrays (chromatogram storage) |
 | `timsseek` | Search library: reference library, scoring, RT/m/z calibration, rescoring and q-values, Parquet writer |
 | `timsseek_macros` | `#[derive(ScoreBlock)]` for the score blocks' Parquet columns and ML lanes |
-| `timsseek_cli` | `timsseek` binary: config, inputs, phase orchestration, reports, `build-library` |
+| `timsseek_cli` | `timsseek` binary: config, inputs, phase orchestration, reports, `library` |
 | `tims_stage` | S3 input resolution and staging |
 | `timsquery_cli` | `timsquery_cli` binary: low-level queries |
 | `timsquery_viewer` | GUI viewer: extraction, traces and scores per precursor; loads a search's `calibration.json` to project library RT, fits nothing |
@@ -269,20 +269,18 @@ save_sidecar = false                  # write .idx next to raw input
 stale_sweep_age_hours = 24            # 0 disables startup sweep
 ```
 
+`search` and `merge` keep everything on its way from or to a store under `tempdir_root`.
+A merge into a local folder is staged inside that folder instead, so that it can be moved
+into place.
+
 Startup sweeps `timsseek-staging-*` subdirs older than threshold that lack a `.lock` sentinel. Reclaims tempdirs from SIGKILL'd/crashed runs.
 
 Env vars (via `object_store` default chain): `AWS_{ACCESS_KEY_ID,SECRET_ACCESS_KEY,SESSION_TOKEN,REGION}`, `AWS_ENDPOINT_URL` (MinIO/R2), `AWS_S3_FORCE_PATH_STYLE` (auto-on with endpoint).
 
 Enable with `--features aws` on `timscentroid` / `tims_stage`. Default build omits AWS SDK.
 
-MinIO smoke test (needs pre-seeded bucket):
-
-```bash
-MINIO_TEST_ENDPOINT=http://localhost:9000 \
-AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
-MINIO_TEST_BUCKET=tims-stage-ci \
-cargo test -p tims_stage --features aws --test minio_smoke
-```
+`task test:s3` runs the tests that need a store, against MinIO on `localhost:9000` with a bucket
+`tims-stage-ci`. `ENDPOINT=` and `BUCKET=` after it name others.
 
 ## Search diagnostics
 

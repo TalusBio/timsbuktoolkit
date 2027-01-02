@@ -14,13 +14,13 @@ tims_stage = { path = "../tims_stage" }
 alloc_track = { path = "../alloc_track" }
 rescore_dash = { path = "../rescore_dash", optional = true }
 tempfile = { workspace = true }
+thiserror = { workspace = true }
 # Library prediction. The digestion, modification and prediction logic lives
 # there; this crate owns only the flag surface. Pinned to a revision rather than
 # a branch, and unpublished, so it is a git reference until it reaches crates.io.
-msspeculator-inference = { git = "https://github.com/TalusBio/msspeculator", rev = "422540af8a9b5e98d6c89ee573c741ce9cc267bb" }
-# For `builtin::BUILTIN_PREFIX` and `builtin::names()`, which the inference
-# crate does not re-export. Same revision, already in the graph.
-msspeculator-core = { git = "https://github.com/TalusBio/msspeculator", rev = "422540af8a9b5e98d6c89ee573c741ce9cc267bb" }
+msspeculator-inference = { git = "https://github.com/TalusBio/msspeculator", rev = "4b900b2c926adb1e6fd3409ce741fbbdc3fdc8a0" }
+# For the parts the inference crate does not re-export. Same revision.
+msspeculator-core = { git = "https://github.com/TalusBio/msspeculator", rev = "4b900b2c926adb1e6fd3409ce741fbbdc3fdc8a0" }
 
 # The error type of msspeculator's `LibrarySink`, which this crate implements.
 anyhow = "1"
@@ -32,6 +32,8 @@ tracing-profile = { git = "https://github.com/jspaezp/tracing-profile.git" , bra
 # Workspace-inherited deps
 clap = { workspace = true, features = ["derive"] }
 csv = { workspace = true }
+arrow = { workspace = true }
+parquet = { workspace = true }
 flate2 = "1.1"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -67,7 +69,6 @@ dashboard = ["dep:rescore_dash"]
 
 [dev-dependencies]
 base64 = "0.22"
-parquet = { workspace = true }
 
 [lints]
 workspace = true

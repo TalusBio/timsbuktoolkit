@@ -10,11 +10,13 @@ use timsquery::Target;
 use timsquery::models::{
     FlatIdx,
     GroupCode,
-    RowIdx,
 };
 use timsquery::serde::ElutionGroupInput;
 use timsseek::ReferenceLibrary;
-use timsseek::data_sources::reference_library::RefQuery;
+use timsseek::data_sources::reference_library::{
+    RefQuery,
+    ScoredIdentity,
+};
 use timsseek::scoring::ResultMode;
 use timsseek::scoring::pipeline::{
     Phase3Stage,
@@ -28,7 +30,6 @@ use crate::artifacts::{
 };
 
 type CompetitionKey = (GroupCode, u8);
-type ScoredKey = (RowIdx, bool, u64);
 
 struct Request {
     modified: String,
@@ -40,7 +41,7 @@ struct Request {
 /// for each sample. Only matching rows and their decoys are kept.
 pub(crate) struct TraceSelection {
     requests: Vec<Request>,
-    keys: HashMap<FlatIdx, (ScoredKey, CompetitionKey)>,
+    keys: HashMap<FlatIdx, CompetitionKey>,
     decoys: HashMap<CompetitionKey, Vec<FlatIdx>>,
 }
 
@@ -131,9 +132,9 @@ impl TraceSelection {
             };
             if let Some(&request) = by_sequence.get(modified) {
                 let flat = geom.flat_for(row, 0);
-                let (key, group) = selection.insert_slot(library, flat);
+                let group = selection.insert_slot(library, flat);
                 selection.requests[request].matches.push(flat);
-                if key.1 {
+                if geom.is_target(flat) {
                     selection.decoys.entry(group).or_default();
                     for variant in 1..geom.variants_per_row() {
                         let variant = u8::try_from(variant).expect("library variant fits u8");
@@ -157,21 +158,12 @@ impl TraceSelection {
         Ok(selection)
     }
 
-    fn insert_slot(
-        &mut self,
-        library: &ReferenceLibrary,
-        flat: FlatIdx,
-    ) -> (ScoredKey, CompetitionKey) {
+    fn insert_slot(&mut self, library: &ReferenceLibrary, flat: FlatIdx) -> CompetitionKey {
         let geom = library.geometry();
-        let (row, _) = geom.split_flat(flat);
-        let key = (
-            row,
-            geom.is_target(flat),
-            library.item_at(flat).mono_precursor_mz().to_bits(),
-        );
+        let row = geom.row_of(flat);
         let group = (geom.decoy_group_code(row), geom.charge(row));
-        self.keys.insert(flat, (key, group));
-        (key, group)
+        self.keys.insert(flat, group);
+        group
     }
 }
 
@@ -194,9 +186,7 @@ impl std::fmt::Write for SequenceBuffer {
 
 #[derive(Clone, Copy)]
 struct Winner {
-    row: RowIdx,
-    is_target: bool,
-    mz: f64,
+    slot: FlatIdx,
     score: f32,
 }
 
@@ -236,7 +226,7 @@ impl Downstream {
 pub(super) struct PrecursorTrace<'a> {
     selection: &'a TraceSelection,
     pub(super) phase3: HashMap<FlatIdx, Mutex<Phase3Trace>>,
-    downstream: HashMap<ScoredKey, Downstream>,
+    downstream: HashMap<FlatIdx, Downstream>,
 }
 
 /// Competition outcomes land on the traced rows they decide.
@@ -263,16 +253,11 @@ impl<'a> PrecursorTrace<'a> {
             .keys()
             .map(|&flat| (flat, Mutex::default()))
             .collect();
-        let downstream: HashMap<_, _> = selection
+        let downstream = selection
             .keys
-            .values()
-            .map(|&(key, _)| (key, Downstream::default()))
+            .keys()
+            .map(|&flat| (flat, Downstream::default()))
             .collect();
-        assert_eq!(
-            selection.keys.len(),
-            downstream.len(),
-            "ambiguous traced scoring slot"
-        );
         Self {
             selection,
             phase3,
@@ -281,17 +266,13 @@ impl<'a> PrecursorTrace<'a> {
     }
 
     fn downstream(&mut self, scoring: &ScoringFields) -> Option<&mut Downstream> {
-        let id = &scoring.identity;
-        self.downstream
-            .get_mut(&(id.row, id.is_target, id.precursor_mz.to_bits()))
+        self.downstream.get_mut(&scoring.identity.slot)
     }
 
     fn dropped(&mut self, loser: &ScoringFields, winner: &ScoringFields, deduplicated: bool) {
         if let Some(row) = self.downstream(loser) {
             let winner = Winner {
-                row: winner.identity.row,
-                is_target: winner.identity.is_target,
-                mz: winner.identity.precursor_mz,
+                slot: winner.identity.slot,
                 score: winner.primary.main_score,
             };
             row.phase4 = if deduplicated {
@@ -359,15 +340,24 @@ impl<'a> PrecursorTrace<'a> {
         if self.selection.requests.is_empty() {
             output.write_record(TRACE_COLUMNS)?;
         }
+        let sequence = |query: &RefQuery<'_>| {
+            let mut sequence = String::new();
+            query.geom().sequence_into(&mut sequence)?;
+            Some(sequence)
+        };
+        let yes_no = |yes| if yes { "y" } else { "n" };
         let mut group_ids = HashMap::with_capacity(self.selection.keys.len());
         for request in &self.selection.requests {
             // A peptide/charge may match multiple rows. Prefer targets, then
             // the furthest progress, then the highest main score.
             let rank = |flat| {
                 let trace = self.phase3[&flat].lock().expect("trace slot poisoned");
-                let (key, _) = self.selection.keys[&flat];
                 (
-                    (key.1, self.downstream[&key].progress(), trace.stage),
+                    (
+                        geom.is_target(flat),
+                        self.downstream[&flat].progress(),
+                        trace.stage,
+                    ),
                     trace.main_score.unwrap_or(f32::NEG_INFINITY),
                 )
             };
@@ -394,41 +384,40 @@ impl<'a> PrecursorTrace<'a> {
                 })?;
                 continue;
             };
-            let (key, group) = self.selection.keys[&best];
-            let paired = self.selection.decoys.get(&group).filter(|_| key.1);
+            let group = self.selection.keys[&best];
+            let paired = self
+                .selection
+                .decoys
+                .get(&group)
+                .filter(|_| geom.is_target(best));
             for flat in std::iter::once(&best).chain(paired.into_iter().flatten()) {
-                let (key, _) = self.selection.keys[flat];
-                let (row, is_target, mz_bits) = key;
-                let (_, variant) = geom.split_flat(*flat);
+                let query = library.item_at(*flat);
+                let row = geom.row_of(*flat);
                 let phase3 = self
                     .phase3
                     .get_mut(flat)
                     .unwrap()
                     .get_mut()
                     .expect("trace slot poisoned");
-                let end = &self.downstream[&key];
+                let end = &self.downstream[flat];
                 let (last_stage, dropped_stage, reason, lost_competition, winner) =
                     fate(phase3, end, mode);
+                let won_by = winner.map(|winner| library.item_at(winner.slot));
                 let rt = phase3.rt_window;
                 // A stored decoy requested on its own and paired with its target is
                 // written twice; it keeps one group.
                 let elution_group_id = *group_ids.entry(*flat).or_insert_with(|| {
                     let id = u64::try_from(groups.len()).expect("group count fits u64");
-                    groups.push(elution_group(
-                        &library.item_at(*flat),
-                        id,
-                        phase3.apex_rt_seconds,
-                    ));
+                    groups.push(elution_group(&query, id, phase3.apex_rt_seconds));
                     id
                 });
                 output.serialize(TraceRow {
                     elution_group_id: Some(elution_group_id),
                     in_library: "y",
-                    sequence: geom.analyte(row).peptide.known().and_then(|p| p.sequence()),
-                    library_id: Some(geom.output_id(row).to_string()),
-                    is_target: Some(if is_target { "y" } else { "n" }),
-                    variant: Some(variant),
-                    precursor_mz: Some(f64::from_bits(mz_bits)),
+                    sequence: sequence(&query),
+                    library_id: Some(query.output_id().to_string()),
+                    is_target: Some(yes_no(query.is_target())),
+                    precursor_mz: Some(query.mono_precursor_mz()),
                     reached_stages: reached_stages(phase3.stage, last_stage, mode),
                     dropped_stage,
                     reason,
@@ -441,13 +430,11 @@ impl<'a> PrecursorTrace<'a> {
                     rt_window_end_seconds: rt.map(|rt| f64::from(rt.range_millis().end()) / 1000.0),
                     matched_fragments: phase3.matched_fragments,
                     lost_competition,
-                    winner_library_id: winner.map(|w| geom.output_id(w.row).to_string()),
-                    winner_sequence: winner
-                        .and_then(|w| geom.analyte(w.row).peptide.known())
-                        .and_then(|p| p.sequence()),
-                    winner_is_target: winner.map(|w| if w.is_target { "y" } else { "n" }),
-                    winner_precursor_mz: winner.map(|w| w.mz),
-                    winner_main_score: winner.map(|w| w.score),
+                    winner_library_id: won_by.map(|query| query.output_id().to_string()),
+                    winner_sequence: won_by.as_ref().and_then(sequence),
+                    winner_is_target: won_by.map(|query| yes_no(query.is_target())),
+                    winner_precursor_mz: won_by.map(|query| query.mono_precursor_mz()),
+                    winner_main_score: winner.map(|winner| winner.score),
                     qvalue: end.qvalue,
                     ..base
                 })?;
@@ -588,7 +575,6 @@ const TRACE_COLUMNS: &[&str] = &[
     "sequence",
     "library_id",
     "is_target",
-    "variant",
     "precursor_mz",
     "reached_stages",
     "dropped_stage",
@@ -618,7 +604,6 @@ struct TraceRow<'a> {
     sequence: Option<String>,
     library_id: Option<String>,
     is_target: Option<&'static str>,
-    variant: Option<u8>,
     precursor_mz: Option<f64>,
     reached_stages: String,
     dropped_stage: Option<&'static str>,
@@ -762,7 +747,6 @@ mod tests {
     #[test]
     fn traces_competition_winner_and_filtered_qvalue() {
         use timsseek::ScoredCandidate;
-        use timsseek::data_sources::reference_library::ScoredIdentity;
 
         let library = library_with_mass_shift_decoys();
         let selection = TraceSelection::from_tsv(
@@ -778,7 +762,7 @@ mod tests {
             .map(|(flat, score)| {
                 let query = library.item_at(flat);
                 let mut scoring = ScoringFields::sample_default();
-                scoring.identity.row = query.handles().row;
+                scoring.identity.slot = query.handles().slot;
                 scoring.identity.group = query.handles().group;
                 scoring.identity.is_target = query.is_target();
                 scoring.identity.precursor_mz = query.mono_precursor_mz();

@@ -22,10 +22,11 @@ use timsquery::ion::{
 };
 use timsquery::models::tolerance::MzTolerance;
 use timsquery::models::{
+    OutputId,
     RowIdx,
     RtCoordinate,
-    SourceId,
 };
+use timsquery::serde::LibraryPeak;
 use timsquery::utils::constants::PROTON_MASS;
 use timsquery::{
     ExtractionQuery,
@@ -75,17 +76,9 @@ pub struct EmpiricalSpectrum {
     pub library_rt: LibraryRT<f32>,
     /// Observed 1/K0; `None` when the run has none.
     pub mobility_ook0: Option<f32>,
-    /// Strongest first.
-    pub fragments: SmallVec<[EmpiricalFragment; MAX_FRAGMENTS]>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct EmpiricalFragment {
-    pub ion: IonAnnot,
-    /// From the sequence, not measured.
-    pub mz: f64,
-    /// Relative to the strongest fragment.
-    pub intensity: f32,
+    /// Strongest first, relative to it. The m/z are from the sequence, not
+    /// measured.
+    pub fragments: SmallVec<[LibraryPeak; MAX_FRAGMENTS]>,
 }
 
 /// The confident targets of a run: each has a spectrum or is counted.
@@ -134,7 +127,8 @@ impl<I: ScorerQueriable> Scorer<I> {
         let longest = confident
             .iter()
             .filter_map(|row| {
-                let peptide = library.geometry().analyte(row.scoring.identity.row).peptide;
+                let query = library.item_at(row.scoring.identity.slot);
+                let peptide = query.analyte().peptide;
                 peptide.known().map(|peptide| peptide.residues.len())
             })
             .max()
@@ -148,15 +142,14 @@ impl<I: ScorerQueriable> Scorer<I> {
                     ..Default::default()
                 };
                 for row in rows {
-                    let at = row.apex.expect("main scoring located the apex");
-                    let query = library.item_at(at.flat);
+                    let query = library.item_at(row.scoring.identity.slot);
                     let Some(peptide) = masses.of_query(&query) else {
                         measured.unusable_masses += 1;
                         continue;
                     };
                     let mobility_ook0 = row.obs_mobility();
                     let apex = Apex {
-                        cycle: at.cycle,
+                        cycle: row.apex_cycle.expect("main scoring located the apex"),
                         mobility: bounds.refined_mobility(mobility_ook0),
                     };
                     let Some(fragments) =
@@ -167,7 +160,7 @@ impl<I: ScorerQueriable> Scorer<I> {
                     };
                     let observed = ObservedRTSeconds(row.scoring.rt.obs_rt_seconds);
                     measured.spectra.push(EmpiricalSpectrum {
-                        row: row.scoring.identity.row,
+                        row: query.geom().row(),
                         precursor_mz: peptide.precursor_mz(query.precursor_charge()),
                         library_rt: bounds.library_rt_at(observed).expect("checked for a curve"),
                         mobility_ook0,
@@ -192,7 +185,7 @@ struct Apex {
 struct SpectrumReader {
     ions: Vec<(IonAnnot, f64)>,
     spectrum: SpectralCollector<IonAnnot, f32>,
-    measured: Vec<EmpiricalFragment>,
+    measured: Vec<LibraryPeak>,
 }
 
 impl SpectrumReader {
@@ -217,7 +210,7 @@ impl SpectrumReader {
         peptide: &PeptideMasses,
         apex: Apex,
         peak: &PeakTolerance,
-    ) -> Option<SmallVec<[EmpiricalFragment; MAX_FRAGMENTS]>> {
+    ) -> Option<SmallVec<[LibraryPeak; MAX_FRAGMENTS]>> {
         let residues = query.analyte().peptide.known()?.residues.as_bytes();
         list_ions(&mut self.ions, peptide, residues, query.precursor_charge());
         drop_overlapping(&mut self.ions, &peak.ms2);
@@ -234,7 +227,7 @@ impl SpectrumReader {
         self.measured.extend(
             self.spectrum
                 .iter_fragments()
-                .map(|((&ion, &mz), &intensity)| EmpiricalFragment { ion, mz, intensity })
+                .map(|((&ion, &mz), &intensity)| LibraryPeak { ion, mz, intensity })
                 .filter(|fragment| fragment.intensity > 0.0),
         );
         strongest(&mut self.measured)
@@ -250,7 +243,7 @@ struct PeptideIons<'a> {
 impl Target for PeptideIons<'_> {
     type Label = IonAnnot;
 
-    fn output_id(&self) -> SourceId<'_> {
+    fn output_id(&self) -> OutputId<'_> {
         self.query.output_id()
     }
 
@@ -352,9 +345,7 @@ fn drop_overlapping(ions: &mut Vec<(IonAnnot, f64)>, window: &MzTolerance) {
 }
 
 /// The strongest measured ions, scaled to the first; `None` when too few.
-fn strongest(
-    measured: &mut [EmpiricalFragment],
-) -> Option<SmallVec<[EmpiricalFragment; MAX_FRAGMENTS]>> {
+fn strongest(measured: &mut [LibraryPeak]) -> Option<SmallVec<[LibraryPeak; MAX_FRAGMENTS]>> {
     if measured.len() < MIN_FRAGMENTS {
         return None;
     }
@@ -368,7 +359,7 @@ fn strongest(
         measured
             .iter()
             .take(MAX_FRAGMENTS)
-            .map(|fragment| EmpiricalFragment {
+            .map(|fragment| LibraryPeak {
                 intensity: fragment.intensity / base,
                 ..*fragment
             })

@@ -377,9 +377,6 @@ impl TimsIndexReader {
         // Build via the shared registry core (sniff-first; TDF, mzML, ...).
         let centroiding_config = self.centroiding_config.unwrap_or_default();
         info!("Starting centroiding + load of the raw data (might take a min)");
-        let path_str = path.to_str().ok_or_else(|| {
-            crate::errors::DataReadingError::RawReadError(format!("non-UTF-8 path: {path:?}"))
-        })?;
         // Local raw: `load_raw` reads in place (the backend is only used for
         // remote staging, which this entry point doesn't reach).
         let backend = tims_stage::PerRunTempdir::new(tims_stage::StagingConfig::default())
@@ -388,8 +385,12 @@ impl TimsIndexReader {
             index,
             reader_name,
             caches_to_idx,
-        } = load_raw(path_str, &backend, &centroiding_config)
-            .map_err(|e| crate::errors::DataReadingError::RawReadError(format!("{e}")))?;
+        } = load_raw(
+            &Location::Local(path.to_path_buf()),
+            &backend,
+            &centroiding_config,
+        )
+        .map_err(|e| crate::errors::DataReadingError::RawReadError(format!("{e}")))?;
 
         // Persist a sidecar only for cache-capable formats (TDF yes, mzdata no).
         if caches_to_idx
@@ -585,11 +586,11 @@ pub fn load_index_auto(
 
 use tims_stage::{
     LoadRawError,
+    Location,
     RawRead,
     Resolved,
     StageError,
     StagingBackend,
-    canonical_uri,
     load_raw,
     resolve,
     sidecar_of,
@@ -633,23 +634,23 @@ pub enum InputChecksum {
     Index(String),
 }
 
-/// Load an eagerly-materialized index from a URI.
+/// Load an eagerly-materialized index.
 ///
-/// - `uri` -- local path or `s3://` URL. May point at a prebuilt `.idx`, a raw
+/// - `location` -- may point at a prebuilt `.idx`, a raw
 ///   artifact (`.d`, `.mzML`, …), or a `.tar` container.
 /// - `backend` -- the staging backend used when a raw input must be fetched to
 ///   a local tempdir. Typically `&tims_stage::PerRunTempdir::new(cfg)?`.
 /// - `save_sidecar` -- when true, and we built an index from a cache-capable raw
-///   input, write a `.idx` sidecar to `sidecar_of(uri)` so the next run
+///   input, write a `.idx` sidecar to `sidecar_of(location)` so the next run
 ///   short-circuits on the sidecar fast-path.
 /// - `centroid_cfg` -- centroiding configuration threaded through the reader.
 pub fn load_index(
-    uri: &str,
+    location: &Location,
     backend: &dyn StagingBackend,
     save_sidecar: bool,
     centroid_cfg: IndexingCentroidingConfig,
 ) -> Result<LoadedIndex, LoadIndexError> {
-    let resolved = resolve(&canonical_uri(uri))?;
+    let resolved = resolve(&location.canonical())?;
     load_resolved(resolved, backend, save_sidecar, centroid_cfg)
 }
 
@@ -679,14 +680,14 @@ pub fn load_resolved(
         Resolved::Raw(input) => {
             // The one raw path: sniff → manifest → stage the declared files
             // (in place, object store or tar) → read.
-            let uri = input.uri().to_string();
+            let location = input.location().clone();
             let RawRead {
                 index,
                 reader_name,
                 caches_to_idx,
             } = input.read(backend, &centroid_cfg)?;
             if save_sidecar && caches_to_idx {
-                write_sidecar(&uri, &index)?;
+                write_sidecar(&location, &index)?;
             }
             let checksum = InputChecksum::Raw(
                 index
@@ -731,15 +732,8 @@ fn index_checksum(index: &IndexedTimstofPeaks) -> Result<String, LoadIndexError>
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn write_sidecar(orig_uri: &str, idx: &IndexedTimstofPeaks) -> Result<(), LoadIndexError> {
-    let sidecar_uri = sidecar_of(orig_uri);
-    let loc = if tims_stage::is_remote_uri(&sidecar_uri) {
-        StorageLocation::from_url(&sidecar_uri).map_err(|e| {
-            LoadIndexError::Stage(StageError::InvalidUri(format!("{sidecar_uri}: {e}")))
-        })?
-    } else {
-        StorageLocation::from_path(&sidecar_uri)
-    };
+fn write_sidecar(raw: &Location, idx: &IndexedTimstofPeaks) -> Result<(), LoadIndexError> {
+    let loc = sidecar_of(raw).as_storage()?;
     idx.save_to_storage(loc, SerializationConfig::default())
         .map_err(LoadIndexError::SidecarWrite)
 }

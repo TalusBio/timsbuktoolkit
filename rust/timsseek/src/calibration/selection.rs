@@ -287,7 +287,7 @@ impl<I: ScorerQueriable> CalibrantBatchScorer<'_, I> {
                     acquisition_rt_range,
                 );
                 let mut t = PrescoreTimings::default();
-                let mut rows = dump.map(|dump| Rows::new(dump, library));
+                let mut rows = dump.map(Rows::new);
                 for &flat in chunk {
                     let query = library.item_at(flat);
                     match scorer.prescore_within(&query, bounds, worker, &mut t, rows.as_mut()) {

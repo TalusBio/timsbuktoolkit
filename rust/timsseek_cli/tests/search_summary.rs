@@ -1,5 +1,6 @@
 //! Output contracts for both search modes against the same two-cycle DIA run.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{
     self,
@@ -263,6 +264,47 @@ fn rescored_output_keeps_rows_at_the_cutoff_and_the_schema_below_it() {
     );
 }
 
+/// A library from `merge` says how sure the experiment is of each peptide.
+#[test]
+fn a_peptide_is_no_surer_in_a_run_than_in_its_experiment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (library, trace) = rescored_fixture();
+    let name = "MS:1003061|library spectrum name=PEPTIDAK\n";
+    let experiment = |qvalue: f32| {
+        format!(
+            "[1]MS:1003275|other attribute name=timsseek:experiment_qvalue\n\
+             [1]MS:1003276|other attribute value={qvalue}\n"
+        )
+    };
+    let library = library.replace(name, &format!("{name}{}", experiment(0.25)));
+    // Decoys that passed the experiment have one too, and are not held to it.
+    let decoy = "MS:1003072|spectrum origin type";
+    let library = library.replace(decoy, &format!("{}{decoy}", experiment(1.0)));
+    write_search_inputs(dir.path(), &library, &trace);
+    let output = dir.path().join("out");
+    run_search(dir.path(), &output, "1", &["synthetic.mzML"]);
+
+    let results = open_results(&output.join("synthetic.mzML"), "rescored");
+    let rows: Result<Vec<_>, _> = results.get_row_iter(None).unwrap().collect();
+    let (targets, decoys): (Vec<_>, Vec<_>) =
+        (rows.unwrap().into_iter()).partition(|row| column(row, "is_target") == &Field::Bool(true));
+    assert_eq!((targets.len(), decoys.len()), (8, 8));
+    assert!(
+        decoys
+            .iter()
+            .any(|row| column(row, "run_qvalue") != &Field::Float(1.0))
+    );
+    for row in &decoys {
+        assert_eq!(column(row, "qvalue"), column(row, "run_qvalue"));
+    }
+    for row in &targets {
+        let from_experiment = column(row, "sequence") == &Field::Str("PEPTIDAK".into());
+        let qvalue = if from_experiment { 0.25 } else { 0.125 };
+        assert_eq!(column(row, "qvalue"), &Field::Float(qvalue));
+        assert_eq!(column(row, "run_qvalue"), &Field::Float(0.125));
+    }
+}
+
 fn assert_rescored_counts(summary: &Value, targets_written: u32) {
     assert_eq!(summary["score_kind"], "rescored");
     assert_eq!(
@@ -288,6 +330,194 @@ fn write_search_inputs(root: &Path, library: &str, trace: &str) -> String {
     let config = config + "\n[diagnostics]\ntrace_precursors = 'trace.tsv'\n";
     fs::write(root.join("search.toml"), config).unwrap();
     mzml
+}
+
+/// Runs in which nothing passes can still be merged with others later; runs
+/// without decoys have no q-values to merge.
+#[test]
+fn merge_accepts_a_run_where_nothing_passes_and_refuses_one_without_decoys() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (library, trace) = rescored_fixture();
+    write_search_inputs(root, &library, &trace);
+    run_search(root, &root.join("out"), "1", &["synthetic.mzML"]);
+    for (input, output) in [("out/synthetic.mzML", "first"), ("first", "second")] {
+        let (merged, stderr) = merge(root, &[input], output, &[]);
+        assert!(merged, "{stderr}");
+        assert!(stderr.contains("no peptide passes 5%"), "{stderr}");
+        assert!(
+            !root
+                .join(output)
+                .join("experiment_library.mzspeclib.txt.gz")
+                .exists()
+        );
+    }
+    let table = |output: &str| fs::read(root.join(output).join("precursors.parquet")).unwrap();
+    assert_eq!(table("first"), table("second"));
+
+    let trace = "modified\tcharge\nPEPTIDEK\t2\nPEPTIDER\t2\n";
+    write_search_inputs(root, LIBRARY, trace);
+    run_search(root, &root.join("out"), "1", &["synthetic.mzML"]);
+    let (merged, stderr) = merge(root, &["out/synthetic.mzML"], "third", &[]);
+    assert!(!merged);
+    assert!(stderr.contains("searched without decoys"), "{stderr}");
+    assert_eq!(fs::read_dir(root.join("third")).unwrap().count(), 0);
+}
+
+fn merge(root: &Path, inputs: &[&str], output: &str, options: &[&str]) -> (bool, String) {
+    let run = Command::new(env!("CARGO_BIN_EXE_timsseek"))
+        .current_dir(root)
+        .arg("merge")
+        .args(inputs)
+        .args(["-o", output])
+        .args(options)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    (run.status.success(), stderr)
+}
+
+/// The prediction fails after the runs are pooled.
+#[test]
+fn a_merge_that_fails_keeps_the_one_it_would_have_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (library, trace) = rescored_fixture();
+    write_search_inputs(root, &library, &trace);
+    run_search(root, &root.join("out"), "1", &["synthetic.mzML"]);
+    let (merged, stderr) = merge(root, &["out/synthetic.mzML"], "merged", &[]);
+    assert!(merged, "{stderr}");
+    let files = || -> BTreeMap<_, _> {
+        fs::read_dir(root.join("merged"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect()
+    };
+    let before = files();
+    assert!(before.contains_key(&root.join("merged/precursors.parquet")));
+
+    let model = "[library.prediction]\nmodel = 'file:absent.model'\n";
+    fs::write(root.join("absent.toml"), model).unwrap();
+    let options = ["--overwrite", "--config", "absent.toml"];
+    let (merged, stderr) = merge(root, &["merged"], "merged", &options);
+    assert!(!merged);
+    assert!(stderr.contains("absent.model"), "{stderr}");
+    assert_eq!(files(), before);
+
+    let (merged, stderr) = merge(root, &["merged"], "merged", &["--overwrite"]);
+    assert!(merged, "a merge can replace its own input: {stderr}");
+}
+
+#[test]
+fn a_command_that_only_works_locally_refuses_a_remote_path_by_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    for (flag, command) in [
+        (
+            "--out",
+            "library predict fasta p.fasta --out s3://bkt/l.mzspeclib.txt",
+        ),
+        (
+            "<PATH>",
+            "library predict fasta s3://bkt/p.fasta --out l.mzspeclib.txt",
+        ),
+        (
+            "--output",
+            "library filter --input l --output s3://bkt/l --precursor-mz 1:2",
+        ),
+        ("--log-path", "search --log-path s3://bkt/log"),
+    ] {
+        let run = Command::new(env!("CARGO_BIN_EXE_timsseek"))
+            .current_dir(dir.path())
+            .args(command.split(' '))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success());
+        assert!(stderr.contains(flag), "{stderr}");
+        assert!(stderr.contains("only a local path works here"), "{stderr}");
+    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// Search into a store, merge from it and into it. Run it as the MinIO test of
+/// `tims_stage` (see `docs/development.md`).
+#[test]
+#[ignore = "requires MinIO; run explicitly with --ignored"]
+fn a_merge_reads_from_and_writes_to_a_store() {
+    let variable = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set"));
+    let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let bucket = variable("MINIO_TEST_BUCKET");
+    let store = format!("s3://{bucket}/merge/{nonce}");
+    let endpoint = variable("MINIO_TEST_ENDPOINT");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (library, trace) = rescored_fixture();
+    write_search_inputs(root, &library, &trace);
+    let waiting = root.join("waiting");
+    fs::create_dir(&waiting).unwrap();
+    let staging = format!("\n[staging]\ntempdir_root = '{}'\n", waiting.display());
+    let config = fs::read_to_string(root.join("search.toml")).unwrap() + &staging;
+    fs::write(root.join("search.toml"), config).unwrap();
+    fs::write(root.join("merge.toml"), &staging).unwrap();
+
+    let timsseek = |arguments: &[&str]| {
+        let run = Command::new(env!("CARGO_BIN_EXE_timsseek"))
+            .current_dir(root)
+            .env("AWS_ENDPOINT_URL", &endpoint)
+            // MinIO's own, and ahead of any the user has.
+            .env("AWS_ACCESS_KEY_ID", "minioadmin")
+            .env("AWS_SECRET_ACCESS_KEY", "minioadmin")
+            .env_remove("AWS_SESSION_TOKEN")
+            // Nothing may fall back to the system's folder.
+            .env("TMPDIR", root.join("absent"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        let output = [run.stdout, run.stderr].concat();
+        let output = String::from_utf8_lossy(&output).into_owned();
+        (run.status.success(), output)
+    };
+    let searched = format!("{store}/out");
+    let (done, output) = timsseek(&[
+        "search",
+        "--config",
+        "search.toml",
+        "--speclib-uri",
+        "summary.mzspeclib.txt",
+        "--raw-inputs",
+        "synthetic.mzML",
+        "--max-qvalue",
+        "1",
+        "--output-uri",
+        &searched,
+    ]);
+    assert!(done, "{output}");
+
+    let run = format!("{searched}/synthetic.mzML/");
+    let first = format!("{store}/first");
+    let merge = |input: &str, output: &str, options: &[&str]| {
+        let arguments = ["merge", input, "-o", output, "--config", "merge.toml"];
+        timsseek(&[&arguments, options].concat())
+    };
+    let (done, output) = merge(&run, &first, &[]);
+    assert!(done, "{output}");
+    let (done, output) = merge(&run, &first, &[]);
+    assert!(!done && output.contains("pass --overwrite"), "{output}");
+    let (done, output) = merge(&run, &first, &["--overwrite"]);
+    assert!(done, "{output}");
+    let (done, output) = merge(&first, &first, &["--overwrite"]);
+    assert!(done, "a merge can replace its own input: {output}");
+    let (done, output) = merge(&first, "second", &[]);
+    assert!(done, "{output}");
+    let (done, output) = merge(&searched, "third", &[]);
+    assert!(!done && output.contains("holds neither"), "{output}");
+
+    let summary = fs::read(root.join("second/merge_summary.json")).unwrap();
+    let summary: Value = serde_json::from_slice(&summary).unwrap();
+    assert_eq!(summary["runs"][0]["path"], run.trim_end_matches('/'));
+    assert_eq!(fs::read_dir(waiting).unwrap().count(), 0);
+    assert!(!root.join("s3:").exists());
 }
 
 #[test]
@@ -316,7 +546,10 @@ fn ms1_only_exits_with_a_dia_diagnostic() {
 
 fn search_command(root: &Path, output: &Path, cutoff: &str, inputs: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_timsseek"));
-    command.current_dir(root).env("RAYON_NUM_THREADS", "2");
+    command
+        .arg("search")
+        .current_dir(root)
+        .env("RAYON_NUM_THREADS", "2");
     for input in inputs {
         command.arg("--raw-inputs").arg(root.join(input));
     }
@@ -366,7 +599,7 @@ fn open_results(sample: &Path, mode: &str) -> SerializedFileReader<File> {
             .and_then(|key| key.value.as_deref())
     };
     assert_eq!(key("result_mode"), Some(mode));
-    assert_eq!(key("results_format_version"), Some("7"));
+    assert_eq!(key("results_format_version"), Some("8"));
     let columns = metadata.schema_descr().columns();
     assert!(columns.iter().any(|column| column.name() == "main_score"));
     for name in ["qvalue", "discriminant_score"] {

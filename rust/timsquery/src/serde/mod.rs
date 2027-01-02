@@ -20,9 +20,15 @@ pub use library_file::{
     read_targets_with,
 };
 pub use mzspeclib_io::{
+    Fact,
     FilterCounts,
     FilterLibraryError,
+    LibraryEntry,
+    LibraryHeader,
+    LibraryPeak,
+    LibraryWriter,
     PrecursorMzRange,
+    SpectraOrigin,
     filter_mzspeclib,
 };
 pub use precursor_extras::PrecursorExtras;

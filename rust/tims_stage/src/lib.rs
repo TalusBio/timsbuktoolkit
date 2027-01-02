@@ -10,13 +10,13 @@ pub(crate) mod common;
 pub mod download;
 pub mod error;
 pub mod load;
-pub mod open;
+pub mod location;
+pub mod named_run;
 pub mod probe;
 pub mod resolve;
 pub mod source;
 pub mod tar;
 pub mod upload;
-pub mod uri;
 
 pub use backend::{
     PerRunTempdir,
@@ -31,16 +31,21 @@ pub use load::{
     RawRead,
     load_raw,
 };
-pub use open::{
-    DEFAULT_IN_MEMORY_CAP,
-    open_reader,
-    open_reader_with_cap,
-    uri_exists,
+pub use location::{
+    LocalPath,
+    Location,
+    LocationError,
+    RemoteUri,
+};
+pub use named_run::{
+    NamedRun,
+    NamedRunError,
 };
 pub use probe::ProbeError;
 pub use resolve::{
     Resolved,
     resolve,
+    sidecar_of,
 };
 pub use source::{
     RawSource,
@@ -51,11 +56,4 @@ pub use upload::{
     DEFAULT_UPLOAD_CAP,
     upload_file,
     upload_file_with_cap,
-};
-pub use uri::{
-    canonical_uri,
-    expand_local_uri,
-    is_remote_uri,
-    sidecar_of,
-    split_uri,
 };

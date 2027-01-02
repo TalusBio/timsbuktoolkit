@@ -64,14 +64,13 @@ if [ -f "$SPECLIB_NAME" ]; then
 else
     echo "Building speclib"
     sleep 2
-    cargo run --release --bin timsseek -- build-library \
-        --fasta "$FASTA_FILE" \
+    cargo run --release --bin timsseek -- library predict fasta "$FASTA_FILE" \
         --fixed-mod "C[UNIMOD:4]" \
         --max-fragments 10 \
         --out "$SPECLIB_NAME"
 fi
 
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --config config_use.json \
     --speclib-uri "$SPECLIB_NAME" \
     --output-uri "$RESULTS_DIR" \

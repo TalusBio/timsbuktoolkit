@@ -61,6 +61,21 @@ tasks:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo build --verbose -p timsseek_cli -p apex_sim -p timsseek_macros -p rescore_dash -p timsquery_viewer
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo test --verbose -p timsseek_cli -p apex_sim -p timsseek_macros -p rescore_dash -p timsquery_viewer --all-targets
 
+  # Not in `ci`: needs a local S3 server with the bucket. `env -i` keeps your own
+  # AWS settings out; the tests set MinIO's default keys.
+  test:s3:
+    vars:
+      ENDPOINT: '{{.ENDPOINT | default "http://localhost:9000"}}'
+      BUCKET: '{{.BUCKET | default "tims-stage-ci"}}'
+    cmds:
+      - for:
+          - -p tims_stage --features aws --test minio_smoke
+          - -p timsseek_cli --test search_summary a_merge_reads
+        cmd: >-
+          env -i HOME="$HOME" PATH="$PATH" AWS_REGION=us-east-1
+          MINIO_TEST_ENDPOINT={{.ENDPOINT}} MINIO_TEST_BUCKET={{.BUCKET}}
+          cargo test {{.ITEM}} -- --ignored
+
   test:calibration:
     cmds:
       - RUSTFLAGS="${RUSTFLAGS:-} -D warnings" cargo test --verbose -p rt_calibration

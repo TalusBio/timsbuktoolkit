@@ -96,7 +96,7 @@ pub type RescoreResult = Result<(Vec<ScoredCandidate>, RescoreFeatureStats), Res
 /// * `scores` must be sorted in descending order (e.g. best PSM is first)
 ///
 /// Implementation derived from the Sage implementation of qval (Thanks Mike) github.com/lazear/sage
-fn assign_qval<T: LabelledScore>(scores: &mut [T], key: impl Fn(&T) -> f32) {
+pub fn assign_qval<T: LabelledScore>(scores: &mut [T], key: impl Fn(&T) -> f32) {
     assert!(
         scores.windows(2).all(|w| key(&w[0]) >= key(&w[1])),
         "Expecting scores to be sorted in descending order",
@@ -113,24 +113,17 @@ fn assign_qval<T: LabelledScore>(scores: &mut [T], key: impl Fn(&T) -> f32) {
         score.assign_qval((decoy as f32) / (target as f32));
     }
 
-    // Reverse slice, and calculate the cumulative minimum
+    // The lowest q-value from here down. Equal scores pass together, so only the
+    // last of them has counted everything that passes with it.
     let mut q_min = 1.0f32;
-    for score in scores.iter_mut().rev() {
-        q_min = q_min.min(score.get_qval());
-        score.assign_qval(q_min);
-    }
-
-    // We do a third pass to ensure that values with the same score have the same q-value
     let mut last_score = f32::NAN;
-    let mut last_qval = 1.0f32;
-    for score in scores.iter_mut() {
+    for score in scores.iter_mut().rev() {
         let current_score = key(score);
         if current_score != last_score {
             last_score = current_score;
-            last_qval = score.get_qval();
-            continue;
+            q_min = q_min.min(score.get_qval());
         }
-        score.assign_qval(last_qval);
+        score.assign_qval(q_min);
     }
 }
 
@@ -184,7 +177,7 @@ const RESCORE_SHUFFLE_SEED: u64 = 42;
 /// peak-bucket layouts produce identical features but different vec orderings).
 /// Without a stable sort here, the seeded shuffle sees different inputs across
 /// runs -> different fold assignment -> different q-values -> drifting target
-/// counts across equivalent configs. `(output_id, precursor_charge)` is a
+/// counts across equivalent configs. `(library_id, precursor_charge)` is a
 /// non-FP composite key unique after target-decoy competition (seal rejects
 /// duplicate ids, competition keeps one row per group and charge). Source
 /// identity, unlike arena row, is stable across persisted and in-memory
@@ -205,10 +198,14 @@ pub(crate) fn canonicalize_and_shuffle(
 ) {
     let geom = library.geometry();
     data.sort_unstable_by(|a, b| {
-        let a = &a.scoring.identity;
-        let b = &b.scoring.identity;
-        (geom.output_id(a.row), a.precursor_charge)
-            .cmp(&(geom.output_id(b.row), b.precursor_charge))
+        let key = |candidate: &ScoredCandidate| {
+            let identity = &candidate.scoring.identity;
+            (
+                geom.library_id(geom.row_of(identity.slot)),
+                identity.precursor_charge,
+            )
+        };
+        key(a).cmp(&key(b))
     });
 
     use rand::SeedableRng;
@@ -233,12 +230,30 @@ pub fn rescore_with(
     plan: &RunPlan<'_>,
 ) -> RescoreResult {
     canonicalize_and_shuffle(&mut data, plan.library(), salt);
-    match model {
+    let (mut rows, stats) = match model {
         RescoreModel::Gbm => gbm(data, plan, salt),
         RescoreModel::Lda => lda(data, plan),
         RescoreModel::Hybrid => hybrid(data, plan, salt),
         RescoreModel::Mlp => mlp(data, MlpConfig::default(), plan, salt),
+    }?;
+    let geometry = plan.library().geometry();
+    for row in rows.iter_mut().filter(|row| row.scoring.identity.is_target) {
+        let experiment = geometry.experiment_qvalue(geometry.row_of(row.scoring.identity.slot));
+        let meta = row.meta.as_mut().expect("every model assigns q-values");
+        meta.qvalue = reported_qvalue(meta.run_qvalue, experiment);
     }
+    Ok((rows, stats))
+}
+
+/// The q-value to filter a target on: it counts in a run only if it also counts
+/// in the experiment its library comes from. `experiment` is `None` in any
+/// other library.
+///
+/// For targets alone. A decoy that passed the experiment has such a q-value
+/// too, and keeps its run's: held to both, decoys go missing from the count and
+/// more of the targets that pass are wrong.
+pub fn reported_qvalue(run: f32, experiment: Option<f32>) -> f32 {
+    experiment.map_or(run, |experiment| run.max(experiment))
 }
 
 /// The shared tail of all four rescorers: rank by discriminant score, derive
@@ -666,6 +681,7 @@ impl FeatureLike for ScoredCandidate {
         let meta = self.meta.get_or_insert(ResultMeta {
             discriminant_score: f32::NAN,
             qvalue: f32::NAN,
+            run_qvalue: f32::NAN,
         });
         meta.discriminant_score = score as f32;
     }
@@ -685,10 +701,12 @@ impl LabelledScore for ScoredCandidate {
     }
 
     fn assign_qval(&mut self, q: f32) {
-        self.meta
+        let meta = self
+            .meta
             .as_mut()
-            .expect("q-values are assigned after the discriminant score")
-            .qvalue = q;
+            .expect("q-values are assigned after the discriminant score");
+        meta.qvalue = q;
+        meta.run_qvalue = q;
     }
 
     fn get_qval(&self) -> f32 {
@@ -699,6 +717,13 @@ impl LabelledScore for ScoredCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_target_is_reported_with_the_worse_of_its_qvalues() {
+        assert_eq!(reported_qvalue(0.01, None), 0.01);
+        assert_eq!(reported_qvalue(0.01, Some(0.04)), 0.04);
+        assert_eq!(reported_qvalue(0.08, Some(0.04)), 0.08);
+    }
 
     #[test]
     fn test_assign_qval() {
@@ -714,13 +739,13 @@ mod tests {
             2. / 6.,
             3. / 7.,
             3. / 7.,
-            4. / 8.,
-            4. / 8.,
-            4. / 8.,
-            6. / 8.,
-            6. / 8.,
-            6. / 8.,
-            6. / 8.,
+            4. / 7.,
+            5. / 8.,
+            5. / 8.,
+            1.,
+            1.,
+            1.,
+            1.,
         ];
         struct TestScore {
             score: f64,
@@ -915,12 +940,13 @@ mod feature_tests {
     };
     use std::sync::Arc;
     use timsquery::models::test_handles;
+    use timsquery::traits::Target;
 
     /// A test row's source id: `library()` mints ids equal to row positions.
     fn id_of(candidate: &ScoredCandidate) -> timsquery::models::OwnedSourceId {
         library()
-            .geometry()
-            .output_id(candidate.scoring.identity.row)
+            .item_at(candidate.scoring.identity.slot)
+            .output_id()
             .to_owned_id()
     }
 
@@ -941,7 +967,7 @@ mod feature_tests {
     /// library context supplying supported structure, the sequence lane reads its counts.
     fn sample_competed_candidate() -> ScoredCandidate {
         let mut s = ScoringFields::sample_default();
-        s.identity.row = test_handles::row(0);
+        s.identity.slot = test_handles::slot(0);
         ScoredCandidate::new(s)
     }
 
@@ -1132,7 +1158,7 @@ mod feature_tests {
         (0..n)
             .map(|i| {
                 let mut c = sample_competed_candidate();
-                c.scoring.identity.row = test_handles::row(i);
+                c.scoring.identity.slot = test_handles::slot(i);
                 let is_target = i % 2 == 0;
                 c.scoring.identity.is_target = is_target;
                 let base: u8 = if is_target { 20 } else { 8 };
@@ -1384,7 +1410,7 @@ mod feature_tests {
             .rows()
             .map(|row| {
                 let mut c = sample_competed_candidate();
-                c.scoring.identity.row = row;
+                c.scoring.identity.slot = geom.flat_for(row, 0);
                 c.scoring.identity.precursor_charge = geom.charge(row);
                 c
             })
@@ -1392,7 +1418,8 @@ mod feature_tests {
         rows.reverse();
         let owned_key = |c: &ScoredCandidate| {
             (
-                geom.output_id(c.scoring.identity.row).to_owned_id(),
+                geom.library_id(geom.row_of(c.scoring.identity.slot))
+                    .to_owned_id(),
                 c.scoring.identity.precursor_charge,
             )
         };
@@ -1831,7 +1858,7 @@ mod feature_tests {
         (0..n)
             .map(|i| {
                 let mut c = sample_competed_candidate();
-                c.scoring.identity.row = test_handles::row(i);
+                c.scoring.identity.slot = test_handles::slot(i);
                 c.scoring.identity.is_target = i % 2 == 0;
                 c
             })

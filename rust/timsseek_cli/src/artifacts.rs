@@ -4,16 +4,15 @@
 //! these constants, so a filename cannot be spelled one way where it is written
 //! and another way where it is looked for.
 
-use std::path::{
-    Path,
-    PathBuf,
-};
+use std::path::Path;
 
+use crate::build_library;
 use crate::errors::CliError;
-use crate::output_sink::{
-    join_output_uri,
-    probe_uri_exists,
-    sample_name_from_uri,
+use crate::output_sink::exists;
+use tims_stage::{
+    LocalPath,
+    Location,
+    NamedRun,
 };
 
 pub(crate) const RESULTS_PARQUET: &str = "results.parquet";
@@ -60,67 +59,51 @@ pub(crate) const PER_SAMPLE_ARTIFACTS: &[&str] = &[
 
 /// The suffix a library predicted by a search is written under: mzSpecLib text,
 /// gzipped. msspeculator picks the format from the suffix, and this is the
-/// spelling `build-library` recommends.
+/// spelling `library predict` recommends.
 pub(crate) const BUILT_LIBRARY_SUFFIX: &str = ".mzspeclib.txt.gz";
 
-/// Where `--build-if-missing` writes when it was given no URI to write to:
+/// Where `--build-if-missing` writes when it was told nowhere to write:
 /// `<output>/<fasta stem>.mzspeclib.txt.gz`.
 ///
 /// The stem is the file name with one extension off, and a `.gz` before it, so
 /// `proteome.fasta` and `proteome.fasta.gz` name the same library. Not
-/// [`sample_name_from_uri`], which strips the `.d`/`.tar`/`.idx` a raw input
+/// [`NamedRun`], whose run name drops the `.d`/`.tar`/`.idx` a raw input
 /// carries and would leave a FASTA's own suffix in front of `.mzspeclib`.
-pub(crate) fn built_library_path(output_uri: &str, fasta: &Path) -> PathBuf {
+pub(crate) fn built_library_path(output: &LocalPath, fasta: &Path) -> LocalPath {
     let name = fasta
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
     let stem = name.strip_suffix(".gz").unwrap_or(&name);
     let stem = stem.rsplit_once('.').map_or(stem, |(stem, _)| stem);
-    Path::new(output_uri).join(format!("{stem}{BUILT_LIBRARY_SUFFIX}"))
+    output.join(format!("{stem}{BUILT_LIBRARY_SUFFIX}")).into()
 }
 
-/// Probe every artifact a run can write, returning the URIs of the ones already
-/// there. Raw inputs rather than sample names, because the sample name is
-/// derived from the URI and a URI with no derivable name is an error worth
-/// reporting here.
+/// Probe every artifact a run can write, returning the ones already there.
 ///
 /// `built_library` is the library the run is about to predict, which is an
 /// output of the run like any other: one already sitting there cost minutes to
 /// predict and describes whatever FASTA and settings produced it.
 pub(crate) fn probe_collisions(
-    output_uri: &str,
-    raw_inputs: &[String],
-    built_library: Option<&Path>,
-) -> Result<Vec<String>, CliError> {
-    let mut collisions: Vec<String> = Vec::new();
-    if let Some(library) = built_library {
-        for artifact in [
-            library.to_path_buf(),
-            crate::build_library::default_sidecar(library),
-        ] {
-            let uri = artifact.to_string_lossy().into_owned();
-            if probe_uri_exists(&uri)? {
-                collisions.push(uri);
-            }
-        }
-    }
-    for raw_uri in raw_inputs {
-        let sample = sample_name_from_uri(raw_uri).ok_or_else(|| CliError::Io {
-            source: "Unable to extract file stem".to_string(),
-            path: Some(raw_uri.clone()),
-        })?;
-        for artifact in PER_SAMPLE_ARTIFACTS {
-            let uri = join_output_uri(output_uri, &format!("{sample}/{artifact}"));
-            if probe_uri_exists(&uri)? {
-                collisions.push(uri);
-            }
-        }
-    }
-    for artifact in RUN_ARTIFACTS {
-        let uri = join_output_uri(output_uri, artifact);
-        if probe_uri_exists(&uri)? {
-            collisions.push(uri);
+    output: &Location,
+    raw_inputs: &[NamedRun],
+    built_library: Option<&LocalPath>,
+) -> Result<Vec<Location>, CliError> {
+    let library = built_library
+        .into_iter()
+        .flat_map(|library| [library.clone(), build_library::default_sidecar(library)])
+        .map(Location::from);
+    let samples = raw_inputs.iter().flat_map(|NamedRun { run_id, .. }| {
+        let sample = output.join(run_id);
+        PER_SAMPLE_ARTIFACTS
+            .iter()
+            .map(move |name| sample.join(name))
+    });
+    let run = RUN_ARTIFACTS.iter().map(|name| output.join(name));
+    let mut collisions = Vec::new();
+    for artifact in library.chain(samples).chain(run) {
+        if exists(&artifact)? {
+            collisions.push(artifact);
         }
     }
     Ok(collisions)
@@ -129,6 +112,10 @@ pub(crate) fn probe_collisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn raw_input() -> NamedRun {
+        "/data/run.d".parse().unwrap()
+    }
 
     /// The sidecars are as much a result as the parquet is, and a run that
     /// writes no sidecar of its own leaves the earlier one describing results
@@ -140,18 +127,13 @@ mod tests {
         std::fs::create_dir_all(&sample_dir).unwrap();
         std::fs::write(sample_dir.join(FEATURE_STATS_TSV), "name\tmean\n").unwrap();
 
-        let raw_inputs = vec!["/data/run.d".to_string()];
-        let output_uri = dir.path().to_string_lossy().to_string();
+        let raw_inputs = vec![raw_input()];
+        let output = Location::Local(dir.path().into());
 
-        let collisions = probe_collisions(&output_uri, &raw_inputs, None).unwrap();
+        let collisions = probe_collisions(&output, &raw_inputs, None).unwrap();
         assert_eq!(
             collisions,
-            vec![
-                sample_dir
-                    .join(FEATURE_STATS_TSV)
-                    .to_string_lossy()
-                    .to_string()
-            ]
+            [Location::Local(sample_dir.join(FEATURE_STATS_TSV))]
         );
     }
 
@@ -165,11 +147,11 @@ mod tests {
         let stale = sample_dir.join("performance_report.json");
         std::fs::write(&stale, "{}").unwrap();
 
-        let raw_inputs = vec!["/data/run.d".to_string()];
-        let output_uri = dir.path().to_string_lossy().to_string();
+        let raw_inputs = vec![raw_input()];
+        let output = Location::Local(dir.path().into());
 
-        let collisions = probe_collisions(&output_uri, &raw_inputs, None).unwrap();
-        assert_eq!(collisions, vec![stale.to_string_lossy().to_string()]);
+        let collisions = probe_collisions(&output, &raw_inputs, None).unwrap();
+        assert_eq!(collisions, [Location::Local(stale)]);
     }
 
     /// A predicted library costs minutes, so a run that would write over one
@@ -177,44 +159,45 @@ mod tests {
     #[test]
     fn the_probe_reports_a_library_an_earlier_run_predicted() {
         let dir = tempfile::tempdir().unwrap();
-        let library = dir.path().join("proteome.mzspeclib.txt.gz");
+        let library: LocalPath = dir.path().join("proteome.mzspeclib.txt.gz").into();
         std::fs::write(&library, b"library").unwrap();
 
         let collisions = probe_collisions(
-            &dir.path().to_string_lossy(),
-            &["/data/run.d".to_string()],
+            &Location::Local(dir.path().into()),
+            &[raw_input()],
             Some(&library),
         )
         .unwrap();
-        assert_eq!(collisions, vec![library.to_string_lossy().to_string()]);
+        assert_eq!(collisions, [Location::from(library)]);
     }
 
     #[test]
     fn the_probe_reports_a_predicted_library_sidecar() {
         let dir = tempfile::tempdir().unwrap();
-        let library = dir.path().join("proteome.mzspeclib.txt.gz");
+        let library: LocalPath = dir.path().join("proteome.mzspeclib.txt.gz").into();
         let sidecar = crate::build_library::default_sidecar(&library);
         std::fs::write(&sidecar, b"sidecar").unwrap();
 
         let collisions =
-            probe_collisions(&dir.path().to_string_lossy(), &[], Some(&library)).unwrap();
-        assert_eq!(collisions, vec![sidecar.to_string_lossy().to_string()]);
+            probe_collisions(&Location::Local(dir.path().into()), &[], Some(&library)).unwrap();
+        assert_eq!(collisions, [Location::from(sidecar)]);
     }
 
     /// The name a run derives when it was told to build a library but not where
     /// to put it, for each way a FASTA is spelled.
     #[test]
     fn a_derived_library_is_named_after_the_fasta_it_is_predicted_from() {
+        let out = LocalPath::from(std::path::PathBuf::from("out"));
         for fasta in ["proteome.fasta", "proteome.fasta.gz", "proteome.fa"] {
             assert_eq!(
-                built_library_path("out", Path::new(fasta)),
-                Path::new("out").join("proteome.mzspeclib.txt.gz"),
+                built_library_path(&out, Path::new(fasta)),
+                out.join("proteome.mzspeclib.txt.gz").into(),
                 "{fasta}"
             );
         }
         assert_eq!(
-            built_library_path("out", Path::new("/seq/human.2024.fasta")),
-            Path::new("out").join("human.2024.mzspeclib.txt.gz"),
+            built_library_path(&out, Path::new("/seq/human.2024.fasta")),
+            out.join("human.2024.mzspeclib.txt.gz").into(),
             "only the last extension comes off"
         );
     }

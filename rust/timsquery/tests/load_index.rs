@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use tempfile::TempDir;
 use tims_stage::{
+    Location,
     PerRunTempdir,
     StagingConfig,
 };
@@ -21,8 +22,8 @@ fn fixture_dotd() -> PathBuf {
 #[ignore = "requires local .d fixture"]
 fn load_index_from_local_dotd() {
     let backend = PerRunTempdir::new(StagingConfig::default()).unwrap();
-    let uri = fixture_dotd().to_string_lossy().to_string();
-    load_index(&uri, &backend, false, IndexingCentroidingConfig::default())
+    let run = Location::Local(fixture_dotd());
+    load_index(&run, &backend, false, IndexingCentroidingConfig::default())
         .expect("load_index should succeed");
 }
 
@@ -34,13 +35,13 @@ fn sidecar_roundtrip() {
     let work = TempDir::new().unwrap();
     let dotd_copy = work.path().join("sample.d");
     copy_dir_recursive(&dotd, &dotd_copy).unwrap();
-    let uri = dotd_copy.to_string_lossy().to_string();
-    load_index(&uri, &backend, true, IndexingCentroidingConfig::default()).unwrap();
+    let run = Location::Local(dotd_copy);
+    load_index(&run, &backend, true, IndexingCentroidingConfig::default()).unwrap();
     assert!(
         work.path().join("sample.d.idx/metadata.json").is_file(),
         "sidecar .idx should contain metadata.json after build"
     );
-    load_index(&uri, &backend, false, IndexingCentroidingConfig::default()).unwrap();
+    load_index(&run, &backend, false, IndexingCentroidingConfig::default()).unwrap();
 }
 /// A saved index answers for the raw files it was built from without them: its
 /// recorded checksum comes back as `Raw`. One saved before checksums were
@@ -86,7 +87,7 @@ fn a_saved_index_reports_its_checksum_without_the_raw_files() {
         let path = work.path().join(raw_name);
         assert!(!path.exists());
         let loaded = load_index(
-            path.to_str().unwrap(),
+            &Location::Local(path),
             &backend,
             false,
             IndexingCentroidingConfig::default(),

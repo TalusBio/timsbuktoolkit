@@ -63,8 +63,7 @@ RESULTS_DIR="vimentin_search_results"
 # Predict the library locally. No network and no server: the model is compiled
 # into the binary. The `--out` suffix picks the format, and `.gz` compresses in
 # the writer thread, so the uncompressed library never lands on disk.
-cargo run --release --bin timsseek -- build-library \
-    --fasta $FASTA_FILE \
+cargo run --release --bin timsseek -- library predict fasta $FASTA_FILE \
     --fixed-mod "C[UNIMOD:4]" \
     --max-fragments 10 \
     -o $SPECLIB_NAME
@@ -78,14 +77,14 @@ PECTIDEK/3	P1	false	2
 PEK[UNIMOD:259]TIDEK/2	PRTC	false	3
 PECTDIEK/3	P1	true	2
 EOF
-timsseek build-library --peptides peptides.tsv \
+timsseek library predict peptides peptides.tsv \
     --decoy-method shuffle --decoy-seed 42 \
     -o peptides.mzspeclib.txt.gz
 
 # Run timsseek. Config is optional; defaults work for most runs.
-# To tweak tolerances: `timsseek --write-default-config config.toml`, edit, pass with `-c`.
+# To tweak tolerances: `timsseek search --write-default-config config.toml`, edit, pass with `-c`.
 # TOML and JSON both accepted (sniffed by extension).
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --speclib-uri $SPECLIB_NAME \
     --output-uri $RESULTS_DIR \
     --raw-inputs $DOTD_FILE
@@ -96,14 +95,14 @@ For a one-off search, skip the library file entirely. `--fasta` with no
 thing written is the results:
 
 ```bash
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --fasta $FASTA_FILE \
     --output-uri $RESULTS_DIR \
     --raw-inputs $DOTD_FILE
 ```
 
-The `[library]` section of the configuration file supplies the prediction
-settings, exactly as it does for `build-library`, and the model and FASTA digests
+The `[library.digest]` and `[library.prediction]` sections of the configuration
+file supply the settings, exactly as it does for `library predict`, and the model and FASTA digests
 land in `config_used.json` so a run with no library file is still traceable.
 Naming both a library and a FASTA loads the library and compares its recorded
 build settings with the requested prediction settings. Differences are warned
@@ -117,7 +116,7 @@ and then searches it; a library that is already there is simply opened, so the
 same command is safe to leave in a script:
 
 ```bash
-cargo run --release --bin timsseek -- \
+cargo run --release --bin timsseek -- search \
     --speclib-uri $SPECLIB_NAME \
     --fasta $FASTA_FILE \
     --output-uri $RESULTS_DIR \
@@ -127,7 +126,7 @@ cargo run --release --bin timsseek -- \
 
 With no `--speclib-uri`, the library is written to
 `$RESULTS_DIR/<FASTA stem>.mzspeclib.txt.gz`, with the same `.config.json`
-sidecar `build-library` writes, and an earlier run's library there is reported
+sidecar `library predict` writes, and an earlier run's library there is reported
 as a collision unless `--overwrite` is passed. Without the flag, a library that
 is not there is an error rather than a prediction: a mistyped path should not
 cost minutes of prediction. Libraries are written through the filesystem, so a
@@ -137,24 +136,74 @@ rejected by name.
 An overwrite compares the existing library's provenance with the settings about
 to replace it and reports whether they match before publishing the new artifact.
 
-## S3 inputs
+## Several runs
 
-A search accepts `s3://` URIs anywhere a path is accepted (AWS / MinIO / R2). `.d` can be a directory, `.tar`, or S3 prefix; `.idx` sidecars short-circuit staging.
+`merge` pools finished searches into one experiment. Searches can run anywhere
+and in any grouping, and a merge can itself be merged:
 
 ```bash
-timsseek --raw-inputs s3://bkt/sample.d.tar \
+timsseek search --speclib-uri $SPECLIB_NAME --raw-inputs A01.d --raw-inputs A02.d \
+         --max-qvalue 1 -o out/first
+timsseek merge out/first/* -o out/experiment
+```
+
+It writes:
+
+- `precursors.parquet`: one row per peptide and charge, with its q-value over
+  the experiment, the runs that found it and its mean observed retention time.
+- `experiment_library.mzspeclib.txt.gz`: the peptides at or below
+  `--library-qvalue`, to search the same files again with. Each has a new decoy, and
+  the decoys that passed go in too. Everything about all of them is predicted.
+- `merge_summary.json`: the runs that went in. It is written last.
+
+A search with that library reports two q-values. `run_qvalue` compares the
+peptide with the decoys of that run. `qvalue`, the one to filter on, is the worse
+of it and the q-value over the experiment.
+
+The q-values over the experiment come from the rows the searches wrote.
+`--max-qvalue 1` writes them all; the default leaves out those above 0.5, which
+in a run where little passes can be most of it.
+
+The inputs and the output can be `s3://` folders; the shell does not expand `*` there,
+so name each run. A merge replaces an earlier one (`--overwrite`) only once it is complete.
+A store takes the files one by one: after a failed upload the folder has no `merge_summary.json`,
+but can be merged if it has a `precursors.parquet`.
+
+A merge into a local folder writes to `timsseek-merge-<time>.partial` in it until it is done. If one is
+interrupted, the next clears what it left. Do not run two into one folder at once.
+
+Runs are told apart by name: the file's, or one given in front of it, as in
+`--raw-inputs plate2_A01::plate2/A01.d`. Two inputs of one name are an error.
+A name given this way takes ASCII letters, digits, `-`, `_` and `.`. Text with a
+slash before the `::` is a path, not a name; to pass a file called `a::b.d`, write
+`file://a::b.d`.
+
+Mass-shifted decoys (from a library that has none) cannot be predicted. `merge`
+warns when some passed: the next search will underestimate its error rate. A run
+searched without any decoys has no q-values and cannot be merged.
+
+In all results `library_id` is unique within the library, for joining tables. Do not
+parse it: a mass-shifted decoy has the id of its target with `|decoy1` or `|decoy2`
+added, and its shift is in `sequence`.
+
+## S3 inputs
+
+`search` and `merge` accept `s3://` URIs for their inputs and outputs (AWS / MinIO / R2). `.d` can be a directory, `.tar`, or S3 prefix; `.idx` sidecars short-circuit staging.
+
+```bash
+timsseek search --raw-inputs s3://bkt/sample.d.tar \
          --speclib-uri s3://bkt/lib.mzspeclib.txt.gz \
          --output-uri s3://bkt/runs/out
 ```
 
 A proteome build takes minutes and reports as it goes: a progress bar per phase on a terminal, a log line every 30s when stderr is redirected. Per-phase wall times land in the `.config.json` sidecar.
 
-Not supported by `build-library` right now, having been dropped along with the separate `speclib_build_cli`:
+Not supported by `library predict` right now, having been dropped along with the separate `speclib_build_cli`:
 
-- **Remote paths.** `--fasta`, `--peptides` and `--out` are filesystem paths; a remote URI is rejected by name rather than staged. Build locally and copy.
+- **Remote paths.** The input and `--out` are filesystem paths; a remote URI is rejected rather than staged. Build locally and copy.
 - **Choosing an acquisition or chromatography context.** Spectra use one fixed setting, [`ACQUISITION`](rust/timsseek_cli/src/build_library.rs). Retention times use the model's index.
-- **Fragment and precursor filters** beyond `--min-intensity` and `--max-fragments`: no minimum transition count, and no precursor or fragment *m/z* bounds.
-- **Decoy generation.** FASTA decoys are pseudo-reversed. Peptide TSV builds support `--decoy-method pseudo-reverse|shuffle` and `--decoy-seed`. Generated decoys are predicted by default; `--no-decoys` disables generation but retains supplied decoys. Pseudo-reverse retries with successively shorter interior spans; shuffle retries with its seed. When no collision-free decoy exists, the builder warns and keeps the target unpaired. Supplied target and decoy rows must share an integer `decoy_group` and charge; each group has one target and at most one supplied decoy. Targets without a group get unique numeric IDs. Peptide TSV builds require an mzSpecLib output suffix so the groups survive serialization.
+- **Fragment filters** beyond `--min-intensity` and `--max-fragments`: no minimum transition count and no fragment *m/z* bounds.
+- **Decoy generation.** `--decoy-method pseudo-reverse|shuffle` and `--decoy-seed` apply to FASTA and peptide TSV builds. Generated decoys are predicted by default; `--no-decoys` disables generation but retains supplied decoys. A decoy never has the sequence of a target: a reversal that does is left out, a shuffle is tried again. A target can stay without a decoy. Supplied target and decoy rows must share an integer `decoy_group` and charge; each group has one target and at most one supplied decoy. Targets without a group get unique numeric IDs. Peptide TSV builds require an mzSpecLib output suffix so the groups survive serialization.
 
 Auth via AWS default chain. MinIO/R2: set `AWS_ENDPOINT_URL`. See `docs/development.md` for `[staging]` config + env var list.
 

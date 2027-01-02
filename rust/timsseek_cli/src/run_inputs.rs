@@ -6,10 +6,7 @@
 //! there is one resolved value per input rather than two sources consulted at
 //! different points.
 
-use std::path::{
-    Path,
-    PathBuf,
-};
+use std::collections::HashMap;
 
 use crate::artifacts::built_library_path;
 use crate::cli::SearchArgs;
@@ -22,49 +19,49 @@ use crate::config::{
 };
 use crate::errors::CliError;
 use tims_stage::{
-    expand_local_uri,
-    is_remote_uri,
+    LocalPath,
+    Location,
+    NamedRun,
 };
 
-/// A run's inputs after the merge, with `~` expanded so validation, staging and
-/// existence probes all see the same spelling.
+/// A run's inputs after the merge.
 ///
 /// Holds what the pipeline opens. An input a run records without opening is read
 /// from the merged [`Config`], which is what `config_used.json` is written from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedInputs {
-    pub raw_inputs: Vec<String>,
+    pub raw_inputs: Vec<NamedRun>,
     pub library: LibrarySource,
-    pub calib_lib_uri: Option<String>,
-    pub output_uri: String,
+    pub calib_lib: Option<Location>,
+    pub output: Location,
     pub overwrite: bool,
 }
 
 /// Where the library a run scores against comes from.
 ///
-/// Not an `Option<String>` with the FASTA read from elsewhere, because the two
+/// Not an `Option<Location>` with the FASTA read from elsewhere, because the two
 /// are one decision: a run has exactly one library and either opens it or
 /// predicts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibrarySource {
     /// A library file, named by `--speclib-uri` or `[input]`. May be remote.
-    File(String),
+    File(Location),
     /// No library was named, so one is predicted from this sequence database and
     /// never written down.
-    Fasta(PathBuf),
+    Fasta(LocalPath),
     /// The library to search is not on disk yet, so `--build-if-missing`
     /// predicts one from this sequence database, writes it to `out`, and opens
     /// what it wrote. Local only: writing is done through the filesystem.
-    Build { out: PathBuf, fasta: PathBuf },
+    Build { out: LocalPath, fasta: LocalPath },
 }
 
 /// Whether the library a run named is already there.
 ///
 /// Injected so the routing table can be exercised without touching a filesystem
 /// or making a network round trip; the run itself passes
-/// [`probe_uri_exists`](crate::output_sink::probe_uri_exists), which is the same
-/// probe the collision check uses and answers for remote URIs too.
-type ExistsFn<'a> = &'a dyn Fn(&str) -> Result<bool, CliError>;
+/// [`exists`](crate::output_sink::exists), which is the same
+/// probe the collision check uses and answers for a store too.
+type ExistsFn<'a> = &'a dyn Fn(&Location) -> Result<bool, CliError>;
 
 /// Which of the three supplies the library.
 ///
@@ -82,47 +79,42 @@ fn library_source(
     input: Option<&InputConfig>,
     sequences: Option<&SequencesConfig>,
     build_if_missing: bool,
-    output_uri: &str,
+    output: &Location,
     exists: ExistsFn<'_>,
 ) -> Result<LibrarySource, CliError> {
-    let fasta = sequences.map(|SequencesConfig { fasta }| expand_local_path(fasta));
+    let fasta = sequences.map(|SequencesConfig { fasta }| fasta.clone());
     match (input, fasta) {
         (Some(InputConfig::Speclib { uri }), fasta) => {
-            let uri = expand_local_uri(uri);
             // The probe is skipped without the flag: the library is opened
             // either way, and `validate_inputs` is where a missing one is
             // reported.
-            if !build_if_missing || exists(&uri)? {
-                return Ok(LibrarySource::File(uri));
+            if !build_if_missing || exists(uri)? {
+                return Ok(LibrarySource::File(uri.clone()));
             }
             let Some(fasta) = fasta else {
                 return Err(CliError::Config {
-                    source: format!(
+                    message: format!(
                         "{uri} does not exist, and --build-if-missing has nothing to predict it \
                          from; name a sequence database with --fasta, in the config file or on \
                          the command line"
                     ),
                 });
             };
-            reject_remote_build(&uri)?;
             Ok(LibrarySource::Build {
-                out: PathBuf::from(uri),
+                out: build_path(uri)?,
                 fasta,
             })
         }
         // A derived library is an output of the run rather than an input it was
         // pointed at, so it is not probed here: the collision check reports one
         // an earlier run left behind, alongside every other artifact in the way.
-        (None, Some(fasta)) if build_if_missing => {
-            reject_remote_build(output_uri)?;
-            Ok(LibrarySource::Build {
-                out: built_library_path(output_uri, &fasta),
-                fasta,
-            })
-        }
+        (None, Some(fasta)) if build_if_missing => Ok(LibrarySource::Build {
+            out: built_library_path(&build_path(output)?, &fasta),
+            fasta,
+        }),
         (None, Some(fasta)) => Ok(LibrarySource::Fasta(fasta)),
         (None, None) => Err(CliError::Config {
-            source: "No library and no sequences provided; either name a library with \
+            message: "No library and no sequences provided; either name a library with \
                      --speclib-uri or name a sequence database to predict one from with --fasta, \
                      in the config file or on the command line"
                 .to_string(),
@@ -133,25 +125,16 @@ fn library_source(
 /// A library is written through the filesystem, so a remote destination is
 /// named rather than left to fail at open.
 ///
-/// The same limitation `build-library` states for `--out`, reached the same way:
+/// The same limitation `library predict` states for `--out`, reached the same way:
 /// a search stages the remote inputs it *reads*, and staging a write back is a
 /// separate piece of machinery.
-fn reject_remote_build(destination: &str) -> Result<(), CliError> {
-    if !is_remote_uri(destination) {
-        return Ok(());
-    }
-    Err(CliError::Config {
-        source: format!(
-            "{destination} is a remote URI, and --build-if-missing writes a library through the \
-             filesystem. Build it locally with `timsseek build-library`, upload it, and name it \
-             with --speclib-uri."
+fn build_path(destination: &Location) -> Result<LocalPath, CliError> {
+    LocalPath::try_from(destination.clone()).map_err(|error| CliError::Config {
+        message: format!(
+            "{error}: --build-if-missing writes a library through the filesystem. Build it \
+             locally with `timsseek library predict`, upload it, and name it with --speclib-uri."
         ),
     })
-}
-
-/// `~` expanded on a path, so a FASTA is spelled the way every URI is.
-fn expand_local_path(path: &Path) -> PathBuf {
-    PathBuf::from(expand_local_uri(&path.to_string_lossy()))
 }
 
 /// Merge the command line into `config`, then read the run's inputs back out of
@@ -215,23 +198,36 @@ fn merge_cli_into_config(config: &mut Config, args: &SearchArgs) {
     }
 }
 
-fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, CliError> {
-    let raw_inputs = match &config.analysis.raw_inputs {
-        Some(files) => files.iter().map(|f| expand_local_uri(f)).collect(),
-        None => {
-            return Err(CliError::Config {
-                source: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
-            });
+/// Each run has an output folder by its name, so no two may share one.
+fn reject_shared_names(inputs: &[NamedRun]) -> Result<(), CliError> {
+    let mut seen = HashMap::with_capacity(inputs.len());
+    for input in inputs {
+        if let Some(first) = seen.insert(&input.run_id, &input.location) {
+            let message = format!(
+                "two raw inputs are named {:?}; tell them apart with NAME::PATH:\n  - {first}\n  - {}",
+                input.run_id, input.location
+            );
+            return Err(CliError::Config { message });
         }
+    }
+    Ok(())
+}
+
+fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, CliError> {
+    let Some(raw_inputs) = config.analysis.raw_inputs.clone() else {
+        return Err(CliError::Config {
+                message: "No raw files provided, please provide raw_inputs in either the config file or with the --raw-inputs flag".to_string(),
+            });
     };
+    reject_shared_names(&raw_inputs)?;
 
     // Ahead of the library, which is named after the output directory when
     // `--build-if-missing` was given nowhere else to write it.
-    let output_uri = match &config.output {
-        Some(output) => expand_local_uri(&output.uri),
+    let output = match &config.output {
+        Some(output) => output.uri.clone(),
         None => {
             return Err(CliError::Config {
-                source: "No output directory specified".to_string(),
+                message: "No output directory specified".to_string(),
             });
         }
     };
@@ -240,19 +236,19 @@ fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, Cli
         config.input.as_ref(),
         config.sequences.as_ref(),
         args.build_if_missing,
-        &output_uri,
-        &crate::output_sink::probe_uri_exists,
+        &output,
+        &crate::output_sink::exists,
     )?;
-    let calib_lib_uri = config
+    let calib_lib = config
         .calibration_library
         .as_ref()
-        .map(|library| expand_local_uri(&library.uri));
+        .map(|library| library.uri.clone());
 
     Ok(ResolvedInputs {
         raw_inputs,
         library,
-        calib_lib_uri,
-        output_uri,
+        calib_lib,
+        output,
         overwrite: args.overwrite,
     })
 }
@@ -260,13 +256,16 @@ fn read_inputs(args: &SearchArgs, config: &Config) -> Result<ResolvedInputs, Cli
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Cli;
+    use crate::cli::{
+        Cli,
+        Command,
+    };
     use clap::Parser;
     use timsseek::DecoyPolicy;
 
     /// The library a run resolved to, for the runs that name a file.
     fn file(uri: &str) -> LibrarySource {
-        LibrarySource::File(uri.to_string())
+        LibrarySource::File(uri.parse().unwrap())
     }
 
     /// One row of the routing table: what was named, whether the named library
@@ -292,16 +291,16 @@ mod tests {
         exists: bool,
     ) -> Result<LibrarySource, CliError> {
         let input = uri.map(|uri| InputConfig::Speclib {
-            uri: uri.to_string(),
+            uri: uri.parse().unwrap(),
         });
         let sequences = fasta.map(|fasta| SequencesConfig {
-            fasta: PathBuf::from(fasta),
+            fasta: fasta.parse().unwrap(),
         });
         library_source(
             input.as_ref(),
             sequences.as_ref(),
             build_if_missing,
-            output_uri,
+            &output_uri.parse().unwrap(),
             &move |_| Ok(exists),
         )
     }
@@ -309,25 +308,48 @@ mod tests {
     /// The library a run builds, for the rows that predict one and write it.
     fn build(out: &str, fasta: &str) -> LibrarySource {
         LibrarySource::Build {
-            out: PathBuf::from(out),
-            fasta: PathBuf::from(fasta),
+            out: out.parse().unwrap(),
+            fasta: fasta.parse().unwrap(),
         }
     }
 
-    /// The search arguments a command line resolves to, whether they were
-    /// given bare or under `search`.
-    fn search(argv: &[&str]) -> Cli {
-        Cli::parse_from(std::iter::once("timsseek").chain(argv.iter().copied()))
+    fn uris(resolved: &ResolvedInputs) -> Vec<String> {
+        resolved
+            .raw_inputs
+            .iter()
+            .map(|input| input.location.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn two_runs_of_one_name_need_telling_apart() {
+        let names =
+            |inputs: [&str; 2]| reject_shared_names(&inputs.map(|input| input.parse().unwrap()));
+        let error = names(["day1/A01.d", "day2/A01.d"]).unwrap_err().to_string();
+        assert!(
+            error.contains("day1/A01.d") && error.contains("day2/A01.d"),
+            "{error}"
+        );
+        names(["day1/A01.d", "d2::day2/A01.d"]).unwrap();
+    }
+
+    /// The arguments of a `timsseek search` command line.
+    fn search(argv: &[&str]) -> SearchArgs {
+        let cli = Cli::parse_from(["timsseek", "search"].iter().chain(argv));
+        let Command::Search(args) = cli.command else {
+            panic!("not a search")
+        };
+        *args
     }
 
     fn resolve(argv: &[&str], config: Config) -> Result<ResolvedInputs, CliError> {
-        resolve_run_inputs(search(argv).search_args(), config).map(|(_, resolved)| resolved)
+        resolve_run_inputs(&search(argv), config).map(|(_, resolved)| resolved)
     }
 
     /// Both halves of the merge: the configuration as it would be written to
     /// `config_used.json`, and the inputs read back out of it.
     fn resolve_pair(argv: &[&str], config: Config) -> (Config, ResolvedInputs) {
-        resolve_run_inputs(search(argv).search_args(), config).expect("fixture resolves")
+        resolve_run_inputs(&search(argv), config).expect("fixture resolves")
     }
 
     fn config_with(extra: &str) -> Config {
@@ -342,48 +364,6 @@ quad = { Absolute = [0.1, 0.1] }
 rt = "Unrestricted"
 "#;
         toml::from_str(&format!("{extra}{base}")).expect("test configuration must parse")
-    }
-
-    /// The deprecated aliases still resolve, and to exactly what the canonical
-    /// spellings do.
-    ///
-    /// The values are the invocation the README documented before the rename,
-    /// because that is the one still sitting in scripts and container
-    /// entrypoints. Asserting the two spellings against each other proves the
-    /// aliases are wired up; asserting one of them against literals proves both
-    /// are wired to the right place, which agreement alone would not -- two
-    /// spellings that resolved to the same wrong value would pass.
-    #[test]
-    fn the_deprecated_aliases_resolve_exactly_as_the_canonical_spellings_do() {
-        let aliased = resolve(
-            &[
-                "--speclib-file",
-                "vimentin.ndjson",
-                "--output-dir",
-                "vimentin_search_results",
-                "--dotd-files",
-                "my_data.d",
-            ],
-            Config::default_config(),
-        )
-        .expect("the README invocation resolves");
-        let canonical = resolve(
-            &[
-                "--speclib-uri",
-                "vimentin.ndjson",
-                "--output-uri",
-                "vimentin_search_results",
-                "--raw-inputs",
-                "my_data.d",
-            ],
-            Config::default_config(),
-        )
-        .expect("the canonical invocation resolves");
-
-        assert_eq!(aliased, canonical);
-        assert_eq!(aliased.library, file("vimentin.ndjson"));
-        assert_eq!(aliased.output_uri, "vimentin_search_results");
-        assert_eq!(aliased.raw_inputs, vec!["my_data.d".to_string()]);
     }
 
     #[test]
@@ -412,8 +392,8 @@ uri = "config_results"
         .unwrap();
 
         assert_eq!(resolved.library, file("from_flag.ndjson"));
-        assert_eq!(resolved.output_uri, "flag_results");
-        assert_eq!(resolved.raw_inputs, vec!["from_flag.d".to_string()]);
+        assert_eq!(resolved.output, "flag_results".parse().unwrap());
+        assert_eq!(uris(&resolved), ["from_flag.d"]);
     }
 
     #[test]
@@ -429,13 +409,13 @@ uri = "config_results"
 "#,
         );
         let mut config = config;
-        config.analysis.raw_inputs = Some(vec!["from_config.d".to_string()]);
+        config.analysis.raw_inputs = Some(vec!["from_config.d".parse().unwrap()]);
 
         let resolved = resolve(&[], config).unwrap();
 
         assert_eq!(resolved.library, file("from_config.ndjson"));
-        assert_eq!(resolved.output_uri, "config_results");
-        assert_eq!(resolved.raw_inputs, vec!["from_config.d".to_string()]);
+        assert_eq!(resolved.output, "config_results".parse().unwrap());
+        assert_eq!(uris(&resolved), ["from_config.d"]);
     }
 
     /// `--decoy-strategy` and `--unannotated-peaks` override the same way the
@@ -446,7 +426,7 @@ uri = "config_results"
     #[test]
     fn a_flag_beats_the_configuration_file_for_non_input_settings() {
         let (merged, _) = resolve_run_inputs(
-            search(&[
+            &search(&[
                 "--speclib-uri",
                 "lib.ndjson",
                 "--output-uri",
@@ -457,8 +437,7 @@ uri = "config_results"
                 "never",
                 "--unannotated-peaks",
                 "keep-all",
-            ])
-            .search_args(),
+            ]),
             config_with(""),
         )
         .unwrap();
@@ -504,7 +483,7 @@ uri = "config_results"
         );
         assert_eq!(
             route(None, Some("proteome.fasta"), false, false).expect("a FASTA alone resolves"),
-            LibrarySource::Fasta(PathBuf::from("proteome.fasta")),
+            LibrarySource::Fasta("proteome.fasta".parse().unwrap()),
             "a lone FASTA is predicted into memory and never written down"
         );
     }
@@ -589,12 +568,7 @@ uri = "config_results"
         assert_eq!(
             route_into("results", None, Some("/seq/proteome.fasta"), true, false)
                 .expect("a FASTA and the flag resolve"),
-            build(
-                &PathBuf::from("results")
-                    .join("proteome.mzspeclib.txt.gz")
-                    .to_string_lossy(),
-                "/seq/proteome.fasta"
-            )
+            build("results/proteome.mzspeclib.txt.gz", "/seq/proteome.fasta")
         );
     }
 
@@ -612,7 +586,7 @@ uri = "config_results"
         .expect_err("a remote library cannot be written")
         .to_string();
         assert!(named.contains("remote URI"), "got: {named}");
-        assert!(named.contains("build-library"), "got: {named}");
+        assert!(named.contains("library predict"), "got: {named}");
 
         let derived = route_into("s3://bkt/out", None, Some("proteome.fasta"), true, false)
             .expect_err("a remote output directory cannot hold a library a search built")
@@ -644,7 +618,7 @@ uri = "config_results"
         );
         assert_eq!(
             resolved.library,
-            LibrarySource::Fasta(PathBuf::from("proteome.fasta"))
+            LibrarySource::Fasta("proteome.fasta".parse().unwrap())
         );
     }
 
@@ -691,8 +665,8 @@ uri = "config_results"
         )
         .unwrap();
         assert_eq!(
-            from_flag.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt")
+            from_flag.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap())
         );
 
         let from_config = resolve(
@@ -704,8 +678,8 @@ uri = "config_results"
         )
         .unwrap();
         assert_eq!(
-            from_config.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt")
+            from_config.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap())
         );
     }
 
@@ -730,8 +704,8 @@ uri = "config_results"
         .unwrap();
         assert_eq!(resolved.library, file("flag.mzspeclib.txt"));
         assert_eq!(
-            resolved.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt"),
+            resolved.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap()),
             "the flag replaced the library, not the calibration library"
         );
     }
@@ -754,18 +728,18 @@ uri = "config_results"
 
         assert_eq!(
             resolved.library,
-            LibrarySource::Fasta(PathBuf::from("proteome.fasta"))
+            LibrarySource::Fasta("proteome.fasta".parse().unwrap())
         );
         assert_eq!(
-            resolved.calib_lib_uri.as_deref(),
-            Some("calib.mzspeclib.txt")
+            resolved.calib_lib,
+            Some("calib.mzspeclib.txt".parse().unwrap())
         );
         assert_eq!(
             merged
                 .calibration_library
                 .as_ref()
-                .map(|input| input.uri.as_str()),
-            Some("calib.mzspeclib.txt"),
+                .map(|input| input.uri.to_string()),
+            Some("calib.mzspeclib.txt".to_owned()),
             "config_used.json must retain the independent calibration input"
         );
         let encoded = serde_json::to_string(&merged).unwrap();
@@ -799,7 +773,7 @@ uri = "config_results"
         );
         assert_eq!(
             merged.sequences.map(|sequences| sequences.fasta),
-            Some(PathBuf::from("proteome.fasta"))
+            Some("proteome.fasta".parse().unwrap())
         );
     }
 
@@ -816,7 +790,7 @@ uri = "config_results"
         );
         assert_eq!(
             merged.sequences.map(|sequences| sequences.fasta),
-            Some(PathBuf::from("config.fasta"))
+            Some("config.fasta".parse().unwrap())
         );
     }
 
@@ -837,7 +811,7 @@ uri = "config_results"
         );
         assert_eq!(
             merged.sequences.map(|sequences| sequences.fasta),
-            Some(PathBuf::from("flag.fasta"))
+            Some("flag.fasta".parse().unwrap())
         );
     }
 
@@ -912,14 +886,17 @@ uri = "config_results"
     fn nothing_is_swallowed() {
         use clap::error::ErrorKind;
 
-        let unknown_flag = |argv: [&str; 3]| Cli::try_parse_from(argv).unwrap_err().kind();
+        let unknown_flag = |flag| {
+            let argv = ["timsseek", "search", flag, "lib.ndjson"];
+            Cli::try_parse_from(argv).unwrap_err().kind()
+        };
         assert_eq!(
-            unknown_flag(["timsseek", "--speclib-urk", "lib.ndjson"]),
+            unknown_flag("--speclib-urk"),
             ErrorKind::UnknownArgument,
             "a misspelled flag"
         );
         assert_eq!(
-            unknown_flag(["timsseek", "--speclib", "lib.ndjson"]),
+            unknown_flag("--speclib"),
             ErrorKind::UnknownArgument,
             "a prefix of a real flag is not that flag"
         );
@@ -934,77 +911,6 @@ uri = "config_results"
             stray_word(["timsseek", "lib.ndjson"]),
             ErrorKind::InvalidSubcommand,
             "a stray word that is not a subcommand at all"
-        );
-    }
-
-    /// `search` names what a bare invocation already does, so the two have to
-    /// resolve identically.
-    #[test]
-    fn the_search_subcommand_is_the_bare_invocation_named() {
-        let bare = resolve(
-            &[
-                "--speclib-uri",
-                "lib.ndjson",
-                "--output-uri",
-                "out",
-                "--raw-inputs",
-                "a.d",
-            ],
-            Config::default_config(),
-        )
-        .unwrap();
-        let named = resolve(
-            &[
-                "search",
-                "--speclib-uri",
-                "lib.ndjson",
-                "--output-uri",
-                "out",
-                "--raw-inputs",
-                "a.d",
-            ],
-            Config::default_config(),
-        )
-        .unwrap();
-        assert_eq!(bare, named);
-    }
-
-    /// Flags belong on one side of the subcommand or the other, never both.
-    ///
-    /// Two copies of `SearchArgs` exist, the flattened one and the subcommand's,
-    /// and `search_args()` returns one of them. A flag before the subcommand
-    /// lands in the copy it does not return, so anything short of a parse error
-    /// here silently discards it.
-    #[test]
-    fn flags_cannot_be_split_across_a_subcommand() {
-        for argv in [
-            vec!["timsseek", "--speclib-uri", "lib.ndjson", "search"],
-            vec!["timsseek", "--raw-inputs", "a.d", "search"],
-            vec!["timsseek", "--overwrite", "build-library"],
-        ] {
-            let err = Cli::try_parse_from(&argv)
-                .expect_err("a flag before a subcommand must not be silently dropped");
-            assert_eq!(
-                err.kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "{argv:?}"
-            );
-        }
-    }
-
-    /// The deprecation notice is driven by the raw arguments, because clap
-    /// reports only the variant it selected and not the word that chose it.
-    #[test]
-    fn the_deprecated_subcommand_is_still_accepted() {
-        assert!(
-            crate::cli::DEPRECATED_SUBCOMMANDS
-                .iter()
-                .any(|(spelling, _)| *spelling == "search"),
-            "`search` is what the warning is keyed on"
-        );
-        assert!(
-            Cli::try_parse_from(["timsseek", "search", "--speclib-uri", "lib.ndjson"]).is_ok(),
-            "deprecated, not removed"
         );
     }
 }
